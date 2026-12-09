@@ -1,0 +1,99 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: "17 2 * * *" # daily at 02:17 UTC (10:17 CST)
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: Build and update nightly release even if upstream has no new commits
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: sync main with upstream
+    runs-on: ubuntu-latest
+    outputs:
+      updated: ${{ steps.sync_upstream.outputs.updated }}
+      should_release: ${{ steps.sync_upstream.outputs.should_release }}
+      head_sha: ${{ steps.sync_upstream.outputs.head_sha }}
+      upstream_sha: ${{ steps.sync_upstream.outputs.upstream_sha }}
+    steps:
+      - name: Merge upstream main into fork
+        id: sync_upstream
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_PAT || github.token }}
+          FORCE_RELEASE: ${{ inputs.force_release }}
+        run: |
+          before_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq '.sha')
+          upstream_sha=$(gh api "repos/sai2fast/zword/commits/main" --jq '.sha')
+
+          set +e
+          sync_response=$(gh api -X POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch="main" 2>&1)
+          sync_status=$?
+          set -e
+
+          if [[ $sync_status -ne 0 ]]; then
+            echo "$sync_response" >&2
+            if [[ "$sync_response" =~ [Ww]orkflow ]]; then
+              echo "::error::Upstream modified files under .github/workflows/ and GITHUB_TOKEN lacks workflows permission. Add a repository secret named UPSTREAM_SYNC_PAT (with repo and workflow scopes) or click 'Sync fork' once in the GitHub UI." >&2
+            else
+              echo "::error::Failed to merge upstream/main into $GITHUB_REPOSITORY main (exit $sync_status)." >&2
+            fi
+            exit 1
+          fi
+
+          echo "$sync_response"
+          after_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq '.sha')
+
+          if [[ "$before_sha" != "$after_sha" ]]; then
+            updated="true"
+          else
+            updated="false"
+          fi
+
+          if [[ "$updated" == "true" || "$FORCE_RELEASE" == "true" ]]; then
+            should_release="true"
+          else
+            should_release="false"
+          fi
+
+          {
+            echo "updated=$updated"
+            echo "should_release=$should_release"
+            echo "head_sha=$after_sha"
+            echo "upstream_sha=$upstream_sha"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Upstream Sync Summary"
+            echo ""
+            echo "- Before: \`$before_sha\`"
+            echo "- After: \`$after_sha\`"
+            echo "- Upstream HEAD: \`$upstream_sha\`"
+            echo "- Updated: \`$updated\`"
+            echo "- Force release: \`${FORCE_RELEASE:-false}\`"
+            echo "- Trigger nightly release: \`$should_release\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: build and publish nightly release
+    needs: sync
+    if: ${{ needs.sync.outputs.should_release == 'true' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/fork-release.yml
+    with:
+      ref: ${{ needs.sync.outputs.head_sha }}
+      release_tag: nightly
+      prerelease: true

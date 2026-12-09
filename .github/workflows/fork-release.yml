@@ -1,0 +1,234 @@
+name: Fork Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag name to create or update
+        type: string
+        required: false
+        default: nightly
+      prerelease:
+        description: Mark release as prerelease
+        type: boolean
+        required: false
+        default: true
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref or commit SHA to build
+        type: string
+        required: false
+        default: ""
+      release_tag:
+        description: Release tag name to create or update
+        type: string
+        required: false
+        default: nightly
+      prerelease:
+        description: Mark release as prerelease
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-release-${{ inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+            archive: tar.gz
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - name: Read Rust toolchain version
+        id: rust
+        shell: bash
+        run: |
+          channel=$(tr -d '\r' < rust-toolchain.toml | sed -n 's/^channel = "\(.*\)"/\1/p')
+          echo "toolchain=${channel:-stable}" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fork-dist-${{ matrix.target }}
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          cargo build --profile dist --locked --target "${{ matrix.target }}" --bin zword --bin zword-mcp
+
+      - name: Smoke test binaries
+        shell: bash
+        run: |
+          ext=""
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            ext=".exe"
+          fi
+          "target/${{ matrix.target }}/dist/zword${ext}" --version
+          "target/${{ matrix.target }}/dist/zword-mcp${ext}" --version
+
+      - name: Package archive
+        shell: bash
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ -n "$INPUT_RELEASE_TAG" ]]; then
+            RELEASE_TAG="$INPUT_RELEASE_TAG"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            RELEASE_TAG="$GITHUB_REF_NAME"
+          else
+            RELEASE_TAG="nightly"
+          fi
+
+          ext=""
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            ext=".exe"
+          fi
+
+          name="zword-${RELEASE_TAG}-${{ matrix.target }}"
+          mkdir -p "dist/${name}"
+          cp "target/${{ matrix.target }}/dist/zword${ext}" "dist/${name}/"
+          cp "target/${{ matrix.target }}/dist/zword-mcp${ext}" "dist/${name}/"
+          cp LICENSE README.md "dist/${name}/"
+
+          if [[ "${{ matrix.archive }}" == "zip" ]]; then
+            (cd dist && 7z a -tzip "${name}.zip" "${name}" >/dev/null)
+          else
+            tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zword-${{ matrix.target }}
+          path: |
+            dist/zword-*.tar.gz
+            dist/zword-*.zip
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: zword-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          (cd release-assets && sha256sum zword-* > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Publish or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          if [[ -n "$INPUT_RELEASE_TAG" ]]; then
+            RELEASE_TAG="$INPUT_RELEASE_TAG"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            RELEASE_TAG="$GITHUB_REF_NAME"
+          else
+            RELEASE_TAG="nightly"
+          fi
+
+          TARGET_SHA=$(git rev-parse HEAD)
+          SHORT_SHA=${TARGET_SHA:0:12}
+          PKG_VERSION=$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -n1)
+          COMMIT_SUBJECT=$(git log -1 --pretty=%s)
+
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+          else
+            IS_PRERELEASE="${INPUT_PRERELEASE:-true}"
+          fi
+
+          if [[ "$RELEASE_TAG" == "nightly" ]]; then
+            TITLE="zword nightly (${SHORT_SHA})"
+          else
+            TITLE="zword ${RELEASE_TAG}"
+          fi
+
+          cat > release-notes.md <<EOF
+          Fork build of zword.
+
+          - Package version: \`${PKG_VERSION}\`
+          - Commit: \`${TARGET_SHA}\` (${COMMIT_SUBJECT})
+          - Targets:
+            - \`aarch64-apple-darwin\` (macOS Apple Silicon)
+            - \`x86_64-unknown-linux-gnu\` (Linux x86_64)
+            - \`x86_64-pc-windows-msvc\` (Windows x86_64)
+
+          Verify archive checksums:
+
+          \`\`\`sh
+          sha256sum -c SHA256SUMS
+          \`\`\`
+          EOF
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if ! gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$RELEASE_TAG" -f sha="$TARGET_SHA" -F force=true >/dev/null 2>&1; then
+              gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$TARGET_SHA" >/dev/null
+            fi
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$RELEASE_TAG" --title "$TITLE" --notes-file release-notes.md --prerelease="$IS_PRERELEASE" --repo "$GITHUB_REPOSITORY"
+          else
+            extra_args=()
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              extra_args+=(--prerelease)
+            else
+              extra_args+=(--latest)
+            fi
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$TARGET_SHA" \
+              --title "$TITLE" \
+              --notes-file release-notes.md \
+              "${extra_args[@]}"
+          fi

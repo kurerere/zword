@@ -142,7 +142,7 @@ fn shown_comment(text: &str) -> (String, bool) {
 }
 
 /// What one answer shows of the set.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Summary {
     /// The page's function has no variable names (set when known).
     no_variables: bool,
@@ -394,13 +394,46 @@ fn finish_inner(
     }
     shaped["annotations"] = out;
     if let Some(types) = summary.types {
+        // A typed pointer's step the types layer could not print in the
+        // applied type is left in its byte form, which C would scale by
+        // the element size: the shown text is not exact, so the answer is
+        // not complete.
+        let unresolved = crate::types::present::unresolved_step_reason(&types);
+        let partial = crate::types::present::partial_reason(&types);
         shaped["types"] = types;
+        if let Some(reason) = unresolved {
+            mark_partial(
+                &mut shaped,
+                format!(
+                    "types: a step of a typed pointer is printed in bytes, which C scales by the element size ({reason}); decompile with types false for the exact text"
+                ),
+            );
+        }
+        // The text is exact but shows the applied types only in part.
+        if let Some(reason) = partial {
+            mark_partial(&mut shaped, format!("types: {reason}"));
+        }
     } else if !types && shaped.get("pseudocode").is_some() && crate::types::present::has_types(&set)
     {
         shaped["types"] =
             json!({"applied": false, "note": "Saved types are not applied (types false)."});
     }
     shaped
+}
+
+/// Mark an answer partial for `reason`: a complete status becomes partial,
+/// and the reason is added to its list of partial reasons.
+fn mark_partial(answer: &mut Value, reason: String) {
+    if answer["status"].as_str() == Some("complete") {
+        answer["status"] = json!("partial");
+    }
+    match answer
+        .get_mut("partial_reasons")
+        .and_then(Value::as_array_mut)
+    {
+        Some(reasons) => reasons.push(json!(reason)),
+        None => answer["partial_reasons"] = json!([reason]),
+    }
 }
 
 /// The annotation of one address, as a row shows it.
@@ -615,35 +648,81 @@ fn rewrite_decompilation(
     } else {
         Vec::new()
     };
-    let applied = if typed {
-        crate::types::present::apply(set, binary_id, entry, &artifact, lines, &definitions)
+    // The stored lines are every line of the function when the answer says
+    // its text is complete and this is its first page. Only then may a
+    // variable's declaration be rewritten: a later page's uses of it are
+    // not here to be rewritten to the same type.
+    let line_count = answer["decompilation"]["line_count"].as_u64().unwrap_or(0) as usize;
+    let whole =
+        offset == 0 && returned == line_count && answer["complete_text"].as_bool() != Some(false);
+    // One answer on this interface holds at most this many bytes: the
+    // pseudocode budget and, when the caller gave one, the reply budget.
+    let answer_bytes = answer_bytes(session, max_bytes);
+    let mut applied = if typed {
+        crate::types::present::apply(set, binary_id, entry, &artifact, lines, &definitions, whole)
     } else {
         None
     };
     let mut commented = BTreeSet::new();
-    let rewritten: Vec<String> = lines
-        .iter()
-        .enumerate()
-        .map(|(index, line)| {
-            let edits = applied
-                .as_ref()
-                .and_then(|applied| applied.edits.get(index))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            rewrite_line(
+    // A declaration is rewritten only when every use of it is shown in the
+    // same answer. If names the annotation layer adds push the page over
+    // one answer's budget, print it again without the declaration edits.
+    let semantic = whole
+        && applied
+            .as_ref()
+            .is_some_and(crate::types::present::declaration_rewritten);
+    let snapshot = semantic.then(|| summary.clone());
+    let commented_before = semantic.then(|| commented.clone());
+    let mut rewritten = weave(
+        set,
+        library,
+        entry,
+        &artifact,
+        lines,
+        applied.as_ref(),
+        &mut commented,
+        summary,
+    );
+    let mut declaration_dropped = false;
+    if semantic && would_cut(&rewritten, answer_bytes) {
+        *summary = snapshot.expect("a semantic rewrite has a snapshot");
+        commented = commented_before.expect("a semantic rewrite has a snapshot");
+        applied = if typed {
+            crate::types::present::apply(
                 set,
-                library,
+                binary_id,
                 entry,
                 &artifact,
-                line,
-                edits,
-                &mut commented,
-                summary,
+                lines,
+                &definitions,
+                false,
             )
-        })
-        .collect();
-    summary.types = applied.map(|applied| applied.summary);
+        } else {
+            None
+        };
+        declaration_dropped = true;
+        rewritten = weave(
+            set,
+            library,
+            entry,
+            &artifact,
+            lines,
+            applied.as_ref(),
+            &mut commented,
+            summary,
+        );
+    }
+    // The type is stored and was applied, but its declaration and uses do
+    // not fit one answer at this budget: say so instead of leaving an
+    // `applied` summary with no substitution saying why.
+    if declaration_dropped && let Some(applied) = applied.as_mut() {
+        applied.summary["partial"] = json!(true);
+        applied.summary["unshown"] = json!(
+            "the rewritten declaration and every use of it do not fit this answer's reply budget, so the type is left unshown; a decompile with a larger max_reply_bytes or max_bytes shows it"
+        );
+    }
     if evidence {
+        summary.types = applied.map(|applied| applied.summary);
         let rows = answer["lines"].as_array_mut().expect("checked above");
         ensure!(
             rows.len() == lines.len(),
@@ -687,9 +766,21 @@ fn rewrite_decompilation(
         .zip(lines)
         .all(|(text, line)| *text == line.text)
     {
+        summary.types = applied.map(|applied| applied.summary);
         return Ok(());
     }
-    summary.cut_lines = replace_pseudocode_page(answer, &rewritten, offset, max_bytes, types);
+    let (cut, kept) =
+        replace_pseudocode_page(answer, &rewritten, offset, max_bytes, answer_bytes, types);
+    summary.cut_lines = cut;
+    summary.types = applied.map(|applied| {
+        if cut {
+            // The reply's substitutions must be the ones it shows: a
+            // substitution on a line the budget cut is not listed.
+            crate::types::present::summary_kept(&applied, kept)
+        } else {
+            applied.summary
+        }
+    });
     Ok(())
 }
 
@@ -698,9 +789,10 @@ fn replace_pseudocode_page(
     rewritten: &[String],
     offset: usize,
     max_bytes: Option<usize>,
+    answer_bytes: usize,
     types: bool,
-) -> bool {
-    let budget = max_bytes.unwrap_or(usize::MAX);
+) -> (bool, usize) {
+    let budget = max_bytes.unwrap_or(usize::MAX).min(answer_bytes);
     let mut text = String::new();
     let mut kept = 0;
     for line in rewritten {
@@ -740,7 +832,72 @@ fn replace_pseudocode_page(
         answer["next"] = json!("Repeat the call with next_offset to read the remaining lines.");
     }
     answer["pseudocode"] = json!(text);
-    cut
+    (cut, kept)
+}
+
+/// The address of a global token spelled exactly `g_<lowercase hex>`, as
+/// the inferred-types layer prints one.
+fn placeholder_address(text: &str) -> Option<u64> {
+    let digits = text.strip_prefix("g_")?;
+    let address = u64::from_str_radix(digits, 16).ok()?;
+    (format!("{address:x}") == digits).then_some(address)
+}
+
+/// The bytes one answer may hold on the calling interface: the pseudocode
+/// budget, and the reply budget when the interface has one (the MCP server
+/// sets the session's `reply_bytes`, default included; the CLI prints one
+/// answer whole and leaves it unset).
+fn answer_bytes(session: Option<&Session<'_>>, max_bytes: Option<usize>) -> usize {
+    answer_budget(max_bytes, session.and_then(|session| session.reply_bytes))
+}
+
+/// [`answer_bytes`] on the two budgets alone: the smaller one bounds the
+/// answer; a budget the interface does not have is no limit.
+fn answer_budget(max_bytes: Option<usize>, reply_bytes: Option<usize>) -> usize {
+    max_bytes
+        .unwrap_or(usize::MAX)
+        .min(reply_bytes.unwrap_or(usize::MAX))
+}
+
+/// Whether [`replace_pseudocode_page`] would leave a line out at `budget`.
+fn would_cut(lines: &[String], budget: usize) -> bool {
+    let mut bytes = 0usize;
+    let mut kept = 0usize;
+    for line in lines {
+        if bytes + line.len() + 1 > budget && kept > 0 {
+            return true;
+        }
+        bytes += line.len() + 1;
+        kept += 1;
+    }
+    false
+}
+
+/// The page's lines with the set's names and the types layer's edits.
+#[allow(clippy::too_many_arguments)]
+fn weave(
+    set: &AnnotationSet,
+    library: Option<&Applied>,
+    entry: u64,
+    artifact: &str,
+    lines: &[SourceLine],
+    applied: Option<&crate::types::present::Applied>,
+    commented: &mut BTreeSet<u64>,
+    summary: &mut Summary,
+) -> Vec<String> {
+    lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let edits = applied
+                .and_then(|applied| applied.edits.get(index))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            rewrite_line(
+                set, library, entry, artifact, line, edits, commented, summary,
+            )
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -809,6 +966,11 @@ fn rewrite_line(
                         .flatten()
                         .map(|name| (name, libsig::present::KIND))
                 }),
+            // Text stored before the inferred-types layer gave its globals
+            // their address: only the exact `g_<hex>` spelling is read.
+            (TokenKind::Global, None) => placeholder_address(original)
+                .and_then(|address| set.global_name(address))
+                .map(|name| (name, GLOBAL_NAME)),
             (TokenKind::Local | TokenKind::Param, _) if !summary.no_variables => set
                 .get(VARIABLE_NAME, &variable_key(entry, original))
                 .filter(|annotation| {
@@ -824,6 +986,13 @@ fn rewrite_line(
             && name != original
         {
             out.push_str(&line.text[last..start]);
+            // A data address printed as `&g_<hex>` (or cast) keeps its `&`.
+            if token.kind == TokenKind::Global
+                && let Some(at) = original.rfind('&')
+                && at + 1 < original.len()
+            {
+                out.push_str(&original[..=at]);
+            }
             // A stored name is printed as one identifier (crate::ident); the
             // substitution row keeps the stored text beside it.
             out.push_str(&crate::ident::display(name));
@@ -997,60 +1166,130 @@ pub fn find_function(
         return;
     }
     find_library_names(session, query, limit, answer);
+    let indexed = answer["total"].as_u64().unwrap_or(0);
     let Ok(set) = super::load(session.root, session.binary_id) else {
+        note_annotation_matches(answer, indexed, false);
         return;
     };
-    if set.is_empty() {
-        return;
-    }
     let mut found = set.search_names(&query.text, query.contains, query.ignore_case);
+    // Counts must be exact: the scan is linear over stored signatures
+    // anyway, and only the listed rows are capped.
     let mut typed = crate::types::present::signature_names(
         &set,
         &query.text,
         query.contains,
         query.ignore_case,
-        limit,
+        usize::MAX,
+    );
+    // Debug info imports data names as global types, not signatures.
+    let mut typed_globals = crate::types::present::global_names(
+        &set,
+        &query.text,
+        query.contains,
+        query.ignore_case,
+        usize::MAX,
     );
     let mut relaxed = false;
-    if found.is_empty() && typed.is_empty() && !query.contains {
+    if found.is_empty() && typed.is_empty() && typed_globals.is_empty() && !query.contains {
         found = set.search_names(&query.text, true, true);
-        typed = crate::types::present::signature_names(&set, &query.text, true, true, limit);
-        relaxed = !found.is_empty() || !typed.is_empty();
+        typed = crate::types::present::signature_names(&set, &query.text, true, true, usize::MAX);
+        typed_globals =
+            crate::types::present::global_names(&set, &query.text, true, true, usize::MAX);
+        relaxed = !found.is_empty() || !typed.is_empty() || !typed_globals.is_empty();
     }
-    if found.is_empty() && typed.is_empty() {
-        return;
-    }
-    let rows: Vec<Value> = found
-        .iter()
-        .take(limit)
-        .map(|&(address, name, function)| {
-            json!({
+    // One function named both by an annotation and by a signature is one
+    // match: dedupe by address and name.
+    let mut seen: BTreeSet<(u64, String)> = BTreeSet::new();
+    let mut rows = Vec::new();
+    let mut total = 0usize;
+    for (address, name, function) in found {
+        if !seen.insert((address, name.to_string())) {
+            continue;
+        }
+        total += 1;
+        if rows.len() < limit {
+            rows.push(json!({
                 "address": hex(address),
                 "name": name,
                 "name_kind": if function { FUNCTION_NAME } else { GLOBAL_NAME },
                 "source": "annotation",
-            })
-        })
-        .chain(typed.iter().map(|(address, name, source)| {
-            json!({
-                "address": hex(*address),
+            }));
+        }
+    }
+    for (address, name, source) in typed {
+        if !seen.insert((address, name.clone())) {
+            continue;
+        }
+        total += 1;
+        if rows.len() < limit {
+            rows.push(json!({
+                "address": hex(address),
                 "name": name,
                 "name_kind": crate::types::store::SIGNATURE,
                 "source": source,
-            })
-        }))
-        .take(limit)
-        .collect();
-    let total = found.len() + typed.len();
-    let mut matches = json!({
-        "total": total,
-        "match": if relaxed { "substring_fallback" } else if query.contains { "contains" } else { "exact" },
-        "rows": rows,
-    });
-    if total > limit {
-        matches["truncated"] = json!(true);
+            }));
+        }
     }
-    answer["annotated_matches"] = matches;
+    for (address, name, source) in typed_globals {
+        if !seen.insert((address, name.clone())) {
+            continue;
+        }
+        total += 1;
+        if rows.len() < limit {
+            rows.push(json!({
+                "address": hex(address),
+                "name": name,
+                "name_kind": crate::types::store::GLOBAL,
+                "source": source,
+            }));
+        }
+    }
+    if total > 0 {
+        let mut matches = json!({
+            "total": total,
+            "match": if relaxed { "substring_fallback" } else if query.contains { "contains" } else { "exact" },
+            "rows": rows,
+        });
+        if total > matches["rows"].as_array().map_or(0, Vec::len) {
+            matches["truncated"] = json!(true);
+        }
+        answer["annotated_matches"] = matches;
+    }
+    note_annotation_matches(answer, indexed, total > 0);
+}
+
+/// When the index names nothing, point at the matches that do exist instead
+/// of leaving `matches: []` to read as "nothing found". The indexed total
+/// and `offset` are unchanged: `annotated_matches` and `signature_matches`
+/// are extra lists, not pages of the index.
+fn note_annotation_matches(answer: &mut Value, indexed: u64, annotations: bool) {
+    if indexed != 0 {
+        return;
+    }
+    let signatures = answer["signature_matches"]["total"].as_u64().unwrap_or(0) > 0;
+    if !annotations && !signatures {
+        return;
+    }
+    // The index is partial when the answer's status says so; its
+    // `partial` source list is added later, by the brief shaper.
+    let partial = answer["status"].as_str() == Some("partial");
+    let mut note = String::from("No indexed name matches.");
+    if annotations {
+        note.push_str(
+            " Names outside the index are listed in annotated_matches (annotations and stored debug-info, declared or imported names); offset pages the index, not that list.",
+        );
+    }
+    if signatures {
+        note.push_str(
+            " Library-signature matches are listed in signature_matches; offset pages the index, not that list.",
+        );
+    }
+    if partial {
+        note.push_str(
+            " The index is partial, so this is not evidence that no such function exists.",
+        );
+    }
+    answer["note"] = json!(note);
 }
 
 #[cfg(test)]
@@ -1191,6 +1430,73 @@ mod tests {
         assert!(out.starts_with("v1 = do_work(v2, g_table"), "{out}");
     }
 
+    /// A global the inferred-types layer named in text stored before its
+    /// tokens carried the address, and a data address printed with `&`.
+    #[test]
+    fn a_saved_global_name_replaces_the_placeholder_it_names() {
+        let set = set();
+        let rewrite = |text: &str, tokens: Vec<Token>| {
+            let line = SourceLine {
+                source: None,
+                call_sites: Vec::new(),
+                stack_accesses: Vec::new(),
+                tokens,
+                text: text.to_owned(),
+            };
+            let mut summary = Summary::default();
+            let out = rewrite_line(
+                &set,
+                None,
+                0x1000,
+                &"a".repeat(64),
+                &line,
+                &[],
+                &mut BTreeSet::new(),
+                &mut summary,
+            );
+            (out, summary.substitution_count)
+        };
+        // `extern uint64_t g_3000;` and `return g_3000;` with no entity.
+        assert_eq!(
+            rewrite(
+                "extern uint64_t g_3000;",
+                vec![token(16, 6, TokenKind::Global, None)]
+            ),
+            ("extern uint64_t g_table;".to_owned(), 1)
+        );
+        assert_eq!(
+            rewrite("return g_3000;", vec![token(7, 6, TokenKind::Global, None)]),
+            ("return g_table;".to_owned(), 1)
+        );
+        // Only that exact spelling is read as the address.
+        for (text, kind) in [
+            ("return g_03000;", TokenKind::Global),
+            ("return g_3000a;", TokenKind::Global),
+            ("return G_3000;", TokenKind::Global),
+            ("return g_3A00;", TokenKind::Global),
+            ("return g_3000;", TokenKind::Local),
+            ("return x_3000;", TokenKind::Global),
+        ] {
+            let len = text.len() as u16 - 8;
+            let (out, count) = rewrite(text, vec![token(7, len, kind, None)]);
+            assert_eq!((out.as_str(), count), (text, 0));
+        }
+        // The names layer prints a data address as `&g_<hex>`: the name
+        // replaces the placeholder and the `&` stays.
+        assert_eq!(
+            rewrite(
+                "sub_2000(&g_3000);",
+                vec![token(
+                    9,
+                    7,
+                    TokenKind::Global,
+                    Some(EntityRef::Address { address: 0x3000 }),
+                )]
+            ),
+            ("sub_2000(&g_table);".to_owned(), 1)
+        );
+    }
+
     /// T1, B-F1, B-F2, B-F9: a stored name or comment (from a shared store,
     /// an import or a debug file) cannot add a line, hide text or read as
     /// an operator: it is printed as one visible token, and the summary
@@ -1289,13 +1595,10 @@ mod tests {
         });
         let rewritten = ["αα", "b"].map(str::to_owned);
 
-        assert!(replace_pseudocode_page(
-            &mut answer,
-            &rewritten,
-            0,
-            Some(5),
-            false,
-        ));
+        let (cut, kept) =
+            replace_pseudocode_page(&mut answer, &rewritten, 0, Some(5), usize::MAX, false);
+        assert!(cut);
+        assert_eq!(kept, 1);
         assert_eq!(answer["pseudocode"], "αα\n");
         assert_eq!(answer["lines_returned"], 1);
         assert_eq!(answer["complete_text"], false);
@@ -1308,6 +1611,26 @@ mod tests {
             }}),
         );
         assert!(answer["next"].as_str().unwrap().contains("next_offset"));
+    }
+
+    /// The MCP server sets an effective reply budget even when the caller
+    /// gave no `max_reply_bytes` (its 16 KiB default); the CLI has none.
+    #[test]
+    fn the_default_mcp_reply_budget_bounds_an_answer() {
+        // page_budget::DEFAULT_REPLY_BYTES, which the MCP call path stores
+        // in Session::reply_bytes when the request has no max_reply_bytes.
+        let mcp_default = 16 * 1024;
+        assert_eq!(answer_budget(None, Some(mcp_default)), mcp_default);
+        assert_eq!(
+            answer_budget(Some(32 * 1024), Some(mcp_default)),
+            mcp_default
+        );
+        assert_eq!(answer_budget(Some(8 * 1024), Some(mcp_default)), 8 * 1024);
+        // A caller's larger reply budget is the bound when smaller than
+        // the decompile budget.
+        assert_eq!(answer_budget(Some(256 * 1024), Some(64 * 1024)), 64 * 1024);
+        // The CLI prints one answer whole: no reply cap.
+        assert_eq!(answer_budget(Some(256 * 1024), None), 256 * 1024);
     }
 
     #[test]
@@ -1328,13 +1651,10 @@ mod tests {
         let mut expected_call = answer["next_call"].clone();
         expected_call["arguments"]["offset"] = json!(23);
 
-        assert!(replace_pseudocode_page(
-            &mut answer,
-            &rewritten,
-            22,
-            Some(6),
-            true,
-        ));
+        let (cut, kept) =
+            replace_pseudocode_page(&mut answer, &rewritten, 22, Some(6), usize::MAX, true);
+        assert!(cut);
+        assert_eq!(kept, 1);
         assert_eq!(answer["pseudocode"], "αα\n");
         assert_eq!(answer["lines_returned"], 1);
         assert_eq!(answer["next_offset"], 23);

@@ -358,7 +358,7 @@ fn create_private_preview_file(path: &Path) -> Result<File> {
 fn open_preview_for_cleanup(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true);
-    #[cfg(target_os = "linux")]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW);
@@ -530,7 +530,7 @@ fn preview_worker_memory_limit() -> Result<Option<u64>> {
     preview_worker_memory_limit_from_args(&args)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(zword_linux, zword_android))]
 fn preview_cgroup_v1_memory_path(own: &str) -> Option<&str> {
     own.lines().find_map(|line| {
         let (_, rest) = line.split_once(':')?;
@@ -542,7 +542,7 @@ fn preview_cgroup_v1_memory_path(own: &str) -> Option<&str> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(zword_linux, zword_android))]
 fn preview_cgroup_limit_in(
     root: &Path,
     relative: &str,
@@ -598,7 +598,7 @@ fn preview_cgroup_limit_in(
     Ok(limit)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(zword_linux, zword_android))]
 fn preview_cgroup_memory_limit(worker: bool) -> Result<Option<u64>> {
     let own = fs::read_to_string("/proc/self/cgroup")?;
     if let Some(relative) = own.lines().find_map(|line| line.strip_prefix("0::")) {
@@ -622,7 +622,7 @@ fn preview_cgroup_memory_limit(worker: bool) -> Result<Option<u64>> {
     Ok(None)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(zword_linux, zword_android)))]
 fn preview_cgroup_memory_limit(_: bool) -> Result<Option<u64>> {
     Ok(None)
 }
@@ -1101,7 +1101,7 @@ mod tests {
             preview_memory_budget_from_limits(Some(16 * GIB), Some(8 * GIB), Some(4 * GIB));
         assert!(resource_charge(GIB)?.0 <= capable);
         assert!(resource_charge(GIB)?.1 <= MAX_ACTIVE_TEMP_BYTES);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(zword_linux, zword_android))]
         {
             assert_eq!(
                 preview_cgroup_v1_memory_path("11:cpu:/a\n10:memory,cpuacct:/research\n"),
@@ -1388,7 +1388,8 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    // /dev/full is a Linux device (present under the generic Unix test cfg too).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn preview_write_reports_disk_full_and_removes_its_reservation() -> Result<()> {
         let scratch = Scratch::new();

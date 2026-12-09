@@ -82,8 +82,13 @@ pub struct Plan {
     pub quiet_checks: usize,
     /// Stores of a stack cookie left out of the text.
     pub quiet_cookie_stores: usize,
+    /// The sizes of the stack probes left out of the text.
+    pub quiet_probes: Vec<u64>,
     /// Stores of the stack canary left out of the text.
     pub quiet_canary_stores: usize,
+    /// Whether one of them copies Darwin's guard (`___stack_chk_guard`),
+    /// not the one at `fs:0x28`.
+    pub quiet_darwin_canary: bool,
     /// Stores of a call's stack argument left out of the text: the call
     /// shows the value.
     pub quiet_argument_stores: usize,
@@ -167,12 +172,27 @@ struct Planner<'a> {
     into_call: Vec<bool>,
 }
 
+/// The exclusive-ors of a frame address with another value that serve only
+/// as a stack cookie, sorted: every live use stores one into the frame or
+/// hands it to a call `is_check` takes for a cookie check. The value is a
+/// number compared with the cookie again, not an address a callee could
+/// follow, so it lets no callee reach the frame.
+pub(crate) fn cookie_masks(
+    function: &Function,
+    calls: &CallTable,
+    sp: VarId,
+    is_check: &dyn Fn(ValueId) -> bool,
+) -> Vec<ValueId> {
+    Planner::cookie_masks_of(function, calls, sp, is_check)
+}
+
 /// Decide the condensed forms of one function's text.
 pub fn plan(
     function: &Function,
     calls: &CallTable,
     tree: &Tree,
     convention: Option<CallConvention>,
+    use_types: bool,
 ) -> Plan {
     let count = function.values.len();
     let mut planner = Planner {
@@ -197,8 +217,9 @@ pub fn plan(
         into_call: vec![false; count],
     };
     planner.quiet_checks(convention);
+    planner.quiet_probes();
     planner.quiet_canary();
-    planner.quiet_argument_stores(convention);
+    planner.quiet_argument_stores(convention, use_types);
     planner.quiet_overwritten_stores(convention);
     planner.tally_nodes(&tree.nodes, 0);
     planner.folds(&tree.nodes, 0);
@@ -1007,7 +1028,12 @@ impl Planner<'_> {
     /// as a stack-passed argument, into a slot nothing printed loads and no
     /// address at or below which is used as a value. The call prints the
     /// value; the store runs where it stands.
-    fn quiet_argument_stores(&mut self, convention: Option<CallConvention>) {
+    ///
+    /// The use-types layer (`use_types`): the stack cookie of a Microsoft
+    /// x64 frame, the cookie exclusive-or the stack pointer, uses the frame
+    /// address as data, not as an address (`cookie_masks`), so it lets no
+    /// callee reach the frame.
+    fn quiet_argument_stores(&mut self, convention: Option<CallConvention>, use_types: bool) {
         let function = self.function;
         let Some(sp) = convention.and_then(stack_pointer).and_then(|root| {
             function.vars.iter().position(
@@ -1017,6 +1043,11 @@ impl Planner<'_> {
             return;
         };
         let sp = sp as VarId;
+        let masks = if use_types {
+            Self::cookie_masks_of(function, self.calls, sp, &|id| self.plan.is_quiet(id))
+        } else {
+            Vec::new()
+        };
         // Lowest frame offset whose address is used as a value, and the
         // printed loads from the frame.
         let mut lowest_escape = i64::MAX;
@@ -1053,6 +1084,7 @@ impl Planner<'_> {
                 Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b)
                     if matches!(function.value(*b).op, Op::Const(_))
                         || matches!(function.value(*a).op, Op::Const(_)) => {}
+                Op::Bin(BinaryOp::Xor, ..) if masks.binary_search(&(id as ValueId)).is_ok() => {}
                 op => op.for_each_operand(|operand| escape(operand, &mut lowest_escape)),
             }
         }
@@ -1135,12 +1167,103 @@ impl Planner<'_> {
         }
     }
 
+    /// The exclusive-ors of a frame address with another value that serve
+    /// only as a stack cookie: each of their uses stores them into the
+    /// frame or hands them to a cookie check the text leaves out
+    /// (`quiet_checks`, decided before). The result is a number compared
+    /// with the cookie again, never an address a callee could follow.
+    /// Sorted.
+    fn cookie_masks_of(
+        function: &Function,
+        calls: &CallTable,
+        sp: VarId,
+        is_check: &dyn Fn(ValueId) -> bool,
+    ) -> Vec<ValueId> {
+        let frame_address = |id: ValueId| {
+            !matches!(function.value(id).op, Op::LiveIn(_))
+                && entry_stack_offset(function, id, sp).is_some()
+        };
+        let mut masks: Vec<ValueId> = function
+            .values
+            .iter()
+            .enumerate()
+            .filter(|(_, value)| {
+                matches!(value.op, Op::Bin(BinaryOp::Xor, a, b)
+                    if frame_address(a) != frame_address(b))
+            })
+            .map(|(id, _)| id as ValueId)
+            .collect();
+        if masks.is_empty() {
+            return masks;
+        }
+        let mut bad = vec![false; masks.len()];
+        let refuse = |operand: ValueId, bad: &mut Vec<bool>| {
+            if let Ok(at) = masks.binary_search(&operand) {
+                bad[at] = true;
+            }
+        };
+        for (id, value) in function.values.iter().enumerate() {
+            // A value nothing reads (the flags of the exclusive-or) uses
+            // nothing.
+            if value.uses == 0 && !function.is_root(id as ValueId) {
+                continue;
+            }
+            match &value.op {
+                Op::Store { addr, v, .. }
+                    if *v != *addr && entry_stack_offset(function, *addr, sp).is_some() =>
+                {
+                    refuse(*addr, &mut bad);
+                }
+                Op::Call(site) if is_check(id as ValueId) => {
+                    if let Target::Indirect { value: target } = site.target {
+                        refuse(target, &mut bad);
+                    }
+                }
+                // Any other call: what it passes under the convention (a
+                // register no argument of it is in, such as rax under
+                // Microsoft x64, is no argument of the text either).
+                Op::Call(site) => match calls.of_value(id as ValueId) {
+                    Some(call) => {
+                        if let Target::Indirect { value: target } = site.target {
+                            refuse(target, &mut bad);
+                        }
+                        for arg in &call.args {
+                            refuse(arg.value, &mut bad);
+                        }
+                    }
+                    None => value
+                        .op
+                        .for_each_operand(|operand| refuse(operand, &mut bad)),
+                },
+                op => op.for_each_operand(|operand| refuse(operand, &mut bad)),
+            }
+        }
+        // What the text's terminators read: a return or tail call handing
+        // the value on.
+        let mut operands = Vec::new();
+        for block in 0..function.blocks.len() {
+            terminator_operands(function, calls, block as BlockId, &mut operands);
+            for &operand in &operands {
+                refuse(operand, &mut bad);
+            }
+        }
+        let mut index = 0;
+        masks.retain(|_| {
+            index += 1;
+            !bad[index - 1]
+        });
+        masks
+    }
+
     /// Mark the stores of the stack canary (`condense_canary`) whose slot
     /// nothing printed reads: its checks were folded under the assumption
     /// that the canary is intact.
     fn quiet_canary(&mut self) {
         let function = self.function;
-        let slots = super::condense_canary::guard_slots(function);
+        // The use-types layer: Darwin's guard, read through an import
+        // pointer slot the names layer found (`Constants::import_source`).
+        let darwin = self.calls.constants.import_source();
+        let slots = super::condense_canary::guard_slots_from(function, darwin);
         if slots.is_empty() {
             return;
         }
@@ -1149,6 +1272,9 @@ impl Planner<'_> {
             .iter()
             .position(|var| matches!(&var.variable, Variable::Register { root } if root == "rsp"))
             .map(|sp| sp as VarId)
+            .or_else(|| {
+                darwin.and_then(|_| super::condense_canary::darwin_stack_pointer(function))
+            })
         else {
             return;
         };
@@ -1172,6 +1298,50 @@ impl Planner<'_> {
             if !read {
                 self.plan.quiet[store as usize] = true;
                 self.plan.quiet_canary_stores += 1;
+                if let Op::Store { v, .. } = function.value(store).op {
+                    self.plan.quiet_darwin_canary |=
+                        !super::condense_canary::is_guard_load(function, v);
+                }
+            }
+        }
+    }
+
+    /// Mark the calls of the Microsoft x64 stack probe whose size is a
+    /// constant (`RecoveredCall::stack_probe`, the use-types layer). The
+    /// probe touches the pages of the frame the function is about to
+    /// allocate, below its stack pointer, and returns with every register
+    /// as it was: with the size a constant the allocation is the fixed
+    /// frame the text already declares its locals in, and the call does
+    /// nothing else the text could show. A probe of a size that is not a
+    /// constant stays printed: it marks an allocation of run-time size.
+    fn quiet_probes(&mut self) {
+        let function = self.function;
+        for &id in function.blocks.iter().flat_map(|block| &block.body) {
+            if !matches!(function.value(id).op, Op::Call(_))
+                || self.tree.kind.get(id as usize) != Some(&Kind::Effect)
+            {
+                continue;
+            }
+            let Some(call) = self.calls.of_value(id).filter(|call| call.stack_probe) else {
+                continue;
+            };
+            // A result something reads keeps the call printed.
+            if call
+                .result
+                .is_some_and(|result| self.tree.var(result).is_some())
+            {
+                continue;
+            }
+            let size = call
+                .carried
+                .as_ref()
+                .and_then(|size| match function.value(size.value).op {
+                    Op::Const(constant) => u64::try_from(constant.get()).ok(),
+                    _ => None,
+                });
+            if let Some(size) = size {
+                self.plan.quiet[id as usize] = true;
+                self.plan.quiet_probes.push(size);
             }
         }
     }

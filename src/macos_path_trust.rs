@@ -287,6 +287,22 @@ fn check_acl(acl: &Acl, kind: ObjectKind) -> io::Result<()> {
     Err(last_error("ACL entry termination"))
 }
 
+/// Context for a refused admission: the role of the object ("generated
+/// output directory") and the path that named it. The reasons this module
+/// returns say what was wrong, not where; a caller adds this so that the
+/// person reading the error can tell which path was refused.
+pub fn refusal(role: &str, path: &Path) -> String {
+    format!(
+        "{role} {} failed the macOS path trust check",
+        path.display()
+    )
+}
+
+/// [`refusal`] for callers that return `io::Result`: the kind is kept.
+pub fn named(error: Error, role: &str, path: &Path) -> Error {
+    Error::new(error.kind(), format!("{}: {error}", refusal(role, path)))
+}
+
 pub fn admit_fd(fd: RawFd, kind: ObjectKind) -> io::Result<()> {
     let mut stat = MaybeUninit::<libc::stat>::zeroed();
     if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
@@ -419,6 +435,41 @@ pub fn admit_original_path(
         }
     }
     Ok(())
+}
+
+/// Admit the directory of an output file the caller named, for writers
+/// that create the file by its path (`interop-export --out`,
+/// `libsig-build --output`). `role` names the directory in a refusal.
+///
+/// Another local user must not be able to put a different file under the
+/// name: the directory as named and as resolved passes
+/// [`admit_original_path`], is owned by this user or root, and is writable
+/// by group or other only with the sticky bit. The returned handle keeps
+/// the admitted directory open.
+pub fn admit_output_parent(file: &Path, role: &str) -> io::Result<File> {
+    let kind = ObjectKind::MutationProtectedDirectory;
+    let requested = match file.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => std::env::current_dir()?,
+    };
+    let admit = || -> io::Result<File> {
+        admit_original_path(&requested, kind, false)?;
+        let canonical = fs::canonicalize(&requested)?;
+        admit_original_path(&canonical, kind, false)?;
+        let held = admit_open_path(&canonical, kind)?;
+        let metadata = held.metadata()?;
+        let uid = unsafe { libc::geteuid() };
+        if metadata.uid() != uid && metadata.uid() != 0 {
+            return Err(rejected("output directory has an untrusted owner"));
+        }
+        if metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0 {
+            return Err(rejected(
+                "output directory is writable by other users without sticky protection",
+            ));
+        }
+        Ok(held)
+    };
+    admit().map_err(|error| named(error, role, &requested))
 }
 
 #[cfg(test)]
@@ -582,6 +633,48 @@ mod tests {
         let sticky = fixture.directory("sticky", 0o1777);
         let opened = open(&sticky);
         admit_fd(opened.as_raw_fd(), ObjectKind::MutationProtectedDirectory).unwrap();
+    }
+
+    #[test]
+    fn output_parent_refuses_named_acl_and_shared_directories() {
+        let fixture = Fixture::new();
+        let private = fixture.directory("private-output", 0o700);
+        admit_output_parent(&private.join("out.txt"), "export directory").unwrap();
+        let listed = fixture.directory("listed-output", 0o755);
+        admit_output_parent(&listed.join("out.txt"), "export directory").unwrap();
+        let sticky = fixture.directory("sticky-output", 0o1777);
+        admit_output_parent(&sticky.join("out.txt"), "export directory").unwrap();
+
+        let named = fixture.directory("named-output", 0o700);
+        add_acl(&named, "allow add_file,delete_child");
+        assert_eq!(
+            fs::metadata(&named).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        let error = admit_output_parent(&named.join("out.txt"), "export directory").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        let message = error.to_string();
+        assert!(
+            message.contains("export directory")
+                && message.contains(&named.display().to_string())
+                && message.contains("ACL grants mutation rights"),
+            "{message}"
+        );
+
+        let shared = fixture.directory("shared-output", 0o777);
+        let message = admit_output_parent(&shared.join("out.txt"), "export directory")
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("writable by other users"), "{message}");
+
+        let link = fixture.0.join("link-output");
+        std::os::unix::fs::symlink(&named, &link).unwrap();
+        assert!(admit_output_parent(&link.join("out.txt"), "export directory").is_err());
+
+        let below = named.join("below");
+        fs::create_dir(&below).unwrap();
+        assert!(admit_output_parent(&below.join("out.txt"), "export directory").is_err());
+        fs::remove_dir(&below).unwrap();
     }
 
     #[test]

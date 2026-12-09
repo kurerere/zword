@@ -151,7 +151,7 @@ impl Draft {
                 Self::create_at(destination, &parent, policy)
             }
             Placement::VerifiedMemory => {
-                #[cfg(target_os = "linux")]
+                #[cfg(zword_linux)]
                 if let Some(draft) = memory::create(destination, policy)? {
                     return Ok(draft);
                 }
@@ -173,6 +173,7 @@ impl Draft {
             !path.starts_with(&destination.path) && !destination.path.starts_with(&path),
             "capsule draft conflicts with its public destination"
         );
+        #[allow(unused_mut)]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -398,7 +399,7 @@ pub(super) fn is_storage_exhausted(error: &anyhow::Error) -> bool {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 mod memory;
 
 #[cfg(test)]
@@ -453,7 +454,7 @@ mod tests {
         assert!(!is_storage_exhausted(&anyhow::anyhow!(
             "No space left on device"
         )));
-        #[cfg(target_os = "linux")]
+        #[cfg(zword_linux)]
         assert!(!is_storage_exhausted(
             &io::Error::from_raw_os_error(5).into()
         ));

@@ -102,6 +102,52 @@ class CookieCheckIsTransparent(unittest.TestCase):
         self.assertEqual(kind, "mismatch_calls")
 
 
+class StackProbeKeepsRax(unittest.TestCase):
+    """The Microsoft x64 stack probe (chkstk.asm, written out below from the
+    assembler listing; the reading form is ntdll.dll's) hands rax back, so the
+    original run must not replace rax at its trap: `sub rsp, rax` follows."""
+    HEAD = ("4883ec10" "4c891424" "4c895c2408" "4d33db" "4c8d542418" "4c2bd0" "4d0f42d3"
+            "654c8b1c2510000000" "4d3bd3")
+    TAIL = "4c8b1424" "4c8b5c2408" "4883c410" "c3"
+    STORING = HEAD + "7316" "664181e200f0" "4d8d9b00f0ffff" "41c60300" "4d3bd3" "75f0" + TAIL
+    READING = HEAD + "7315" "664181e200f0" "4d8d9b00f0ffff" "45841b" "4d3bd3" "72f1" + TAIL
+
+    class Code:
+        arch = "x86_64"
+        stack_probe = I.Image.stack_probe
+        preserves_result = I.Image.preserves_result
+        MSVC_X64_CHKSTK = I.Image.MSVC_X64_CHKSTK
+
+        def __init__(self, code, arch="x86_64"):
+            self.code, self.arch = bytes.fromhex(code), arch
+
+        def read(self, addr, size):
+            return self.code[addr:addr + size]
+
+    def test_both_forms_keep_rax(self):
+        for code in (self.STORING, self.READING):
+            image = self.Code(code + "cc" * 8)
+            self.assertTrue(image.stack_probe(0))
+            self.assertTrue(image.preserves_result(0))
+
+    def test_a_routine_that_differs_does_not(self):
+        # `mov rax, [rsp]` where r10 is restored: rax comes back changed.
+        changed = self.STORING.replace("75f0" "4c8b1424", "75f0" "488b0424")
+        self.assertNotEqual(changed, self.STORING)
+        # Only the first forty bytes, then a return.
+        short = self.STORING[:80] + "c3" + "cc" * 40
+        for code in (changed, short, self.STORING[:-2]):
+            image = self.Code(code)
+            self.assertFalse(image.stack_probe(0))
+            self.assertFalse(image.preserves_result(0))
+        other = self.Code(self.STORING, arch="aarch64")
+        self.assertFalse(other.preserves_result(0))
+
+    def test_the_cookie_check_still_keeps_rax(self):
+        image = self.Code("483b0d09a20300" "7510" "48c1c110")
+        self.assertTrue(image.preserves_result(0))
+
+
 class FloatingPointResult(unittest.TestCase):
     ONE_AND_HALF = struct.unpack("<Q", struct.pack("<d", 1.5))[0]  # 0x3ff8000000000000
 
@@ -131,6 +177,12 @@ class FloatingPointResult(unittest.TestCase):
     def test_return_bits_line(self):
         self.assertIn("-8 * (int)sizeof(double)", T.return_bits_line("double"))
         self.assertIn("8 * sizeof(int32_t)", T.return_bits_line("int32_t"))
+
+    def test_vector_register_parameter_is_its_zeroed_entry_value(self):
+        params = [("rdi", "zr_u64"), ("xmm0", "zr_u64"), ("xmm7", "zr_u64")]
+        text = T.wrapper("f", params, "uint64_t", L.ABI_SYSV)
+        rdi = L.X64_REGS.index("rdi")
+        self.assertIn(f"f((zr_u64)(zr_entry.gpr[{rdi}]), (zr_u64)0, (zr_u64)0)", text)
 
 
 class FurtherCallResults(unittest.TestCase):
@@ -549,6 +601,83 @@ class DialectFairness(unittest.TestCase):
         self.assertEqual(unit.params, [("rdi", "zr_u64")])
         self.assertIn("return rdi->field_8;", unit.source)
 
+    def test_a_frame_object_is_a_local_structure_of_its_size(self):
+        # The use-types layer: a frame object whose address the function
+        # gives away is one local of a structure padded to the object's
+        # bytes. The definition is checked field by field and by size, the
+        # local keeps its name, and `&local_28` is the address of those
+        # bytes (a stack address, as the original's is).
+        lines = ["struct s_1000_1 {",
+                 "    uint32_t field_0;",
+                 "    uint8_t pad_4[4];",
+                 "    uint64_t field_8;",
+                 "    uint8_t pad_10[0x18];",
+                 "};",
+                 "// assumes: sysv_amd64 at 1 call with inferred arguments; a callee given a frame address "
+                 "touches only the object there",
+                 "uint64_t sub_1000(uint64_t rsi) {",
+                 "    struct s_1000_1 local_28;",
+                 "    local_28.field_0 = 1;",
+                 "    local_28.field_8 = rsi;",
+                 "    sub_9000((uint64_t)&local_28) /* arguments inferred */;",
+                 "    return (uint64_t)local_28.field_0 + local_28.field_8;",
+                 "}"]
+        unit = T.zword_unit(lines, L.ABI_SYSV, lambda n: "unresolved:" + n, set())
+        self.assertIn("_Static_assert(__builtin_offsetof(struct s_1000_1, field_8) == 0x8,", unit.source)
+        self.assertIn('_Static_assert(sizeof(struct s_1000_1) == 0x28, "s_1000_1 size");', unit.source)
+        self.assertIn("    struct s_1000_1 local_28;", unit.source)
+        self.assertIn("local_28.field_8 = rsi;", unit.source)
+        self.assertIn("(uint64_t)&local_28", unit.source)
+        self.assertIn("return (uint64_t)local_28.field_0 + local_28.field_8;", unit.source)
+
+    def test_a_packed_frame_object_keeps_its_fields_at_their_offsets(self):
+        # An `os_log` argument buffer: 64-bit fields at offsets 4 and 0xe.
+        # Each field is declared packed; the assertions state the layout
+        # the callee reads as contiguous bytes.
+        lines = ["struct s_1000_1 {",
+                 "    uint32_t field_0 __attribute__((packed));",
+                 "    uint64_t field_4 __attribute__((packed));",
+                 "    uint16_t field_c __attribute__((packed));",
+                 "    uint64_t field_e __attribute__((packed));",
+                 "    uint8_t pad_16[0x12];",
+                 "};",
+                 "uint64_t sub_1000(uint64_t x1) {",
+                 "    struct s_1000_1 local_28;",
+                 "    local_28.field_4 = x1;",
+                 "    return sub_9000((uint64_t)&local_28) /* arguments inferred */;",
+                 "}"]
+        unit = T.zword_unit(lines, L.ABI_A64, lambda n: "unresolved:" + n, set())
+        for offset in ("0", "4", "c", "e"):
+            self.assertIn(f"_Static_assert(__builtin_offsetof(struct s_1000_1, field_{offset}) == 0x{offset},",
+                          unit.source)
+        self.assertIn('_Static_assert(sizeof(struct s_1000_1) == 0x28, "s_1000_1 size");', unit.source)
+        self.assertIn("uint64_t field_4 __attribute__((packed));", unit.source)
+
+    def test_frame_object_definitions_compile_with_their_assertions(self):
+        # The assertions hold under the compiler the replay uses: C's own
+        # layout for aligned fields, one byte of alignment for packed ones,
+        # 128-bit fields included.
+        cc = shutil.which("clang") or shutil.which("gcc")
+        if not cc:
+            self.skipTest("no C compiler")
+        body = "\n".join([
+            "struct s_1000_1 {", "    uint32_t field_0;", "    uint8_t pad_4[4];", "    uint64_t field_8;",
+            "    uint8_t pad_10[0x18];", "};",
+            "struct s_1000_2 {", "    uint32_t field_0 __attribute__((packed));",
+            "    uint64_t field_4 __attribute__((packed));", "    uint16_t field_c __attribute__((packed));",
+            "    uint64_t field_e __attribute__((packed));", "    uint8_t pad_16[0x12];", "};",
+            "struct s_1000_3 {", "    uint8_t pad_0[8];", "    uint128_t field_8 __attribute__((packed));",
+            "    uint64_t field_18 __attribute__((packed));", "    uint8_t pad_20[4];", "};",
+            "struct s_1000_4 {", "    uint128_t field_0;", "    uint8_t pad_10[0x10];", "};"])
+        checked = T.zword_struct_asserts(body)
+        self.assertEqual(checked.count("_Static_assert(sizeof("), 4)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "unit.c")
+            with open(path, "w") as f:
+                f.write("#include <stdint.h>\ntypedef unsigned __int128 uint128_t;\n" + checked + "\n")
+            done = subprocess.run([cc, "-std=gnu11", "-fsyntax-only", path], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_destructor_callee_is_spelled_as_one_identifier(self):
         # A nested destructor name stays one callee during C lowering.
         lines = ["uint64_t SampleStore::ViewError::~ViewError(uint64_t x0) {",
@@ -593,6 +722,57 @@ class DialectFairness(unittest.TestCase):
                  "}"]
         unit = T.zword_unit(lines, L.ABI_MS, lambda n: "unresolved:" + n, set())
         self.assertIn("return zr_icall((zr_u64)(*(uint64_t*)0x1801e8208), 0, (zr_u64[]){0})", unit.source)
+        self.assertEqual(unit.callees, {})
+
+    def test_tail_call_through_a_pointer_with_unknown_arguments_passes_none(self):
+        # The resolver-thunk tail call `return ((*v1)(?));`: like `f(?)`, the
+        # text knows no argument, so none is passed (before, `?` reached the
+        # compiler: `expected expression`).
+        lines = ["uint64_t sub_1000() {",
+                 "    uint64_t v1 = sub_2000();",
+                 "    return ((*v1)(?)); /* tail call */",
+                 "}"]
+        unit = T.zword_unit(lines, L.ABI_MS, lambda n: "fn:0x2000", set())
+        self.assertIn("return (zr_icall((zr_u64)(v1), 0, (zr_u64[]){0}));", unit.source)
+        self.assertNotIn("(?)", unit.source)
+
+    def test_an_import_pointer_name_is_the_pointer_its_slot_holds(self):
+        # The use-types layer prints a load of a Mach-O `__got` entry bound to
+        # an import as the import's address, with the entry's address after
+        # it. The replay reads the entry, as the load did.
+        lines = ["uint64_t sub_19174(uint64_t x0) {",
+                 "    uint64_t v2 = *(uint64_t*)&NSPOSIXErrorDomain /* 0x3e3d98, import pointer */;",
+                 "    if (x0 == (uint64_t)&_os_log_default /* 0x3e3de8, import pointer */) return v2;",
+                 "    return sub_2000(&kCFAllocatorDefault /* 0x3e3e38, import pointer */);",
+                 "}"]
+        unit = T.zword_unit(lines, L.ABI_A64, lambda n: "unresolved:" + n, set())
+        self.assertIn("uint64_t v2 = *(uint64_t*)(*(zr_u64*)0x3e3d98ULL);", unit.source)
+        self.assertIn("x0 == ((uint64_t)*(zr_u64*)0x3e3de8ULL)", unit.source)
+        self.assertIn("(*(zr_u64*)0x3e3e38ULL)", unit.source)
+        for name in ("NSPOSIXErrorDomain", "_os_log_default", "kCFAllocatorDefault"):
+            self.assertNotIn(name, unit.source)
+        self.assertIn("constants printed as strings or data names replayed as their addresses", unit.notes)
+
+    def test_a_function_stored_to_a_code_pointer_global_is_a_code_pointer(self):
+        # The use-types layer: `extern code_ptr_t g;` and `g = sub_X;`. The
+        # global is the code pointer at its address and the designator the
+        # function's address as one; a function used as any other value is
+        # still its address as an integer.
+        lines = ["uint64_t sub_1000() {",
+                 "    extern code_ptr_t g_1400353a0, g_140035398;",
+                 "    extern uint64_t g_140035370;",
+                 "    g_1400353a0 = sub_140005460;",
+                 "    g_140035398 = 0;",
+                 "    g_140035370 = (uint64_t)sub_140007d20;",
+                 "    return (uint64_t)sub_140007d20;",
+                 "}"]
+        unit = T.zword_unit(lines, L.ABI_MS, lambda n: "unresolved:" + n, set())
+        self.assertIn("#define g_1400353a0 (*(code_ptr_t*)0x1400353a0ULL)", unit.source)
+        self.assertIn("#define g_140035398 (*(code_ptr_t*)0x140035398ULL)", unit.source)
+        self.assertIn("g_1400353a0 = ((code_ptr_t)0x140005460ULL);", unit.source)
+        self.assertIn("g_140035370 = (uint64_t)((zr_u64)0x140007d20ULL);", unit.source)
+        self.assertIn("return (uint64_t)((zr_u64)0x140007d20ULL);", unit.source)
+        self.assertNotIn("sub_140005460", unit.source)
         self.assertEqual(unit.callees, {})
 
     def test_recursive_call_with_fewer_arguments_compiles_as_a_call_to_itself(self):

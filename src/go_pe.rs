@@ -18,7 +18,12 @@ use crate::{
 
 const BUILD_INFO_MAGIC: &[u8] = b"\xff Go buildinf:";
 const MAX_BUILD_INFO_PROBE: u64 = 64 * 1024;
-const MAX_MODULE_BYTES: u64 = 4 * 1024 * 1024;
+/// One streamed read of the Go module search. The search never holds more
+/// than this much of `.data`, whatever the section's size.
+const MODULE_SEARCH_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+/// Ceiling on the streamed module search, so a declared section cannot force
+/// an unbounded scan. Exceeding it is an explicit error, never a silent skip.
+const MAX_MODULE_SEARCH_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_TABLE_BYTES_READ: u64 = 32 * 1024 * 1024;
 const MAX_MODULE_CANDIDATES: usize = 16;
 const MODULE_PREFIX_WORDS: usize = 24;
@@ -61,13 +66,16 @@ pub(crate) fn parse(
     limit: usize,
 ) -> Result<Option<GoImageFunctions>> {
     let length = file.len()?;
+    // The module search streams the section through its own reader, so the
+    // cached parser reads stay small however large `.data` is.
+    let scan = file.try_clone()?;
     let cache = ReadCache::new(file);
     match FileKind::parse(&cache).ok() {
         Some(FileKind::Pe32) => {
-            parse_image::<pe::ImageNtHeaders32>(&cache, length, segments, limit)
+            parse_image::<pe::ImageNtHeaders32>(&cache, scan, length, segments, limit)
         }
         Some(FileKind::Pe64) => {
-            parse_image::<pe::ImageNtHeaders64>(&cache, length, segments, limit)
+            parse_image::<pe::ImageNtHeaders64>(&cache, scan, length, segments, limit)
         }
         _ => Ok(None),
     }
@@ -75,6 +83,7 @@ pub(crate) fn parse(
 
 fn parse_image<'data, Headers: ImageNtHeaders>(
     data: impl ReadRef<'data>,
+    scan: ImageInput,
     length: u64,
     segments: &[Segment],
     limit: usize,
@@ -203,20 +212,29 @@ fn parse_image<'data, Headers: ImageNtHeaders>(
         None
     };
     ensure!(
-        module.backed <= MAX_MODULE_BYTES,
+        module.backed <= MAX_MODULE_SEARCH_BYTES,
         "Go PE module search exceeds its data limit"
     );
-    let contents = bytes(data, module.raw.start, module.backed)?;
-    let mut functions =
-        find_index(data, contents, readonly, text, pointer_size, quantum, limit)?
-            .context("Go PE build info found without a verified module and function table")?;
+    let mut functions = find_index(
+        data,
+        scan,
+        module.raw.start..module.raw.start + module.backed,
+        readonly,
+        text,
+        pointer_size,
+        quantum,
+        limit,
+    )?
+    .context("Go PE build info found without a verified module and function table")?;
     functions.stack_abi_version = stack_abi_version;
     Ok(Some(functions))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_index<'data>(
     data: impl ReadRef<'data>,
-    contents: &[u8],
+    mut scan: ImageInput,
+    module: Range<u64>,
     readonly: &Section,
     executable: &Section,
     pointer_size: usize,
@@ -227,59 +245,79 @@ fn find_index<'data>(
     let mut found = None;
     let mut candidates = 0;
     let mut table_bytes = 0;
-    for module in contents
-        .windows(MODULE_PREFIX_WORDS * pointer_size)
-        .step_by(pointer_size)
-    {
-        let Some((address, offset, size)) = candidate(module, readonly, &code, pointer_size) else {
-            continue;
-        };
-        candidates += 1;
-        ensure!(
-            candidates <= MAX_MODULE_CANDIDATES,
-            "Go PE module candidate limit reached"
-        );
-        let header = bytes(data, offset, pc_header_bytes(pointer_size))?;
-        if !matches!(&header[..PC_HEADER_PREFIX_BYTES], [0xf0 | 0xf1, 0xff, 0xff, 0xff, 0, 0, q, size] if *q == quantum && usize::from(*size) == pointer_size)
+    let window_bytes = MODULE_PREFIX_WORDS * pointer_size;
+    // Each read overlaps the previous one by every word but the last, so
+    // every pointer-aligned window of the section is scanned exactly once
+    // without holding the whole section in memory. A 4 MiB `.data` section
+    // used to be the hard limit (H5); only the search chunk is bounded now.
+    let overlap = window_bytes - pointer_size;
+    let mut buffer = Vec::new();
+    let mut start = 0u64;
+    let length = module.end - module.start;
+    while start < length {
+        let chunk_bytes = (length - start).min(MODULE_SEARCH_CHUNK_BYTES);
+        buffer.resize(chunk_bytes as usize, 0);
+        scan.read_exact_at(module.start + start, &mut buffer)
+            .map_err(|_| anyhow!("reading bounded Go PE module search"))?;
+        for window in buffer[..chunk_bytes as usize]
+            .windows(window_bytes)
+            .step_by(pointer_size)
         {
-            continue;
-        }
-        table_bytes += size;
-        ensure!(
-            table_bytes <= MAX_TABLE_BYTES_READ,
-            "Go PE table search exceeds its read limit"
-        );
-        let table = bytes(data, offset, size)?;
-        let Some(text) = go_moduledata::find_text(module, address, table, code.clone())? else {
-            continue;
-        };
-        let recorded_base = word(&header[PC_HEADER_PREFIX_BYTES..], 2, pointer_size);
-        if recorded_base != 0 && recorded_base != text.start {
-            continue;
-        }
-        let Ok(table) = go_pclntab::parse(table, text.clone(), limit) else {
-            continue;
-        };
-        ensure!(found.is_none(), "ambiguous Go PE module and function table");
-        let build_id_range = table.entries.first().and_then(|entry| {
-            let size = entry.end.checked_sub(entry.address)?;
-            if entry.name.as_deref() != Some("go:buildid")
-                || entry.address != text.start
-                || size > 4096
+            let Some((address, offset, size)) = candidate(window, readonly, &code, pointer_size)
+            else {
+                continue;
+            };
+            candidates += 1;
+            ensure!(
+                candidates <= MAX_MODULE_CANDIDATES,
+                "Go PE module candidate limit reached"
+            );
+            let header = bytes(data, offset, pc_header_bytes(pointer_size))?;
+            if !matches!(&header[..PC_HEADER_PREFIX_BYTES], [0xf0 | 0xf1, 0xff, 0xff, 0xff, 0, 0, q, size] if *q == quantum && usize::from(*size) == pointer_size)
             {
-                return None;
+                continue;
             }
-            let offset = executable.file_offset(entry.address, size)?;
-            let raw = bytes(data, offset, size).ok()?;
-            crate::image::go_build_id_bytes(raw).then_some(entry.address..entry.end)
-        });
-        found = Some(GoImageFunctions {
-            table_file_offset: offset,
-            table,
-            build_id_range,
-            stack_abi_version: None,
-            recovery_non_code: Ok(Vec::new()),
-        });
+            table_bytes += size;
+            ensure!(
+                table_bytes <= MAX_TABLE_BYTES_READ,
+                "Go PE table search exceeds its read limit"
+            );
+            let table = bytes(data, offset, size)?;
+            let Some(text) = go_moduledata::find_text(window, address, table, code.clone())? else {
+                continue;
+            };
+            let recorded_base = word(&header[PC_HEADER_PREFIX_BYTES..], 2, pointer_size);
+            if recorded_base != 0 && recorded_base != text.start {
+                continue;
+            }
+            let Ok(table) = go_pclntab::parse(table, text.clone(), limit) else {
+                continue;
+            };
+            ensure!(found.is_none(), "ambiguous Go PE module and function table");
+            let build_id_range = table.entries.first().and_then(|entry| {
+                let size = entry.end.checked_sub(entry.address)?;
+                if entry.name.as_deref() != Some("go:buildid")
+                    || entry.address != text.start
+                    || size > 4096
+                {
+                    return None;
+                }
+                let offset = executable.file_offset(entry.address, size)?;
+                let raw = bytes(data, offset, size).ok()?;
+                crate::image::go_build_id_bytes(raw).then_some(entry.address..entry.end)
+            });
+            found = Some(GoImageFunctions {
+                table_file_offset: offset,
+                table,
+                build_id_range,
+                stack_abi_version: None,
+                recovery_non_code: Ok(Vec::new()),
+            });
+        }
+        if chunk_bytes < MODULE_SEARCH_CHUNK_BYTES {
+            break;
+        }
+        start += chunk_bytes - overlap as u64;
     }
     Ok(found)
 }
@@ -400,8 +438,23 @@ mod tests {
         ] {
             put_word(module, index, pointer_size, value);
         }
-        let index = |file: &[u8], module: &[u8]| {
-            find_index(file, module, &readonly, &code, pointer_size, 1, 1)
+        let index = |file: &[u8], contents: &[u8]| {
+            // The search streams the section through an input of its own;
+            // append the module bytes to the file that backs the table.
+            let mut bytes = file.to_vec();
+            bytes.extend_from_slice(contents);
+            let scan = ImageInput::from_bytes(std::sync::Arc::from(bytes));
+            let start = file.len() as u64;
+            find_index(
+                file,
+                scan,
+                start..start + contents.len() as u64,
+                &readonly,
+                &code,
+                pointer_size,
+                1,
+                1,
+            )
         };
         let parsed = index(&file, &contents)?.context("missing index")?;
         assert_eq!(parsed.table_file_offset, 0x20);
@@ -419,6 +472,229 @@ mod tests {
         assert!(index(&file, &contents)?.is_some());
         put_word(&mut contents[pointer_size..], 1, pointer_size, 0x4010);
         assert!(index(&file, &contents)?.is_none());
+        Ok(())
+    }
+
+    const IMAGE_BASE: u64 = 0x1_4000_0000;
+
+    fn put16(bytes: &mut [u8], offset: usize, value: u16) {
+        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put32(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put64(bytes: &mut [u8], offset: usize, value: u64) {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    struct GoPeFixture {
+        bytes: Vec<u8>,
+        segments: Vec<Segment>,
+    }
+
+    /// A PE32+ image whose `.text`, `.rdata` and `.data` sections carry one
+    /// verified Go 1.20 pclntab of `functions` rows (16-byte functions from
+    /// the start of `.text`) and one runtime moduledata record at
+    /// `module_offset` inside `.data`. The build info marker sits at the
+    /// start of `.data`.
+    fn go_pe_fixture(functions: usize, module_offset: u64, data_size: u64) -> GoPeFixture {
+        const HEADER: u64 = 0x200;
+        const OPTIONAL: usize = 0x98;
+        const SECTIONS: usize = 0x188;
+        let functab = 96u64;
+        let terminal = 0x10 + 16 * functions as u64;
+        let record_start = (8 * functions as u64 + 4).next_multiple_of(8);
+        let pcln_len = functab + record_start + 48 * functions as u64;
+        let text_size = (terminal + 0x100).max(0x1000);
+        let rdata_rva = (0x1000 + text_size).next_multiple_of(0x1000);
+        let pcln_vm = IMAGE_BASE + rdata_rva;
+        let data_rva = (rdata_rva + pcln_len).next_multiple_of(0x1000);
+        let image_size = data_rva + data_size;
+        assert!(image_size <= u64::from(u32::MAX));
+        assert!(module_offset + (MODULE_PREFIX_WORDS * 8) as u64 <= data_size);
+        let text_raw = HEADER;
+        let rdata_raw = text_raw + text_size;
+        let data_raw = rdata_raw + pcln_len;
+        let mut bytes = vec![0u8; (data_raw + data_size) as usize];
+        bytes[..2].copy_from_slice(b"MZ");
+        put32(&mut bytes, 0x3c, 0x80);
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        put16(&mut bytes, 0x84, pe::IMAGE_FILE_MACHINE_AMD64.0);
+        put16(&mut bytes, 0x86, 3);
+        put16(&mut bytes, 0x94, 240);
+        put16(&mut bytes, 0x96, pe::IMAGE_FILE_EXECUTABLE_IMAGE.0);
+        put16(&mut bytes, OPTIONAL, pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        put64(&mut bytes, OPTIONAL + 24, IMAGE_BASE);
+        put32(&mut bytes, OPTIONAL + 32, 0x1000);
+        put32(&mut bytes, OPTIONAL + 36, 0x200);
+        put32(&mut bytes, OPTIONAL + 56, image_size as u32);
+        put32(&mut bytes, OPTIONAL + 60, HEADER as u32);
+        put32(&mut bytes, OPTIONAL + 108, 16);
+        let code = pe::IMAGE_SCN_CNT_CODE | pe::IMAGE_SCN_MEM_READ | pe::IMAGE_SCN_MEM_EXECUTE;
+        let readonly = pe::IMAGE_SCN_CNT_INITIALIZED_DATA | pe::IMAGE_SCN_MEM_READ;
+        let writable = readonly | pe::IMAGE_SCN_MEM_WRITE;
+        for (index, (name, rva, raw, size, flags)) in [
+            (*b".text\0\0\0", 0x1000, text_raw, text_size, code),
+            (*b".rdata\0\0", rdata_rva, rdata_raw, pcln_len, readonly),
+            (*b".data\0\0\0", data_rva, data_raw, data_size, writable),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = SECTIONS + index * 40;
+            bytes[at..at + 8].copy_from_slice(&name);
+            put32(&mut bytes, at + 8, size as u32);
+            put32(&mut bytes, at + 12, rva as u32);
+            put32(&mut bytes, at + 16, size as u32);
+            put32(&mut bytes, at + 20, raw as u32);
+            put32(&mut bytes, at + 36, flags.0);
+        }
+        {
+            let table = &mut bytes[rdata_raw as usize..data_raw as usize];
+            table[..8].copy_from_slice(&[0xf1, 0xff, 0xff, 0xff, 0, 0, 1, 8]);
+            let header = |index: usize| 8 + index * 8;
+            put64(table, header(0), functions as u64);
+            put64(table, header(3), 72);
+            put64(table, header(4), 80);
+            put64(table, header(5), 88);
+            put64(table, header(6), 88);
+            put64(table, header(7), functab);
+            table[72..76].copy_from_slice(b"foo\0");
+            for index in 0..functions as u64 {
+                let pc = 0x10 + 16 * index;
+                let at = (functab + 8 * index) as usize;
+                put32(table, at, pc as u32);
+                put32(table, at + 4, (record_start + 48 * index) as u32);
+                let record = (functab + record_start + 48 * index) as usize;
+                put32(table, record, pc as u32);
+            }
+            put32(
+                table,
+                (functab + 8 * functions as u64) as usize,
+                terminal as u32,
+            );
+        }
+        bytes[data_raw as usize..data_raw as usize + BUILD_INFO_MAGIC.len()]
+            .copy_from_slice(BUILD_INFO_MAGIC);
+        {
+            let at = (data_raw + module_offset) as usize;
+            let module = &mut bytes[at..at + MODULE_PREFIX_WORDS * 8];
+            let mut word = |index: usize, value: u64| put64(module, index * 8, value);
+            word(0, pcln_vm);
+            word(1, pcln_vm + 72);
+            word(2, 8);
+            word(3, 8);
+            word(4, pcln_vm + 80);
+            word(7, pcln_vm + 88);
+            word(10, pcln_vm + 88);
+            word(13, pcln_vm + functab);
+            word(14, pcln_len - functab);
+            word(15, pcln_len - functab);
+            word(16, pcln_vm + functab);
+            word(17, functions as u64 + 1);
+            word(18, functions as u64 + 1);
+            word(20, IMAGE_BASE + 0x1000 + 0x10);
+            word(21, IMAGE_BASE + 0x1000 + terminal);
+            word(22, IMAGE_BASE + 0x1000);
+            word(23, IMAGE_BASE + 0x1000 + terminal);
+        }
+        let segment = |address, raw, size, readable, writable, executable| Segment {
+            name: None,
+            address,
+            memory_size: size,
+            file_offset: raw,
+            file_size: size,
+            readable,
+            writable,
+            executable,
+        };
+        GoPeFixture {
+            bytes,
+            segments: vec![
+                segment(IMAGE_BASE + 0x1000, text_raw, text_size, true, false, true),
+                segment(pcln_vm, rdata_raw, pcln_len, true, false, false),
+                segment(
+                    IMAGE_BASE + data_rva,
+                    data_raw,
+                    data_size,
+                    true,
+                    true,
+                    false,
+                ),
+            ],
+        }
+    }
+
+    fn parse_fixture(fixture: GoPeFixture, limit: usize) -> Result<Option<GoImageFunctions>> {
+        let input = ImageInput::from_bytes(std::sync::Arc::from(fixture.bytes));
+        parse(input, &fixture.segments, limit)
+    }
+
+    /// H5: a fixed 20,000-function cap hid every later Go function from
+    /// discovery and naming. The pclntab's own row checks bound the count.
+    #[test]
+    fn h5_go_tables_keep_functions_past_the_old_cap() -> Result<()> {
+        let functions = 20_001;
+        let fixture = go_pe_fixture(functions, 0x100, 0x1000);
+        let parsed =
+            parse_fixture(fixture, crate::image::MAX_GO_FUNCTIONS)?.context("missing Go image")?;
+        assert_eq!(parsed.table.total, functions);
+        assert_eq!(parsed.table.entries.len(), functions);
+        assert!(!parsed.table.truncated);
+        let last = parsed.table.entries.last().context("missing last entry")?;
+        assert_eq!(
+            last.address,
+            IMAGE_BASE + 0x1000 + 0x10 + 16 * (functions as u64 - 1)
+        );
+        assert_eq!(last.end, last.address + 0x10);
+        assert_eq!(last.name.as_deref(), Some("foo"));
+        Ok(())
+    }
+
+    /// H5: a `.data` section over 4 MiB refused the whole Go image before the
+    /// module search began, although the runtime moduledata record can sit
+    /// anywhere in the section.
+    #[test]
+    fn h5_go_module_search_reaches_beyond_the_old_section_limit() -> Result<()> {
+        let functions = 2;
+        let module_offset = 5 * 1024 * 1024;
+        let fixture = go_pe_fixture(functions, module_offset, 6 * 1024 * 1024);
+        let parsed =
+            parse_fixture(fixture, crate::image::MAX_GO_FUNCTIONS)?.context("missing Go image")?;
+        assert_eq!(parsed.table.total, functions);
+        assert_eq!(parsed.table.entries.len(), functions);
+        assert_eq!(parsed.table.entries[0].address, IMAGE_BASE + 0x1000 + 0x10);
+        assert!(!parsed.table.truncated);
+        Ok(())
+    }
+
+    /// H5: the streamed module search must cover a record whose 24-word
+    /// window crosses a chunk boundary and one at the very end of the
+    /// section. Dropping the per-chunk overlap would miss the first.
+    #[test]
+    fn h5_go_module_search_covers_chunk_boundaries() -> Result<()> {
+        let functions = 2;
+        let window = (MODULE_PREFIX_WORDS * 8) as u64;
+        for (module_offset, data_size) in [
+            // The first window past the one chunk 0 can hold: only the full
+            // per-chunk overlap recovers it.
+            (
+                MODULE_SEARCH_CHUNK_BYTES - window + 8,
+                MODULE_SEARCH_CHUNK_BYTES + 0x100,
+            ),
+            // The last window of the section, in a partial final chunk.
+            (
+                2 * MODULE_SEARCH_CHUNK_BYTES + 0x2000 - window,
+                2 * MODULE_SEARCH_CHUNK_BYTES + 0x2000,
+            ),
+        ] {
+            let fixture = go_pe_fixture(functions, module_offset, data_size);
+            let parsed = parse_fixture(fixture, crate::image::MAX_GO_FUNCTIONS)?
+                .context("missing Go image")?;
+            assert_eq!(parsed.table.entries.len(), functions);
+        }
         Ok(())
     }
 }

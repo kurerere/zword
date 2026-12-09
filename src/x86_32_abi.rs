@@ -20,6 +20,14 @@
 //! - the caller removing the bytes it passed right after the call
 //!   (`add esp, N`, `pop ecx`; inferred `__cdecl`, [`I386Basis::CallerCleanup`]).
 //!
+//! The same register evidence fixes a function's own interface: a function
+//! whose entry reads ECX or EDX before writing them is `__thiscall` or
+//! `__fastcall` (see [`own_convention`]), so its parameter list names those
+//! registers and not only the stack words its returns pop. A body that
+//! reads another register at entry, which no 32-bit convention passes,
+//! keeps the convention its returns show; a read of the frame pointer EBP
+//! is no such register, because a prologue helper may set it.
+//!
 //! Where none applies, or the evidence disagrees, the call keeps its opaque
 //! effect with a reason saying which. A modeled call is `Effect::AbiCall`
 //! under [`CallConvention::I386`], followed, when the callee pops bytes, by
@@ -120,6 +128,9 @@ pub enum I386Basis {
     CallerCleanup,
     /// The function's own returns (its own interface).
     OwnReturns,
+    /// The registers the function's own entry reads (its own interface):
+    /// ECX for `__thiscall`, ECX and EDX for `__fastcall`.
+    OwnEntry,
     /// The Control Flow Guard check slot the load configuration declares
     /// (observed): `__guard_check_icall_fptr`, called with the target in
     /// ECX and removing nothing.
@@ -134,6 +145,7 @@ impl I386Basis {
             Self::ImportPrototype => "import prototype",
             Self::CallerCleanup => "caller cleanup",
             Self::OwnReturns => "own returns",
+            Self::OwnEntry => "own entry registers",
             Self::GuardCheck => "load config guard check",
         }
     }
@@ -165,8 +177,14 @@ pub(crate) struct CalleeStack {
     pub ecx: bool,
     pub edx: bool,
     /// A register outside the conventions' inputs read before it is
-    /// written (EAX, EBX, ESI, EDI, EBP), other than to save it.
+    /// written (EAX, EBX, ESI, EDI, EBP), other than to save it. The first
+    /// such register, named in the call-site messages; [`Self::others`] has
+    /// the whole set.
     pub other: Option<&'static str>,
+    /// Every register outside the conventions' inputs read before it is
+    /// written, by [`REGISTERS`] bit. The walk fills it; the warning text
+    /// names only [`Self::other`], so [`Self::parse`] leaves it empty.
+    pub others: u8,
     /// Bytes of stack arguments the callee reads above its return address.
     pub stack_read: u16,
     /// The address of an argument slot is used as a value: the callee may
@@ -190,6 +208,7 @@ impl Default for CalleeStack {
             ecx: false,
             edx: false,
             other: None,
+            others: 0,
             stack_read: 0,
             escapes: false,
             probe: false,
@@ -246,7 +265,7 @@ fn pe32_guard_slot(image: &Image, key: u64) -> Option<u64> {
 }
 
 /// The import slots of a PE32 image, read once per image and thread.
-fn pe32_imports(image: &Image, key: u64) -> Option<std::sync::Arc<PeImportIndex>> {
+pub(crate) fn pe32_imports(image: &Image, key: u64) -> Option<std::sync::Arc<PeImportIndex>> {
     if let Some(known) = IMPORTS.with(|cache| {
         cache
             .borrow()
@@ -359,6 +378,7 @@ const REGISTERS: [(Register, &str); 8] = [
     (Register::EDI, "edi"),
 ];
 const ESP: usize = 4;
+const EBP: usize = 5;
 /// EAX, ECX and EDX: what a call under every convention may change.
 const VOLATILE: u8 = 0b111;
 
@@ -367,6 +387,19 @@ fn is_high_byte(register: Register) -> bool {
         register,
         Register::AH | Register::CH | Register::DH | Register::BH
     )
+}
+
+/// The bytes of a register root an 8-, 16- or 32-bit access covers: bit 0
+/// is the low byte, bit 1 the high byte (AH, CH, DH, BH).
+fn byte_mask(register: Register) -> u8 {
+    if is_high_byte(register) {
+        return 0b0010;
+    }
+    match register.size() {
+        1 => 0b0001,
+        2 => 0b0011,
+        _ => 0b1111,
+    }
 }
 
 fn index_of(register: Register) -> Option<usize> {
@@ -509,6 +542,45 @@ fn attribute_import_slots(graph: &mut FunctionGraph, imports: &crate::pe_metadat
                 target: target.clone(),
             }));
         }
+    }
+}
+
+/// The import slot a PE i386 transfer's annotation names, when the graph's
+/// bytes show it as [`attribute_import_slots`] found it: `call` / `jmp
+/// dword ptr [slot]` at the transfer itself, or `call reg` / `jmp reg`
+/// with `mov reg, [slot]` at the annotation's load address. A stored
+/// annotation that the bytes do not show gives `None`.
+pub(crate) fn witnessed_import_slot(
+    blocks: &[crate::analysis::Block],
+    record: &InstructionRecord,
+) -> Option<u64> {
+    let annotation = record.pe_import.as_ref()?;
+    let slot = annotation.use_site.slot_address;
+    if annotation.target.slot_address != slot || annotation.use_site.setup_address.is_some() {
+        return None;
+    }
+    let transfer = decode(record)?;
+    if !matches!(transfer.code(), Code::Call_rm32 | Code::Jmp_rm32) {
+        return None;
+    }
+    match transfer.op0_kind() {
+        OpKind::Memory => (absolute_slot(&transfer) == Some(slot)
+            && annotation.use_site.load_address == record.address)
+            .then_some(slot),
+        OpKind::Register => {
+            let load = blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .find(|load| load.address == annotation.use_site.load_address)?;
+            let mov = decode(load)?;
+            (mov.mnemonic() == Mnemonic::Mov
+                && mov.op0_kind() == OpKind::Register
+                && mov.op0_register() == transfer.op0_register()
+                && mov.op1_kind() == OpKind::Memory
+                && absolute_operand(&mov) == Some(slot))
+            .then_some(slot)
+        }
+        _ => None,
     }
 }
 
@@ -756,6 +828,7 @@ pub(crate) fn summarize_graph(
                 if summary.other.is_none() {
                     summary.other = tail.other;
                 }
+                summary.others |= tail.others;
                 tail.pops.ok()
             }
             ExitKind::Unresolved => None,
@@ -812,15 +885,16 @@ fn observe_body(
         if index == ESP || skipped == Some(index) || state.entry & (1 << index) == 0 {
             continue;
         }
-        // Low bytes the body wrote itself on every path.
-        if !is_high_byte(used.register()) && used.register().size() <= usize::from(state.low[index])
-        {
+        // Bytes the body wrote itself on every path.
+        let read = byte_mask(used.register());
+        if (read & !state.written_bytes[index]) == 0 {
             continue;
         }
         match index {
             1 => summary.ecx = true,
             2 => summary.edx = true,
             _ => {
+                summary.others |= 1 << index;
                 summary.other.get_or_insert(REGISTERS[index].1);
             }
         }
@@ -974,10 +1048,10 @@ pub(crate) struct State {
     /// Registers that may still hold their value from entry (bit per
     /// [`REGISTERS`] entry).
     entry: u8,
-    /// Bytes of each register's low part written on every path (1 after
-    /// `mov al, ...`, 2 after `mov ax, ...`): a read of no more than those
-    /// bytes reads no entry value.
-    low: [u8; 8],
+    /// Bytes of each register written on every path, by [`byte_mask`]: a
+    /// read of only those bytes reads no entry value. `mov cl, ...` marks
+    /// the low byte, `mov ch, ...` the high one, `mov cx, ...` both.
+    written_bytes: [u8; 8],
     /// The import slot each register was loaded from on every path, and
     /// the address of the load.
     slots: [Option<(u64, u64)>; 8],
@@ -989,7 +1063,7 @@ impl State {
             esp: Some(0),
             ebp: None,
             entry: 0xff,
-            low: [0; 8],
+            written_bytes: [0; 8],
             slots: [None; 8],
         }
     }
@@ -1000,19 +1074,19 @@ impl State {
         let conflict = matches!((self.esp, other.esp), (Some(a), Some(b)) if a != b);
         let same = |a: Option<i64>, b: Option<i64>| if a == b { a } else { None };
         let mut slots = [None; 8];
-        let mut low = [0; 8];
+        let mut written_bytes = [0; 8];
         for index in 0..8 {
             if self.slots[index] == other.slots[index] {
                 slots[index] = self.slots[index];
             }
-            low[index] = self.low[index].min(other.low[index]);
+            written_bytes[index] = self.written_bytes[index] & other.written_bytes[index];
         }
         (
             Self {
                 esp: same(self.esp, other.esp),
                 ebp: same(self.ebp, other.ebp),
                 entry: self.entry | other.entry,
-                low,
+                written_bytes,
                 slots,
             },
             conflict,
@@ -1224,10 +1298,7 @@ fn transfer(
                     written |= 1 << index;
                 } else {
                     partly |= 1 << index;
-                    if !is_high_byte(used.register()) {
-                        let size = used.register().size() as u8;
-                        state.low[index] = state.low[index].max(size);
-                    }
+                    state.written_bytes[index] |= byte_mask(used.register());
                 }
             }
             OpAccess::CondWrite | OpAccess::ReadCondWrite => partly |= 1 << index,
@@ -1245,6 +1316,13 @@ fn transfer(
     }
     state.entry &= !written;
     for index in 0..8 {
+        if written & (1 << index) != 0 {
+            // No byte of the entry value is left on this path. The mask
+            // must say so too: paths join it with AND, and a partly
+            // written path on the other side would otherwise restore a
+            // byte that this path overwrote whole.
+            state.written_bytes[index] = 0b1111;
+        }
         if (written | partly) & (1 << index) != 0 {
             state.slots[index] = None;
         }
@@ -1989,7 +2067,17 @@ pub(crate) fn header_conventions(
 }
 
 /// The convention a PE i386 function's own interface is summarised under:
-/// `__cdecl` or `__stdcall` after its own returns.
+/// `__fastcall` or `__thiscall` when its entry reads ECX or EDX before
+/// writing them, otherwise `__cdecl` or `__stdcall` after its own returns.
+///
+/// A function that reads ECX at entry takes it as `this` (`__thiscall`) or
+/// as its first argument (`__fastcall`); one that reads EDX too takes both
+/// as arguments. A body whose entry reads another register, which no 32-bit
+/// convention passes, keeps the convention its returns show: the register
+/// evidence is not enough to pick one, and guessing would put an argument
+/// list on a function that does not have it. The frame pointer EBP is
+/// excepted: a prologue helper may set it without this walk modelling the
+/// helper's write.
 pub(crate) fn own_convention(ir: &crate::ir::FunctionIr) -> CallConvention {
     let mut pops: Option<u16> = None;
     let mut mixed = false;
@@ -2007,15 +2095,97 @@ pub(crate) fn own_convention(ir: &crate::ir::FunctionIr) -> CallConvention {
         }
     }
     let pops = if mixed { 0 } else { pops.unwrap_or(0) };
+    let by_returns = if pops > 0 {
+        I386Kind::Stdcall
+    } else {
+        I386Kind::Cdecl
+    };
+    let (kind, basis) = match entry_registers(ir) {
+        Some((true, true)) => (I386Kind::Fastcall, I386Basis::OwnEntry),
+        Some((true, false)) => (I386Kind::Thiscall, I386Basis::OwnEntry),
+        // EDX without ECX: the second register argument is read, as a
+        // callee's summary reads it (see `decide`'s `kind_for`).
+        Some((false, true)) => (I386Kind::Fastcall, I386Basis::OwnEntry),
+        Some((false, false)) | None => (by_returns, I386Basis::OwnReturns),
+    };
     CallConvention::I386(I386Call {
-        kind: if pops > 0 {
-            I386Kind::Stdcall
-        } else {
-            I386Kind::Cdecl
-        },
+        kind,
         callee_pops: pops,
         stack_words: None,
-        basis: I386Basis::OwnReturns,
+        basis,
+    })
+}
+
+/// The entry values of ECX and EDX that the function's own body reads,
+/// followed exactly as a callee's interface is (see [`summarize_graph`]): a
+/// push or zeroing idiom only saves a register, a write of some of the
+/// register's bytes leaves the others an entry value, and a call clobbers
+/// the volatile registers. `None` when the body reads another register at
+/// entry, or an instruction does not decode: its interface is then not one
+/// the model understands. EBP alone is no such register (see below).
+fn entry_registers(ir: &crate::ir::FunctionIr) -> Option<(bool, bool)> {
+    let graph = own_graph(ir)?;
+    let summary = summarize_graph(&graph, &|_| false, &|_| None, &mut |_| CalleeStack {
+        pops: Err("depth".to_owned()),
+        ..CalleeStack::default()
+    });
+    // EBP is the frame pointer. A prologue helper (MSVC's __SEH_prolog4,
+    // __EH_prolog3) sets it with a call the walk does not model, so a read
+    // of EBP is no evidence against the register arguments. Any other
+    // register read at entry is outside every 32-bit convention here.
+    if (summary.others & !(1 << EBP)) != 0 {
+        return None;
+    }
+    Some((summary.ecx, summary.edx))
+}
+
+/// The instructions of a lifted function as the graph the summary walk
+/// reads: the same blocks, successors and bytes, with no imports (a call to
+/// an import is opaque to the walk, as it is to an unknown callee).
+fn own_graph(ir: &crate::ir::FunctionIr) -> Option<FunctionGraph> {
+    let mut blocks = Vec::with_capacity(ir.blocks.len());
+    for block in &ir.blocks {
+        let mut instructions = Vec::with_capacity(block.instructions.len());
+        for instruction in &block.instructions {
+            let record = InstructionRecord {
+                address: instruction.address,
+                size: instruction.size,
+                bytes: instruction.bytes.as_str().to_owned(),
+                text: String::new(),
+                flow: String::new(),
+                successors: Vec::new(),
+                thumb_it: None,
+                jump_table: None,
+                go_call: None,
+                pe_import: instruction.pe_import.clone(),
+                xbe_kernel_import: None,
+            };
+            // An instruction whose bytes do not decode may read any
+            // register, so the walks cannot claim the body ignores one.
+            decode(&record)?;
+            instructions.push(record);
+        }
+        blocks.push(crate::analysis::Block {
+            start: block.start,
+            instructions,
+            successors: block.successors.clone(),
+        });
+    }
+    Some(FunctionGraph {
+        schema_version: ir.source_schema_version,
+        stage: "lifted".to_owned(),
+        format: "pe".to_owned(),
+        architecture: "i386".to_owned(),
+        arm_mode: None,
+        entry: ir.entry,
+        limits: SUMMARY_LIMITS,
+        status: ir.status,
+        boundary_confidence: ir.boundary_confidence,
+        instruction_count: blocks.iter().map(|block| block.instructions.len()).sum(),
+        blocks,
+        exception_cleanup: None,
+        call_targets: Vec::new(),
+        warnings: Vec::new(),
     })
 }
 

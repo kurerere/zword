@@ -21,7 +21,7 @@
  *  - zw_effect(), the IR effects zword prints as `__kind_fields(reg=value,
  *    ...)` with results read as `.reg` or written to `&reg=var`;
  *  - stops for what zword marks as not expressible: `__opaque`,
- *    `__unknown_continuation`, `__jump_indirect`, unknown values. Reaching
+ *    `__unknown_continuation`, `__int2c`, `__jump_indirect`, unknown values. Reaching
  *    one ends the run with that reason: the text claims nothing there.
  *
  * It is written for the freestanding replay runtime (zr_runtime.h) but uses
@@ -43,6 +43,11 @@ typedef unsigned __int128 zw_u128;
 typedef unsigned long long uintptr_t;
 typedef _Bool bool;
 typedef unsigned long long flags_t;
+/* A pointer to a function as the text calls one: unspecified parameters and
+ * a 64-bit result. A slot or global that holds only functions' addresses is
+ * declared with it (`extern code_ptr_t g_1400353a0;`), and a function
+ * designator is stored to it without a cast (`g_1400353a0 = sub_140005460;`). */
+typedef uint64_t (*code_ptr_t)();
 #define true 1
 #define false 0
 #define INT8_MIN (-128)

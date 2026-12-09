@@ -440,9 +440,11 @@ fn a_modeled_caller_decompiles_with_its_arguments_and_a_known_stack() {
         },
     );
     let output = run(&caller, &Context::current());
+    // A caller with a direct call selects row 84, which models its calls
+    // as row 79 does and also names PE32 import thunks (none here).
     assert_eq!(
         crate::decompile::profile::base_profile_id(output.profile.id),
-        crate::decompile::profile::I386_ABI_PROFILE
+        crate::decompile::profile::PE_I386_IMPORT_THUNKS_PROFILE
     );
     let text: Vec<&str> = output
         .decompilation
@@ -464,4 +466,363 @@ fn a_modeled_caller_decompiles_with_its_arguments_and_a_known_stack() {
         "{text}\n{:?}",
         output.decompilation.unknowns
     );
+}
+
+/// The convention `own_convention` reads from one hand-built body.
+fn own(code: &[u8]) -> I386Call {
+    let graph = graph(vec![block(0x401000, code, &[])]);
+    let ir = crate::ir::lift_function_for_schema(&graph, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
+    match own_convention(&ir) {
+        CallConvention::I386(call) => call,
+        other => panic!("unexpected convention: {other:?}"),
+    }
+}
+
+/// The parameter names of a decompiled function's header line, in order.
+fn parameter_names(header: &str) -> Vec<String> {
+    let inside = header
+        .split_once('(')
+        .expect("a header has an argument list")
+        .1
+        .split_once(')')
+        .expect("a header closes its argument list")
+        .0;
+    if inside.is_empty() {
+        return Vec::new();
+    }
+    inside
+        .split(", ")
+        .map(|param| {
+            param
+                .rsplit(' ')
+                .next()
+                .expect("a parameter has a name")
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn entry_register_reads_pick_the_functions_own_convention() {
+    // mov eax, [ecx+4]; add eax, edx; add eax, [esp+4]; ret 4:
+    // both register arguments and one stack argument.
+    let fastcall = own(&[
+        0x8b, 0x41, 0x04, 0x03, 0xc2, 0x03, 0x44, 0x24, 0x04, 0xc2, 0x04, 0x00,
+    ]);
+    assert_eq!(
+        (fastcall.kind, fastcall.callee_pops, fastcall.basis),
+        (I386Kind::Fastcall, 4, I386Basis::OwnEntry)
+    );
+    // mov eax, [ecx+4]; add eax, [esp+4]; ret 4: ECX alone is `this`.
+    let thiscall = own(&[0x8b, 0x41, 0x04, 0x03, 0x44, 0x24, 0x04, 0xc2, 0x04, 0x00]);
+    assert_eq!(
+        (thiscall.kind, thiscall.callee_pops, thiscall.basis),
+        (I386Kind::Thiscall, 4, I386Basis::OwnEntry)
+    );
+    // mov eax, [esp+4]; add eax, [esp+8]; ret: no register argument.
+    let cdecl = own(&[0x8b, 0x44, 0x24, 0x04, 0x03, 0x44, 0x24, 0x08, 0xc3]);
+    assert_eq!(
+        (cdecl.kind, cdecl.callee_pops, cdecl.basis),
+        (I386Kind::Cdecl, 0, I386Basis::OwnReturns)
+    );
+    // The same body with `ret 8` is __stdcall.
+    let stdcall = own(&[
+        0x8b, 0x44, 0x24, 0x04, 0x03, 0x44, 0x24, 0x08, 0xc2, 0x08, 0x00,
+    ]);
+    assert_eq!(
+        (stdcall.kind, stdcall.callee_pops, stdcall.basis),
+        (I386Kind::Stdcall, 8, I386Basis::OwnReturns)
+    );
+    // mov eax, edx; ret: the second register argument without the first.
+    let edx_only = own(&[0x8b, 0xc2, 0xc3]);
+    assert_eq!(
+        (edx_only.kind, edx_only.basis),
+        (I386Kind::Fastcall, I386Basis::OwnEntry)
+    );
+}
+
+#[test]
+fn a_register_read_in_a_later_block_is_still_an_argument() {
+    // cmp dword ptr [esp+4], 0; jz L1; mov eax, ecx; ret; L1: mov eax, edx; ret
+    let body = graph(vec![
+        block(
+            0x401000,
+            &[0x83, 0x7c, 0x24, 0x04, 0x00, 0x74, 0x03],
+            &[0x401007, 0x40100a],
+        ),
+        block(0x401007, &[0x8b, 0xc1, 0xc3], &[]),
+        block(0x40100a, &[0x8b, 0xc2, 0xc3], &[]),
+    ]);
+    let ir = crate::ir::lift_function_for_schema(&body, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
+    let CallConvention::I386(call) = own_convention(&ir) else {
+        panic!("a PE i386 function is summarised under the i386 convention");
+    };
+    assert_eq!(
+        (call.kind, call.callee_pops, call.basis),
+        (I386Kind::Fastcall, 0, I386Basis::OwnEntry)
+    );
+}
+
+#[test]
+fn a_byte_written_on_every_path_is_no_entry_value_where_paths_join() {
+    // cmp dword ptr [esp+4], 0; je L; call 0x402000; jmp M;
+    // L: mov cl, 1; M: movzx eax, cl; ret. The call clobbers ECX on one
+    // path and the other writes CL: no path reads the entry byte.
+    let body = graph(vec![
+        block(
+            0x401000,
+            &[0x83, 0x7c, 0x24, 0x04, 0x00, 0x74, 0x07],
+            &[0x401007, 0x40100e],
+        ),
+        block(
+            0x401007,
+            &[0xe8, 0xf4, 0x0f, 0x00, 0x00, 0xeb, 0x02],
+            &[0x401010],
+        ),
+        block(0x40100e, &[0xb1, 0x01], &[0x401010]),
+        block(0x401010, &[0x0f, 0xb6, 0xc1, 0xc3], &[]),
+    ]);
+    assert_eq!(body.blocks[1].instructions[0].text, "call 00402000h");
+    let ir = crate::ir::lift_function_for_schema(&body, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
+    let CallConvention::I386(call) = own_convention(&ir) else {
+        panic!("a PE i386 function is summarised under the i386 convention");
+    };
+    assert_eq!(
+        (call.kind, call.basis),
+        (I386Kind::Cdecl, I386Basis::OwnReturns)
+    );
+}
+
+#[test]
+fn a_frame_pointer_the_body_does_not_set_does_not_veto_the_arguments() {
+    // mov eax, [ecx+4]; call 0x402000; mov eax, [ebp-4]; ret: ECX is read
+    // before the call, and EBP is the frame a prologue helper set.
+    let code = [
+        0x8b, 0x41, 0x04, // mov eax, [ecx+4]
+        0xe8, 0xf8, 0x0f, 0x00, 0x00, // call 0x402000
+        0x8b, 0x45, 0xfc, // mov eax, [ebp-4]
+        0xc3, // ret
+    ];
+    let body = graph(vec![block(0x401000, &code, &[])]);
+    assert_eq!(body.blocks[0].instructions[1].text, "call 00402000h");
+    let ir = crate::ir::lift_function_for_schema(&body, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
+    let CallConvention::I386(call) = own_convention(&ir) else {
+        panic!("a PE i386 function is summarised under the i386 convention");
+    };
+    assert_eq!(
+        (call.kind, call.basis),
+        (I386Kind::Thiscall, I386Basis::OwnEntry)
+    );
+}
+
+#[test]
+fn an_entry_register_written_first_or_saved_for_a_local_is_no_argument() {
+    // mov ecx, 5; mov eax, ecx; ret: the body writes ECX before reading it.
+    assert_eq!(
+        own(&[0xb9, 0x05, 0x00, 0x00, 0x00, 0x8b, 0xc1, 0xc3]).kind,
+        I386Kind::Cdecl
+    );
+    // push ecx (room for a local); mov eax, [esp+8]; mov [esp], eax;
+    // pop eax; ret: ECX's value is never used.
+    assert_eq!(
+        own(&[0x51, 0x8b, 0x44, 0x24, 0x08, 0x89, 0x04, 0x24, 0x58, 0xc3]).kind,
+        I386Kind::Cdecl
+    );
+    // call 0x402000; mov eax, ecx; ret: the call clobbers the volatile ECX.
+    let code = [0xe8, 0xfb, 0x0f, 0x00, 0x00, 0x8b, 0xc1, 0xc3];
+    let caller = graph(vec![block(0x401000, &code, &[])]);
+    assert_eq!(caller.blocks[0].instructions[0].text, "call 00402000h");
+    let ir = crate::ir::lift_function_for_schema(&caller, crate::ir::I386_ABI_IR_SCHEMA_VERSION);
+    let CallConvention::I386(call) = own_convention(&ir) else {
+        panic!("a PE i386 function is summarised under the i386 convention");
+    };
+    assert_eq!(
+        (call.kind, call.basis),
+        (I386Kind::Cdecl, I386Basis::OwnReturns)
+    );
+}
+
+#[test]
+fn a_partial_write_leaves_a_wider_entry_read_an_argument() {
+    // mov cl, 1; mov eax, ecx; ret: the high bytes are still the entry value.
+    assert_eq!(
+        own(&[0xb1, 0x01, 0x8b, 0xc1, 0xc3]).kind,
+        I386Kind::Thiscall
+    );
+    // mov cl, 1; mov al, cl; ret: the read is the byte the body wrote.
+    assert_eq!(own(&[0xb1, 0x01, 0x8a, 0xc1, 0xc3]).kind, I386Kind::Cdecl);
+    // mov cx, 1; mov dl, ch; ret: the CH read is the half CX wrote.
+    assert_eq!(
+        own(&[0x66, 0xb9, 0x01, 0x00, 0x88, 0xea, 0xc3]).kind,
+        I386Kind::Cdecl
+    );
+    // mov ch, 1; mov cl, 2; mov ax, cx; ret: both bytes of CX were written.
+    assert_eq!(
+        own(&[0xb5, 0x01, 0xb1, 0x02, 0x66, 0x89, 0xc8, 0xc3]).kind,
+        I386Kind::Cdecl
+    );
+}
+
+#[test]
+fn an_unconventional_entry_register_keeps_the_returns_convention() {
+    // mov eax, esi; ret 8: no 32-bit convention passes ESI, so the returns
+    // decide rather than a guess.
+    let other = own(&[0x8b, 0xc6, 0xc2, 0x08, 0x00]);
+    assert_eq!(
+        (other.kind, other.callee_pops, other.basis),
+        (I386Kind::Stdcall, 8, I386Basis::OwnReturns)
+    );
+    // add eax, 1; ret: EAX too is read at entry, outside the conventions.
+    let eax = own(&[0x83, 0xc0, 0x01, 0xc3]);
+    assert_eq!(
+        (eax.kind, eax.basis),
+        (I386Kind::Cdecl, I386Basis::OwnReturns)
+    );
+    // mov eax, [ebp-4]; mov edx, esi; mov eax, ecx; ret: ESI is read after
+    // EBP, so one recorded register is not enough to see the veto.
+    let order = own(&[0x8b, 0x45, 0xfc, 0x8b, 0xd6, 0x8b, 0xc1, 0xc3]);
+    assert_eq!(
+        (order.kind, order.basis),
+        (I386Kind::Cdecl, I386Basis::OwnReturns)
+    );
+}
+
+#[test]
+fn a_fastcall_function_decompiles_with_its_register_arguments() {
+    use crate::decompile::pipeline::{Context, run};
+    // mov eax, [ecx+4]; add eax, edx; add eax, [esp+4]; ret 4
+    let code = [
+        0x8b, 0x41, 0x04, 0x03, 0xc2, 0x03, 0x44, 0x24, 0x04, 0xc2, 0x04, 0x00,
+    ];
+    let output = run(
+        &graph(vec![block(0x401000, &code, &[])]),
+        &Context::current(),
+    );
+    assert_eq!(
+        crate::decompile::profile::base_profile_id(output.profile.id),
+        crate::decompile::profile::I386_ABI_PROFILE
+    );
+    let text = output
+        .decompilation
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let header = output
+        .decompilation
+        .lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .find(|text| text.contains("sub_401000("))
+        .unwrap_or_else(|| panic!("no function header in the text:\n{text}"));
+    assert_eq!(parameter_names(header), ["ecx", "edx", "stack_4"]);
+    assert_eq!(
+        output.decompilation.status,
+        crate::decompile::DecompilationStatus::Complete,
+        "{text}\n{:?}",
+        output.decompilation.unknowns
+    );
+}
+
+#[test]
+fn thiscall_and_cdecl_functions_decompile_with_their_arguments() {
+    use crate::decompile::pipeline::{Context, run};
+    let decompile = |code: &[u8]| {
+        let output = run(
+            &graph(vec![block(0x401000, code, &[])]),
+            &Context::current(),
+        );
+        let text = output
+            .decompilation
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            output.decompilation.status,
+            crate::decompile::DecompilationStatus::Complete,
+            "{text}\n{:?}",
+            output.decompilation.unknowns
+        );
+        let header = output
+            .decompilation
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .find(|text| text.contains("sub_401000("))
+            .unwrap_or_else(|| panic!("no function header in the text:\n{text}"))
+            .to_owned();
+        (header, text)
+    };
+    // mov eax, [ecx+4]; add eax, [esp+4]; ret 4: `this` and one stack word.
+    let (header, text) = decompile(&[0x8b, 0x41, 0x04, 0x03, 0x44, 0x24, 0x04, 0xc2, 0x04, 0x00]);
+    assert_eq!(parameter_names(&header), ["ecx", "stack_4"], "{text}");
+    // mov eax, [esp+4]; add eax, [esp+8]; ret: two stack words, no register.
+    let (header, text) = decompile(&[0x8b, 0x44, 0x24, 0x04, 0x03, 0x44, 0x24, 0x08, 0xc3]);
+    assert_eq!(parameter_names(&header), ["stack_4", "stack_8"], "{text}");
+    // mov eax, edx; ret: the second register argument, the first unused.
+    let (header, text) = decompile(&[0x8b, 0xc2, 0xc3]);
+    assert_eq!(parameter_names(&header), ["ecx", "edx"], "{text}");
+}
+
+/// An import slot of a PE32 index, named `name` in KERNEL32.dll.
+fn import_target(slot: u64, name: &str) -> PeImportTarget {
+    use crate::pe_metadata::{PeImportTable, PeString};
+    PeImportTarget {
+        slot_address: slot,
+        iat_file_offset: 0x660,
+        descriptor_file_offset: 0x600,
+        lookup_file_offset: 0x640,
+        library: PeString {
+            text: "KERNEL32.dll".to_owned(),
+            file_offset: 0x6b0,
+        },
+        name: Some(PeString {
+            text: name.to_owned(),
+            file_offset: 0x682,
+        }),
+        ordinal: None,
+        table: PeImportTable::Ordinary,
+    }
+}
+
+#[test]
+fn a_stored_i386_import_annotation_is_witnessed_by_its_bytes() {
+    // mov esi, [0x402060]; call esi; call [0x402064]; jmp [0x402064]
+    let code = [
+        0x8b, 0x35, 0x60, 0x20, 0x40, 0x00, 0xff, 0xd6, 0xff, 0x15, 0x64, 0x20, 0x40, 0x00, 0xff,
+        0x25, 0x64, 0x20, 0x40, 0x00,
+    ];
+    let mut graph = graph(vec![block(0x401000, &code, &[])]);
+    let mut imports = crate::pe_metadata::PeImportIndex::new();
+    imports.insert(0x402060, import_target(0x402060, "CreateFileA"));
+    imports.insert(0x402064, import_target(0x402064, "CloseHandle"));
+    attribute_import_slots(&mut graph, &imports);
+    let slots: Vec<Option<u64>> = graph.blocks[0]
+        .instructions
+        .iter()
+        .map(|record| witnessed_import_slot(&graph.blocks, record))
+        .collect();
+    // The load itself is no transfer; the register call names the slot it
+    // was loaded from, and the memory forms name their operand.
+    assert_eq!(
+        slots,
+        [None, Some(0x402060), Some(0x402064), Some(0x402064)]
+    );
+    // An annotation the bytes do not show is refused: another slot, or a
+    // load address that is not the load.
+    let mut other = graph.clone();
+    let record = &mut other.blocks[0].instructions[2];
+    let annotation = record.pe_import.as_mut().unwrap();
+    annotation.use_site.slot_address = 0x402060;
+    annotation.target.slot_address = 0x402060;
+    let record = other.blocks[0].instructions[2].clone();
+    assert_eq!(witnessed_import_slot(&other.blocks, &record), None);
+    let mut moved = graph.clone();
+    let record = &mut moved.blocks[0].instructions[1];
+    record.pe_import.as_mut().unwrap().use_site.load_address = 0x401008;
+    let record = moved.blocks[0].instructions[1].clone();
+    assert_eq!(witnessed_import_slot(&moved.blocks, &record), None);
 }

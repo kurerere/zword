@@ -30,3 +30,14 @@ COFF timestamp (`1795566245`) for reproducibility. Override it with
 `MSVC_TIMESTAMP` only when building a new fixture identity. The tracked MinGW
 binary has the expected freestanding imports and relocator, but exact byte
 regeneration still needs the pinned MinGW POSIX C++ driver.
+
+The 32-bit PE fixtures come from `build-i686.sh`: `hier-mingw-i686-O2.exe`
+(MinGW GCC 13 for i686, Itanium typeinfo with 4-byte words bound by 32-bit
+pseudo-relocations), `hier-msvc-i686-O2.exe` (Clang 18 with the i686 MSVC ABI
+and LLD: MSVC RTTI with absolute 32-bit addresses and base relocations) and
+`hier-msvc-i686-O2-fixed.exe` (the same link with a fixed base and no
+relocation directory). The checked build used Ubuntu 24.04 on x86-64.
+
+```sh
+sh build-i686.sh /path/to/new-output
+```

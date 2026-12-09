@@ -49,7 +49,7 @@ It ships as two binaries with no runtime to install: `zword` for the terminal an
   <img src="docs/assets/zword-vs-ghidra.png" alt="Zword vs Borer 0.3 vs Ghidra 12.2, decompiling every function in eight binaries: Zword is 39 times faster than Ghidra and 5.4 times faster than Borer, with 41 times less memory than Ghidra and 4.9 times less than Borer" width="900">
 </p>
 
-The task was to analyse each binary and decompile every function in it. Across eight real binaries, Zword finished all of them in **61 seconds**. Ghidra 12.2, in its fastest headless configuration, took **40 minutes**. Zword never needed more than 57 MB of memory; Ghidra peaked at 2.9 GB. Both ran on the same machine, sandboxed and pinned to one CPU core. The full table is in [benchmarks/results/ghidra-compare-3](benchmarks/results/ghidra-compare-3/summary.md).
+The task was to analyse each binary and decompile every function in it. Across eight real binaries, Zword finished all of them in **61 seconds**. Ghidra 12.2, in its fastest headless configuration, took **39 minutes**. Zword never needed more than 57 MB of memory; Ghidra peaked at 2.9 GB. Both ran on the same machine, sandboxed and pinned to one CPU core. The full table is in [benchmarks/results/ghidra-compare-3](benchmarks/results/ghidra-compare-3/summary.md); those runs used the November 2026 build `3a7c67b8`, and measurements of the 0.2 releases are in progress.
 
 The other open-source decompilers are slower still. Decompiling every function took radare2 and rizin between 34 seconds and 15 minutes of CPU time per binary; Zword took 0.4 to 20 seconds on the same binaries ([full comparison](benchmarks/results/mainstream-compare-3/summary.md)).
 
@@ -94,18 +94,26 @@ Same eight binaries, same machine, same sandbox, one core each. Zword decompiles
 
 **Checked by execution.** On every gate run, decompiled functions from tar and notepad are recompiled and run against the original binaries: 311 of them pass.
 
-These numbers come from the release-candidate build, measured on Linux with 32 CPUs. Method, metric definitions and the reproduction command are in [benchmarks/scorecard](benchmarks/scorecard/README.md).
+These numbers come from the release-candidate build, measured on Linux with 32 CPUs. Method, metric definitions and the reproduction command are in [benchmarks/scorecard](benchmarks/scorecard/README.md). The evidence and corpus policy for published comparisons is in [Benchmarks](benchmarks/README.md).
 
 ## Quick start
 
+**Download a prebuilt package.** There is one archive each for Linux, Windows and macOS, on x86-64 and ARM64, with `zword`, `zword-mcp` and the guides inside. [Pick your archive and verify it](docs/install.md#prebuilt-binaries), extract it, and put the folder on your `PATH`.
+
+```sh
+zword-mcp setup          # adds Zword to Claude Code, Claude Desktop and Cursor
+```
+
+**Or build from source.** This needs Rust 1.98 or newer. On Windows, use the Visual Studio C++ Build Tools or MinGW-w64. Every platform is covered in [docs/install.md](docs/install.md).
+
 ```sh
 cargo install --locked --path . --bin zword --bin zword-mcp
-zword-mcp setup          # adds Zword to Claude Code, Claude Desktop and Cursor
+zword-mcp setup
 ```
 
 Then ask your agent: *"What does the function that calls `CreateFileW` in app.exe do?"*
 
-Building needs Rust 1.98 or newer. On Windows, use the Visual Studio C++ Build Tools or MinGW-w64. Prebuilt packages and every platform are covered in [docs/install.md](docs/install.md).
+Not sure what a file is? [Start with an unfamiliar file](docs/quickstart.md#start-with-an-unfamiliar-file) shows how to inspect it before choosing an analysis tool.
 
 ## Use it from your agent
 
@@ -133,7 +141,7 @@ claude mcp add zword -- /abs/path/zword-mcp --store /abs/path/zword-store --impo
 | What changed between two versions? | `diff_binaries {"old_path":"app-1.0.exe","new_path":"app-1.1.exe","view":"changed"}` |
 | Search bytes, instructions or constants | `search_bytes`, `search_instructions {"pattern":"call ->CreateFileW"}`, `search_constants {"name":"crc32"}` |
 | Run a decoder on these bytes | `emulate_function {"path":"app.exe","name":"decode","args":["hex:1f2e3d","3","buf:64"]}` |
-| Use my PDB, DWARF or struct definitions | `load_debug_info`, `define_types`, `apply_type` |
+| Use my PDB, DWARF or struct definitions (embedded DWARF and a matching PDB load on first decompile; `debug_info: false` opts out) | `load_debug_info`, `define_types`, `apply_type` |
 | Name library functions in a stripped static binary | `apply_signatures {"path":"server"}`, then `signature_matches` |
 | Rename things and keep the names | `annotate {"path":"app.exe","edits":[{"kind":"function_name","address":"0x140001000","value":"parse_header"}]}` |
 | Break on a function in the running program | `debug_open`, `debug_breakpoint {"function":"parse"}`, `debug_run` |

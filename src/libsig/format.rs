@@ -6,11 +6,11 @@
 //! format for people; this module is its only reader and writer.
 //!
 //! ```text
-//! zword-libsig	1
-//! set	name=libc	version=2.39	arch=x86_64	object_format=elf	source=/usr/lib/x86_64-linux-gnu/libc.a	source_sha256=<64 hex>	generator=zword 0.1.0	functions=2899
-//! compiler	GCC:%20(Ubuntu%2013.3.0)%2013.3.0
-//! skipped	too_large	1
-//! f	<name>	<len>	<hash>	<prefix>	<masks>	<aliases>	<refs>	<member>
+//! zword-libsig    1
+//! set    name=libc    version=2.39    arch=x86_64    object_format=elf    source=/usr/lib/x86_64-linux-gnu/libc.a    source_sha256=<64 hex>    generator=zword 0.1.0    functions=2899
+//! compiler    GCC:%20(Ubuntu%2013.3.0)%2013.3.0
+//! skipped    too_large    1
+//! f    <name>    <len>    <hash>    <prefix>    <masks>    <aliases>    <refs>    <member>
 //! ```
 //!
 //! A function record holds:

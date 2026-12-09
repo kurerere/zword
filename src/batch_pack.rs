@@ -640,10 +640,13 @@ fn admit_mac_pack_directory(path: &Path) -> Result<File> {
     use std::os::unix::fs::MetadataExt;
 
     let kind = crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile;
-    crate::macos_path_trust::admit_original_path(path, kind, false)?;
+    crate::macos_path_trust::admit_original_path(path, kind, false)
+        .with_context(|| crate::macos_path_trust::refusal("batch pack directory", path))?;
     let canonical = fs::canonicalize(path)?;
-    crate::macos_path_trust::admit_original_path(&canonical, kind, false)?;
-    let held = crate::macos_path_trust::admit_open_path(&canonical, kind)?;
+    crate::macos_path_trust::admit_original_path(&canonical, kind, false)
+        .with_context(|| crate::macos_path_trust::refusal("batch pack directory", &canonical))?;
+    let held = crate::macos_path_trust::admit_open_path(&canonical, kind)
+        .with_context(|| crate::macos_path_trust::refusal("batch pack directory", &canonical))?;
     let named = fs::metadata(path)?;
     let opened = held.metadata()?;
     ensure!(
@@ -903,7 +906,10 @@ impl BatchWriter {
                 &self.directory,
                 crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
                 true,
-            )?;
+            )
+            .with_context(|| {
+                crate::macos_path_trust::refusal("batch pack directory", &self.directory)
+            })?;
             // Not through a link planted in place of `packs` or above it.
             io_stats::timed(Op::Mkdir, || {
                 crate::store::ensure_store_directory(&self.root, &self.directory)
@@ -936,7 +942,7 @@ impl BatchWriter {
                     file.as_raw_fd(),
                     crate::macos_path_trust::ObjectKind::ConfidentialFile,
                 )
-                .map_err(anyhow::Error::from)
+                .with_context(|| crate::macos_path_trust::refusal("batch pack staging file", &path))
                 .and_then(|()| {
                     ensure!(
                         crate::store::trust::owned_private(&file.metadata()?, true),
@@ -1097,7 +1103,9 @@ impl BatchWriter {
             .as_ref()
             .context("missing batch pack directory guard")?;
         let kind = crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile;
-        crate::macos_path_trust::admit_fd(guard.as_raw_fd(), kind)?;
+        crate::macos_path_trust::admit_fd(guard.as_raw_fd(), kind).with_context(|| {
+            crate::macos_path_trust::refusal("batch pack directory", &self.directory)
+        })?;
         let current = admit_mac_pack_directory(&self.directory)?;
         let held = guard.metadata()?;
         let named = current.metadata()?;
@@ -1121,7 +1129,8 @@ impl BatchWriter {
         crate::macos_path_trust::admit_fd(
             file.as_raw_fd(),
             crate::macos_path_trust::ObjectKind::ConfidentialFile,
-        )?;
+        )
+        .context("batch pack staging file failed the macOS path trust check")?;
         ensure!(
             crate::store::trust::owned_private(&file.metadata()?, true),
             "batch pack staging file is not owner-only"
@@ -1133,7 +1142,8 @@ impl BatchWriter {
         let named = crate::macos_path_trust::admit_open_path(
             temporary,
             crate::macos_path_trust::ObjectKind::ConfidentialFile,
-        )?;
+        )
+        .with_context(|| crate::macos_path_trust::refusal("batch pack staging file", temporary))?;
         let held = file.metadata()?;
         let current = named.metadata()?;
         ensure!(
@@ -1148,8 +1158,13 @@ impl BatchWriter {
         use std::os::unix::fs::MetadataExt;
 
         let kind = crate::macos_path_trust::ObjectKind::ConfidentialFile;
-        crate::macos_path_trust::admit_original_path(destination, kind, false)?;
-        let published = crate::macos_path_trust::admit_open_path(destination, kind)?;
+        crate::macos_path_trust::admit_original_path(destination, kind, false).with_context(
+            || crate::macos_path_trust::refusal("published batch pack", destination),
+        )?;
+        let published =
+            crate::macos_path_trust::admit_open_path(destination, kind).with_context(|| {
+                crate::macos_path_trust::refusal("published batch pack", destination)
+            })?;
         let metadata = published.metadata()?;
         ensure!(
             crate::store::trust::owned_private(&metadata, true),
@@ -1183,6 +1198,17 @@ impl BatchWriter {
     /// discarded instead, every later call fails, and the rows that needed
     /// these packs stay unpublished until their candidates are staged again.
     pub(crate) fn commit(&mut self) -> Result<Option<&Path>> {
+        self.commit_mode(false)
+    }
+
+    /// Commit a container whose directory's ancestors were made durable by an
+    /// earlier commit of the same sweep. Only the directory that gains the new
+    /// name is synced.
+    pub(crate) fn commit_leaf_only(&mut self) -> Result<Option<&Path>> {
+        self.commit_mode(true)
+    }
+
+    fn commit_mode(&mut self, leaf_only: bool) -> Result<Option<&Path>> {
         if let WriterState::Failed(cause) = self.state {
             return Err(BatchPacksDiscarded(cause.map(io::Error::from)).into());
         }
@@ -1216,6 +1242,8 @@ impl BatchWriter {
         let destination = self.destination.clone().expect("sealed container is named");
         #[cfg(target_os = "macos")]
         let mut mac_link_checked = false;
+        #[cfg(windows)]
+        let mut windows_link_checked = false;
         if self.state == WriterState::Synced {
             #[cfg(target_os = "macos")]
             {
@@ -1290,6 +1318,7 @@ impl BatchWriter {
                 )?;
                 let published = File::open(&destination)?;
                 crate::windows_path_trust::windows_profile::verify_private_file(&published)?;
+                windows_link_checked = true;
             }
             self.file = None;
             let _ = io_stats::timed(Op::Remove, || fs::remove_file(temporary));
@@ -1303,17 +1332,25 @@ impl BatchWriter {
                 self.verify_mac_directory()?;
                 self.verify_mac_published(&destination, false)?;
             }
+            // A commit that linked the container above has just made this
+            // check of the published name; one resumed after the link makes
+            // it here.
             #[cfg(windows)]
-            {
+            if !windows_link_checked {
                 crate::windows_path_trust::windows_profile::verify_confidential_directory(
                     &self.directory,
                 )?;
                 let published = File::open(&destination)?;
                 crate::windows_path_trust::windows_profile::verify_private_file(&published)?;
             }
-            // New names need the barrier. Ancestors that are already durable
-            // cost one clean directory sync each.
-            crate::store::sync_store_path(&self.root, &self.directory)?;
+            // New names need the barrier. The ancestors were synced by the
+            // sweep's first pack commit and do not change again, so later
+            // commits sync only the directory that gained a name.
+            if leaf_only {
+                crate::store::sync_directory(&self.directory)?;
+            } else {
+                crate::store::sync_store_path(&self.root, &self.directory)?;
+            }
             self.state = WriterState::Durable;
             forget_listing(&self.directory);
             fault_at(PublicationStep::DirectorySynced);
@@ -2942,10 +2979,12 @@ mod tests {
 
     impl Scratch {
         fn new(label: &str) -> Self {
+            // Milliseconds keep a deep Windows temporary path under
+            // MAX_PATH, which icacls still enforces.
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos();
+                .as_millis();
             let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
             #[cfg(windows)]
             let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
@@ -2955,6 +2994,7 @@ mod tests {
                 "zword-batch-{label}-{}-{now}-{serial}",
                 std::process::id()
             ));
+            #[allow(unused_mut)]
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {

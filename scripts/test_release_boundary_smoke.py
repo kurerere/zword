@@ -1,4 +1,5 @@
 import ast
+import base64
 import hashlib
 from importlib import import_module
 import json
@@ -58,17 +59,117 @@ class BoundarySmokeTests(unittest.TestCase):
         self.assertIn(str(Path(os.environ["LOCALAPPDATA"]).resolve()).casefold(),
                       archive.scratch_parent().casefold())
 
+    @staticmethod
+    def windows_scripts(*names):
+        """The PowerShell literals of the named verifier functions, keyed by (function, variable)."""
+        source = Path(archive.__file__).read_text(encoding="utf-8")
+        return {(function.name, node.targets[0].id): node.value.value
+                for function in ast.parse(source).body
+                if isinstance(function, ast.FunctionDef) and function.name in names
+                for node in function.body
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str) and node.targets[0].id in (
+                    "script", "child_script")}
+
+    def test_windows_second_account_child_fits_the_logon_command_line(self):
+        scripts = self.windows_scripts("windows_other_account_access")
+        control = scripts["windows_other_account_access", "script"]
+        # CreateProcessWithLogonW refuses a command line over 1024 characters
+        # ("The parameter is incorrect"), so the child script, about 1,500
+        # characters before its two paths, cannot travel as -EncodedCommand.
+        arguments = ("'-NoProfile -NonInteractive -Command "
+                     "\"$s = [Console]::In.ReadToEnd(); & ([scriptblock]::Create($s.Substring($s.IndexOf([char]36))))\"'")
+        self.assertIn(f"[Diagnostics.ProcessStartInfo]::new($program, {arguments})", control)
+        # With a UTF-8 console code page .NET puts a byte-order mark on the
+        # redirected input when the process starts. The child starts at the
+        # first dollar sign, so its first statement, the error preference,
+        # takes effect whatever the mark decodes to.
+        self.assertIn("$s.Substring($s.IndexOf([char]36))", arguments)
+        self.assertTrue(scripts["windows_other_account_access", "child_script"].startswith(
+            "$ErrorActionPreference = 'Stop'\n"))
+        self.assertIn("$process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)", control)
+        self.assertNotIn("StandardInput.Write(", control)
+        child = scripts["windows_other_account_access", "child_script"]
+        self.assertTrue(child.isascii() and control.isascii())
+        self.assertNotIn("EncodedCommand", control)
+        self.assertLess(len(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe ")
+                        + len(arguments), 1024)
+        # The exit code is read from the process the control started itself.
+        self.assertIn("$process = [Diagnostics.Process]::Start($start)", control)
+        self.assertIn("switch ($process.ExitCode) {", control)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows hosted-account scripts")
+    def test_windows_second_account_child_reports_through_its_exit_code(self):
+        child = self.windows_scripts("windows_other_account_access")[
+            "windows_other_account_access", "child_script"]
+        root = Path(os.environ["SystemRoot"]) / "System32"
+        powershell = root / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        identity = subprocess.run([root / "whoami.exe", "/user", "/fo", "csv", "/nh"],
+                                  capture_output=True, text=True, check=True)
+        sid = identity.stdout.strip().rsplit(",", 1)[1].strip('"')
+        groups = subprocess.run([root / "whoami.exe", "/groups", "/fo", "csv", "/nh"],
+                                capture_output=True, text=True, check=True).stdout
+        administrator = any("S-1-5-32-544" in row and "Enabled group" in row
+                            for row in groups.splitlines())
+
+        def run(target, control, account, mark=b"\xef\xbb\xbf"):
+            body = child
+            for marker, path in (("__TARGET_B64__", target), ("__CONTROL_B64__", control)):
+                body = body.replace(
+                    marker, base64.b64encode(str(path).encode("utf-8")).decode("ascii"))
+            done = subprocess.run(
+                [powershell, "-NoProfile", "-NonInteractive", "-Command",
+                 "$s = [Console]::In.ReadToEnd(); & ([scriptblock]::Create($s.Substring($s.IndexOf([char]36))))"],
+                input=mark + body.replace("__SID__", account).encode("ascii"),
+                capture_output=True, timeout=60)
+            # A statement that fails prints its error: the control then calls
+            # the result inconclusive instead of complete.
+            self.assertEqual(done.stdout + done.stderr, b"")
+            return done.returncode
+
+        with tempfile.TemporaryDirectory(dir=os.environ["LOCALAPPDATA"]) as directory:
+            control = Path(directory) / "cross-account-control"
+            control.write_bytes(b"zword cross-account control")
+            target = Path(directory) / "target"
+            target.write_bytes(b"private bytes")
+            self.assertEqual(run(target, control, "S-1-5-21-1-2-3-1001"), 50)
+            self.assertEqual(run(target, control, "S-1-5-21-1-2-3-1001", mark=b""), 50)
+            if administrator:
+                self.assertEqual(run(target, control, sid), 51)
+                return
+            # This account can read its own file: the child must say so.
+            self.assertEqual(run(target, control, sid), 20)
+            self.assertEqual(run(target, Path(directory) / "missing-control", sid), 10)
+            control.write_bytes(b"other bytes")
+            self.assertEqual(run(target, control, sid), 11)
+            control.write_bytes(b"zword cross-account control")
+            icacls = root / "icacls.exe"
+            for denied, expected in (("(RD)", 30), ("(RD,WD)", 0)):
+                with self.subTest(denied=denied):
+                    done = subprocess.run([icacls, target, "/deny", f"*{sid}:{denied}"],
+                                          capture_output=True, text=True)
+                    self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                    self.assertEqual(run(target, control, sid), expected)
+            self.assertEqual(target.stat().st_size, len(b"private bytes"))
+
     @unittest.skipUnless(sys.platform == "win32", "Windows hosted-account scripts")
     def test_windows_hosted_account_scripts_parse_without_execution(self):
-        source = Path(archive.__file__).read_text(encoding="utf-8")
-        functions = [node for node in ast.parse(source).body
-                     if isinstance(node, ast.FunctionDef) and node.name in (
-                         "windows_other_account_access", "windows_private_directory_acl")]
-        scripts = [node.value.value for function in functions for node in function.body
-                   if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
-                   and isinstance(node.value.value, str) and node.targets[0].id in (
-                       "script", "child_script")]
-        self.assertEqual(len(scripts), 3)
+        scripts = list(self.windows_scripts(
+            "windows_other_account_access", "windows_private_directory_acl",
+            "windows_private_acl").values())
+        self.assertEqual(len(scripts), 4)
+        # A cmdlet that makes PowerShell find and load a module by itself
+        # (ConvertTo-Json, ConvertTo-SecureString, Invoke-Expression, the
+        # account cmdlets without Import-Module) cost 15 to 33 seconds a call
+        # on the hosted Windows runners, most on ARM64. Start-Process returns
+        # no exit code with -Credential.
+        for script in scripts:
+            for cmdlet in ("ConvertTo-Json", "ConvertTo-SecureString", "Invoke-Expression",
+                           "Start-Process"):
+                self.assertNotIn(cmdlet, script)
+        control = self.windows_scripts("windows_other_account_access")[
+            "windows_other_account_access", "script"]
+        self.assertLess(control.index("Import-Module"), control.index("Get-Command"))
         powershell = (Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell"
                       / "v1.0" / "powershell.exe")
         parser = ("$tokens=$null; $errors=$null; "
@@ -83,6 +184,155 @@ class BoundarySmokeTests(unittest.TestCase):
                                          "-Command", parser], capture_output=True,
                                         text=True, encoding="utf-8", env=env, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows DACL probes")
+    def test_windows_acl_probes_read_private_and_shared_dacls(self):
+        icacls = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
+        whoami = Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe"
+        user = subprocess.run([whoami, "/user", "/fo", "csv", "/nh"], capture_output=True,
+                              text=True, check=True).stdout.strip().rsplit(",", 1)[1].strip('"')
+
+        def run(*arguments):
+            done = subprocess.run([icacls, *arguments], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+        expected = {"status": "complete", "owner": "current_user", "dacl_protected": True,
+                    "ace_count": 3, "inherited_aces": 0,
+                    "allow_full_control": ["current_user", "SYSTEM", "Administrators"]}
+        with tempfile.TemporaryDirectory(dir=os.environ["LOCALAPPDATA"]) as directory:
+            folder = Path(directory) / "private"
+            folder.mkdir()
+            file = folder / "child"
+            file.write_bytes(b"x")
+            for path, inherit in ((folder, "(OI)(CI)"), (file, "")):
+                run(path, "/setowner", f"*{user}")
+                run(path, "/inheritance:r", "/grant:r", f"*{user}:{inherit}(F)",
+                    f"*S-1-5-18:{inherit}(F)", f"*S-1-5-32-544:{inherit}(F)")
+            self.assertEqual(archive.windows_private_directory_acl(folder), expected)
+            self.assertEqual(archive.windows_private_acl(file),
+                             dict(expected, fixed_drive=True, persistent_acls=True))
+            for path, probe, grant in (
+                    (file, archive.windows_private_acl, "*S-1-1-0:(R)"),
+                    (folder, archive.windows_private_directory_acl, "*S-1-1-0:(OI)(CI)(R)")):
+                with self.subTest(path=path.name, change="shared read"):
+                    run(path, "/grant", grant)
+                    with self.assertRaisesRegex(ValueError, "DACL differs"):
+                        probe(path)
+                    run(path, "/remove", "*S-1-1-0")
+                    self.assertEqual(probe(path)["status"], "complete")
+                with self.subTest(path=path.name, change="modify only"):
+                    run(path, "/grant:r", "*S-1-5-32-544:(M)")
+                    with self.assertRaisesRegex(ValueError, "DACL differs"):
+                        probe(path)
+
+    def test_windows_account_cleanup_is_confirmed_by_the_account_database(self):
+        name = "zwsmk0123456789"
+        reason = "cleanup could not be confirmed"
+
+        def confirm(lookups, deleted=archive.NERR_SUCCESS):
+            with patch.object(archive, "windows_account_lookup", side_effect=lookups) as lookup, \
+                 patch.object(archive, "windows_account_delete", return_value=deleted) as delete:
+                try:
+                    archive.confirm_windows_account_removed(name)
+                finally:
+                    calls = (lookup.call_count, delete.call_count)
+            return calls
+
+        missing, present = archive.NERR_USER_NOT_FOUND, archive.NERR_SUCCESS
+        self.assertEqual(confirm([missing]), (1, 0))
+        self.assertEqual(confirm([present, missing]), (2, 1))
+        for lookups, deleted in (([present, present], present),   # deletion had no effect
+                                 ([present, missing], 5),          # deletion was refused
+                                 ([5], present),                   # the lookup was refused
+                                 ([present, 5], present),
+                                 ([OSError("no netapi32")], present)):
+            with self.subTest(lookups=lookups, deleted=deleted), \
+                 self.assertRaisesRegex(ValueError, reason):
+                confirm(lookups, deleted)
+        # Only the probe's own generated names are ever looked up or deleted.
+        for other in ("Administrator", "zwsmk", "zwsmk012345678g", "zwsmk0123456789 "):
+            with self.subTest(name=other), \
+                 patch.object(archive, "windows_account_lookup", side_effect=AssertionError), \
+                 patch.object(archive, "windows_account_delete", side_effect=AssertionError), \
+                 self.assertRaisesRegex(ValueError, reason):
+                archive.confirm_windows_account_removed(other)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows account database")
+    def test_windows_account_lookup_tells_missing_from_present(self):
+        self.assertEqual(archive.windows_account_lookup("zwsmk" + os.urandom(5).hex()),
+                         archive.NERR_USER_NOT_FOUND)
+        if os.environ.get("USERDOMAIN", "").casefold() == os.environ["COMPUTERNAME"].casefold():
+            self.assertEqual(archive.windows_account_lookup(os.environ["USERNAME"]),
+                             archive.NERR_SUCCESS)
+
+    def test_cached_function_directory_is_the_container_directory(self):
+        binary_id = "ab" * 32
+        container = f"{0x450:016x}-{0x4ac:016x}-{'c' * 64}.zwb"
+        with tempfile.TemporaryDirectory() as directory:
+            store = Path(directory) / "store"
+            item = store / "objects" / binary_id[:2] / binary_id
+            packs = item / "packs"
+            find = archive.windows_cached_function_directory
+            # The earlier per-function layout alone no longer witnesses a cached function.
+            (item / "functions" / f"{0x450:016x}").mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "missing or redirected"):
+                find(store, binary_id, 0x450)
+            packs.mkdir()
+            with self.assertRaisesRegex(ValueError, "does not hold the swept function"):
+                find(store, binary_id, 0x450)
+            for name, data in ((container, b""),
+                               (".stage-" + container, b"x"),
+                               (container.upper(), b"x"),
+                               (container.removesuffix(".zwb"), b"x"),
+                               (f"{0x470:016x}-{0x4ac:016x}-{'c' * 64}.zwb", b"x"),
+                               (f"{0x100:016x}-{0x44f:016x}-{'c' * 64}.zwb", b"x")):
+                (packs / name).write_bytes(data)
+                with self.subTest(name=name), \
+                     self.assertRaisesRegex(ValueError, "does not hold the swept function"):
+                    find(store, binary_id, 0x450)
+                (packs / name).unlink()
+            (packs / container).mkdir()
+            with self.assertRaisesRegex(ValueError, "does not hold the swept function"):
+                find(store, binary_id, 0x450)
+            (packs / container).rmdir()
+            (packs / container).write_bytes(b"x")
+            self.assertEqual(find(store, binary_id, 0x450), packs)
+            self.assertEqual(find(store, binary_id, 0x4ac), packs)
+            with self.assertRaisesRegex(ValueError, "does not hold the swept function"):
+                find(store, binary_id, 0x4ad)
+
+    @unittest.skipUnless(os.name == "posix", "symbolic link control")
+    def test_cached_function_directory_rejects_a_redirected_container_directory(self):
+        binary_id = "ab" * 32
+        with tempfile.TemporaryDirectory() as directory:
+            store = Path(directory) / "store"
+            item = store / "objects" / binary_id[:2] / binary_id
+            item.mkdir(parents=True)
+            outside = Path(directory) / "outside"
+            outside.mkdir()
+            (outside / f"{0x450:016x}-{0x450:016x}-{'c' * 64}.zwb").write_bytes(b"x")
+            (item / "packs").symlink_to(outside, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "missing or redirected"):
+                archive.windows_cached_function_directory(store, binary_id, 0x450)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows junction control")
+    def test_cached_function_directory_rejects_a_junction(self):
+        binary_id = "ab" * 32
+        with tempfile.TemporaryDirectory(dir=os.environ["LOCALAPPDATA"]) as directory:
+            store = Path(directory) / "store"
+            item = store / "objects" / binary_id[:2] / binary_id
+            item.mkdir(parents=True)
+            outside = Path(directory) / "outside"
+            outside.mkdir()
+            (outside / f"{0x450:016x}-{0x450:016x}-{'c' * 64}.zwb").write_bytes(b"x")
+            created = subprocess.run(["cmd.exe", "/c", "mklink", "/J", item / "packs", outside],
+                                     capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(created.returncode, 0, created.stderr)
+            try:
+                with self.assertRaisesRegex(ValueError, "missing or redirected"):
+                    archive.windows_cached_function_directory(store, binary_id, 0x450)
+            finally:
+                (item / "packs").rmdir()
 
     @unittest.skipUnless(sys.platform == "win32", "Windows hosted-account guard")
     def test_windows_second_account_control_is_inert_off_hosted_runner(self):

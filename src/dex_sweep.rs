@@ -529,7 +529,7 @@ impl Runner {
 
                 let mut opened_locks = if let Some(locks) = prelocked {
                     Some(locks.into_iter())
-                } else if cfg!(target_os = "linux") {
+                } else if cfg!(any(zword_linux, zword_android)) {
                     Some(
                         open_sweep_method_locks(
                             &self.root,
@@ -1035,7 +1035,7 @@ fn publish_wave(results: &Path, mut groups: Vec<StagedResults>) -> Result<()> {
     sweep_results::publish_staged_groups(results, groups.into_iter().map(|group| group.batches))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 fn wave_limit_for_open_files(soft_limit: usize) -> usize {
     // Leave descriptors for the process and store, then budget for both
     // the method locks and files that publication may open.
@@ -1043,37 +1043,15 @@ fn wave_limit_for_open_files(soft_limit: usize) -> usize {
 }
 
 fn resident_wave_limit() -> usize {
-    #[cfg(target_os = "linux")]
+    // The soft RLIMIT_NOFILE through getrlimit (POSIX), on every Unix.
+    #[cfg(unix)]
     {
-        let linux_limit = fs::read_to_string("/proc/self/limits").ok();
-        let soft_limit = linux_limit
-            .as_deref()
-            .and_then(|limits| {
-                limits.lines().find_map(|line| {
-                    line.strip_prefix("Max open files")?
-                        .split_ascii_whitespace()
-                        .next()
-                })
-            })
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(256);
-        return wave_limit_for_open_files(soft_limit);
+        let soft_limit = crate::isolation::os_limits::open_file_limit()
+            .map_or(256, |limit| usize::try_from(limit).unwrap_or(usize::MAX));
+        wave_limit_for_open_files(soft_limit)
     }
-    #[cfg(target_os = "macos")]
-    {
-        use nix::sys::resource::{Resource, getrlimit};
-
-        let soft_limit = getrlimit(Resource::RLIMIT_NOFILE)
-            .map(|(soft, _)| usize::try_from(soft).unwrap_or(usize::MAX))
-            .unwrap_or(256);
-        return wave_limit_for_open_files(soft_limit);
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    if cfg!(unix) {
-        96
-    } else {
-        MAX_RESIDENT_WAVE_METHODS
-    }
+    #[cfg(not(unix))]
+    MAX_RESIDENT_WAVE_METHODS
 }
 
 fn read_inventory(root: &Path, path: &Path, plan: &Plan) -> Result<Vec<u8>> {

@@ -6,7 +6,7 @@ use anyhow::Result;
 
 use super::{Destination, OutputTiming};
 
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 pub(super) fn publish(
     target: &Destination,
     seal: &str,
@@ -116,7 +116,7 @@ pub(super) fn publish(
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(zword_linux))]
 pub(super) fn publish(
     _target: &Destination,
     _seal: &str,

@@ -254,7 +254,19 @@ fn virtual_calls_are_named_in_decompile_callees_and_callers() {
     for subject in ["_Z10use_animalPK6Animal@plt", "0x3140"] {
         let thunk = zword(&store, &["decompile", path, subject]);
         assert_eq!(thunk["address"], "0x3140", "{thunk}");
+        // A tail jump hands on its argument registers, XMM0 among them, and
+        // the stub's own code does not say whether the callee takes a
+        // floating-point argument. The text says so: it shows the call's
+        // arguments as unknown (`use_animal(?)`), claiming none of them, so
+        // semantic row 83 does not report XMM0 as an argument left out
+        // (`xmm_results::excuse`) and the answer is complete.
         assert_eq!(thunk["status"], "complete", "{thunk}");
+        assert!(
+            thunk["pseudocode"]
+                .as_str()
+                .is_some_and(|text| text.contains("_Z10use_animalPK6Animal(?)")),
+            "{thunk}"
+        );
     }
     let destructor = zword(&store, &["decompile", path, "Dog::~Dog"]);
     assert_eq!(destructor["status"], "ambiguous", "{destructor}");
@@ -381,6 +393,255 @@ fn write_msvc_driver(path: &Path, code: &[u8]) {
     // fixture's original RTTI, vtables and slot functions remain intact.
     image[0x610..0x610 + code.len()].copy_from_slice(code);
     std::fs::write(path, image).unwrap();
+}
+
+fn pe_u16(image: &mut [u8], at: usize, value: u16) {
+    image[at..at + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn pe_u32(image: &mut [u8], at: usize, value: u32) {
+    image[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn pe_u64(image: &mut [u8], at: usize, value: u64) {
+    image[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn pe_words(image: &mut [u8], at: usize, words: &[u64]) {
+    for (index, word) in words.iter().enumerate() {
+        pe_u64(image, at + 8 * index, *word);
+    }
+}
+
+/// A PE32+ image whose Itanium RTTI is stated by its data alone: there is
+/// no import, base relocation or symbol table entry that names the typeinfo
+/// classes, as in a MinGW link against a static libstdc++/libc++abi.
+///
+/// | RVA    | content                                              |
+/// |--------|------------------------------------------------------|
+/// | 0x1000 | `.text`: `ret` at 0x1000, 0x1008 and 0x1010           |
+/// | 0x2000 | `__class_type_info` vtable (address point 0x2010)     |
+/// | 0x2020 | `__si_class_type_info` vtable (0x2030)                |
+/// | 0x2040 | `Shape` vtable (0x2050)                               |
+/// | 0x2060 | `__class_type_info` typeinfo                          |
+/// | 0x2080 | `__si_class_type_info` typeinfo                       |
+/// | 0x20a0 | `Shape` typeinfo                                      |
+/// | 0x20b0 | `Circle : Shape` typeinfo                             |
+/// | 0x20c8 | `Circle` vtable (0x20d8)                              |
+/// | 0x20e8 | `std::type_info` typeinfo                             |
+/// | 0x2130 | `N10__cxxabiv117__class_type_infoE`                   |
+/// | 0x2160 | `N10__cxxabiv120__si_class_type_infoE`                |
+/// | 0x2190 | `5Shape`, 0x2198 `6Circle`, 0x21a8 `St9type_info`     |
+/// | 0x2220 | `extra_name_pointers` words naming the si_class name  |
+fn static_rtti_pe() -> Vec<u8> {
+    static_rtti_pe_with_name_pointers(0)
+}
+
+/// As [`static_rtti_pe`], with `extra_name_pointers` words that name the
+/// `__si_class_type_info` string: more than 64 make the name scan hit its
+/// bound.
+fn static_rtti_pe_with_name_pointers(extra_name_pointers: usize) -> Vec<u8> {
+    let base = 0x1_4000_0000_u64;
+    // The extra words need a larger .rdata (the section stays aligned to
+    // the 0x1000 section alignment inside the same SizeOfImage).
+    let rdata_size = if extra_name_pointers == 0 {
+        0x200
+    } else {
+        0x600
+    };
+    let mut image = vec![0_u8; 0x400 + rdata_size];
+    image[..2].copy_from_slice(b"MZ");
+    pe_u32(&mut image, 0x3c, 0x40);
+    image[0x40..0x44].copy_from_slice(b"PE\0\0");
+    pe_u16(&mut image, 0x44, 0x8664); // AMD64
+    pe_u16(&mut image, 0x46, 2); // sections
+    pe_u16(&mut image, 0x54, 0xf0); // optional header size
+    pe_u16(&mut image, 0x56, 0x22); // executable image, large address aware
+    let optional = 0x58;
+    pe_u16(&mut image, optional, 0x20b); // PE32+
+    pe_u32(&mut image, optional + 4, 0x200); // SizeOfCode
+    pe_u32(&mut image, optional + 8, rdata_size as u32); // SizeOfInitializedData
+    pe_u32(&mut image, optional + 16, 0x1000); // AddressOfEntryPoint
+    pe_u32(&mut image, optional + 20, 0x1000); // BaseOfCode
+    pe_u64(&mut image, optional + 24, base);
+    pe_u32(&mut image, optional + 32, 0x1000); // SectionAlignment
+    pe_u32(&mut image, optional + 36, 0x200); // FileAlignment
+    pe_u16(&mut image, optional + 40, 6);
+    pe_u16(&mut image, optional + 48, 6);
+    pe_u32(&mut image, optional + 56, 0x3000); // SizeOfImage
+    pe_u32(&mut image, optional + 60, 0x200); // SizeOfHeaders
+    pe_u16(&mut image, optional + 68, 3); // console subsystem
+    pe_u64(&mut image, optional + 72, 0x100000);
+    pe_u64(&mut image, optional + 80, 0x1000);
+    pe_u64(&mut image, optional + 88, 0x100000);
+    pe_u64(&mut image, optional + 96, 0x1000);
+    pe_u32(&mut image, optional + 108, 16); // data directories
+    for (index, (name, virtual_size, rva, raw, raw_offset, characteristics)) in [
+        (
+            &b".text\0\0\0"[..],
+            0x100_u32,
+            0x1000_u32,
+            0x200_u32,
+            0x200_u32,
+            0x6000_0020_u32,
+        ),
+        (
+            &b".rdata\0\0"[..],
+            rdata_size as u32,
+            0x2000_u32,
+            rdata_size as u32,
+            0x400_u32,
+            0x4000_0040_u32,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = 0x148 + index * 40;
+        image[at..at + name.len()].copy_from_slice(name);
+        pe_u32(&mut image, at + 8, virtual_size);
+        pe_u32(&mut image, at + 12, rva);
+        pe_u32(&mut image, at + 16, raw);
+        pe_u32(&mut image, at + 20, raw_offset);
+        pe_u32(&mut image, at + 36, characteristics);
+    }
+    for at in [0x200, 0x208, 0x210] {
+        image[at] = 0xc3;
+    }
+    // The typeinfo classes' vtables: offset-to-top, typeinfo object, slots.
+    pe_words(
+        &mut image,
+        0x400,
+        &[0, base + 0x2060, base + 0x1000, base + 0x1008],
+    );
+    pe_words(
+        &mut image,
+        0x420,
+        &[0, base + 0x2080, base + 0x1000, base + 0x1008],
+    );
+    // Shape's vtable, its typeinfo, and Circle's typeinfo and vtable.
+    pe_words(
+        &mut image,
+        0x440,
+        &[0, base + 0x20a0, base + 0x1000, base + 0x1008],
+    );
+    pe_words(&mut image, 0x4a0, &[base + 0x2010, base + 0x2190]);
+    pe_words(
+        &mut image,
+        0x4b0,
+        &[base + 0x2030, base + 0x2198, base + 0x20a0],
+    );
+    pe_words(
+        &mut image,
+        0x4c8,
+        &[0, base + 0x20b0, base + 0x1000, base + 0x1008],
+    );
+    // The typeinfo classes' own typeinfo objects, named by their mangled
+    // names. libstdc++ makes __class_type_info's object an si_class one
+    // (it derives from std::type_info), so both use the si_class vtable.
+    pe_words(
+        &mut image,
+        0x460,
+        &[base + 0x2030, base + 0x2130, base + 0x20e8, 0],
+    );
+    pe_words(
+        &mut image,
+        0x480,
+        &[base + 0x2030, base + 0x2160, base + 0x2060, 0],
+    );
+    // std::type_info's typeinfo, the base of __class_type_info.
+    pe_words(&mut image, 0x4e8, &[base + 0x2010, base + 0x21a8]);
+    image[0x530..0x530 + 34].copy_from_slice(b"N10__cxxabiv117__class_type_infoE\0");
+    image[0x560..0x560 + 37].copy_from_slice(b"N10__cxxabiv120__si_class_type_infoE\0");
+    image[0x590..0x597].copy_from_slice(b"5Shape\0");
+    image[0x598..0x5a0].copy_from_slice(b"6Circle\0");
+    image[0x5a8..0x5a8 + 13].copy_from_slice(b"St9type_info\0");
+    // Words whose value is the si_class name string: each is read as the
+    // name field of a typeinfo object eight bytes before it.
+    for index in 0..extra_name_pointers {
+        pe_u64(&mut image, 0x620 + 8 * index, base + 0x2160);
+    }
+    image
+}
+
+/// H4: a MinGW PE that links the C++ runtime statically carries Itanium
+/// typeinfo objects and vtable headers but no relocation, import or symbol
+/// that names them. `zword classes` reported `abi: none` and no classes.
+#[test]
+fn mingw_static_rtti_classes_are_recovered() {
+    let scratch = fixtures::Scratch::new("classes-mingw-static");
+    let store = scratch.0.join("store");
+    let path = fixtures::write(&scratch.0, &static_rtti_pe());
+    let path = path.to_str().unwrap();
+    let list = zword(&store, &["classes", path, "--limit", "100"]);
+    assert_eq!(list["abi"], "itanium", "{list}");
+    let found = names(&list);
+    for class in ["Shape", "Circle"] {
+        assert!(
+            found.iter().any(|name| name == class),
+            "{class} in {found:?}"
+        );
+    }
+    let circle = zword(&store, &["class", path, "Circle"]);
+    assert_eq!(
+        bases(&circle),
+        vec![("Shape".to_owned(), 0, false)],
+        "{circle}"
+    );
+    let tables = circle["class"]["vtables"].as_array().unwrap();
+    assert_eq!(tables.len(), 1, "{circle}");
+    assert_eq!(tables[0]["source"], "itanium_rtti", "{circle}");
+    let slots = tables[0]["slots"].as_array().unwrap();
+    assert_eq!(slots.len(), 2, "{circle}");
+    assert_eq!(slots[0]["target"], "0x140001000", "{circle}");
+    let shape = zword(&store, &["class", path, "Shape"]);
+    assert_eq!(shape["class"]["kind"], "class", "{shape}");
+    assert!(
+        !shape["class"]["vtables"].as_array().unwrap().is_empty(),
+        "{shape}"
+    );
+    // A null or unreadable base word is not a class named after address
+    // zero: the typeinfo classes state std::type_info, and it resolves.
+    let info = zword(&store, &["class", path, "__cxxabiv1::__class_type_info"]);
+    assert_eq!(
+        bases(&info),
+        vec![("std::type_info".to_owned(), 0, false)],
+        "{info}"
+    );
+    assert!(
+        bases(&info)
+            .iter()
+            .all(|(name, _, _)| !name.starts_with("typeinfo_")),
+        "{info}"
+    );
+}
+
+/// H4 honesty: more typeinfo-class name references than the name scan reads
+/// are reported as a partial model, not dropped silently; the classes the
+/// image states are still recovered.
+#[test]
+fn mingw_static_rtti_reports_a_name_scan_bound() {
+    let scratch = fixtures::Scratch::new("classes-mingw-static-bound");
+    let store = scratch.0.join("store");
+    let path = fixtures::write(&scratch.0, &static_rtti_pe_with_name_pointers(65));
+    let path = path.to_str().unwrap();
+    let list = zword(&store, &["classes", path, "--limit", "100"]);
+    assert_eq!(list["abi"], "itanium", "{list}");
+    assert_eq!(list["status"], "partial", "{list}");
+    let reasons = list["partial_reasons"].as_array().unwrap();
+    assert!(
+        reasons.iter().any(|reason| reason
+            .as_str()
+            .is_some_and(|text| text.contains("more typeinfo objects"))),
+        "{list}"
+    );
+    let found = names(&list);
+    for class in ["Shape", "Circle"] {
+        assert!(
+            found.iter().any(|name| name == class),
+            "{class} in {found:?}"
+        );
+    }
 }
 
 #[test]

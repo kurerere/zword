@@ -1,8 +1,8 @@
-//! MSVC x64 RTTI: complete object locators, type descriptors, class
-//! hierarchy descriptors and base class arrays, and the vftables that
-//! point to the locators.
+//! MSVC RTTI: complete object locators, type descriptors, class hierarchy
+//! descriptors and base class arrays, and the vftables that point to the
+//! locators.
 //!
-//! Layouts (all offsets are RVAs from the image base in x64 images):
+//! Layouts in x64 images (all offsets are RVAs from the image base):
 //!
 //! ```text
 //! locator:    u32 signature (1), u32 offset, u32 cd_offset,
@@ -20,6 +20,32 @@
 //! is read from those structures (observed). A vftable starts after an
 //! 8-byte word that holds a locator's address; its slots run while the
 //! words point into code (where it ends is inferred).
+//!
+//! Layouts in 32-bit x86 images. The fields sit at the same offsets, but
+//! every reference is an absolute 32-bit virtual address, the locator has
+//! no self field, and the descriptor's two leading words are 4 bytes each:
+//!
+//! ```text
+//! locator:    u32 signature (0), u32 offset, u32 cd_offset,
+//!             u32 type_descriptor, u32 hierarchy
+//! descriptor: u32 vftable of type_info, u32 spare, char name[] (".?AV...")
+//! hierarchy:  u32 signature (0), u32 attributes, u32 base_count,
+//!             u32 base_array
+//! base array: u32 base_descriptor[base_count]   (entry 0 is the class)
+//! base:       u32 type_descriptor, u32 contained_bases,
+//!             i32 mdisp, i32 pdisp, i32 vdisp, u32 attributes, u32 hierarchy
+//! ```
+//!
+//! A 32-bit locator has no self reference to check, so it is accepted on
+//! what the structures state about each other: its signature is 0, its type
+//! descriptor holds a `.?A` name, its hierarchy has signature 0 and no
+//! attribute bit outside the three defined ones, and the first entry of
+//! the hierarchy's base array (the class itself) names the same type
+//! descriptor as the locator. Each of those references must be a word the
+//! image lets be an address: inside a readable section, and, when the
+//! image has base relocations, listed there ([`Data::pointer`]). A vftable
+//! starts after a 4-byte word that holds a locator's address, under the
+//! same rule, as does each slot.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -38,7 +64,7 @@ struct Locator {
 /// The class a type descriptor at `address` names: `(shown, raw,
 /// demangled)`.
 fn descriptor_name(image: &Image, data: &Data, address: u64) -> Option<(String, String, bool)> {
-    let raw = data.c_string(image, address.checked_add(16)?)?;
+    let raw = data.c_string(image, address.checked_add(2 * data.word)?)?;
     if !raw.starts_with(".?A") {
         return None;
     }
@@ -55,13 +81,53 @@ pub(super) fn read(image: &Image, data: &Data, base: u64, model: &mut ClassModel
             .and_then(|rva| u32::try_from(rva).ok())
     };
     let va = |rva: u32| base.checked_add(u64::from(rva));
+    let wide = data.word == 8;
+    // A reference field: an RVA in an x64 image, an absolute address in a
+    // 32-bit one (a word the image lets be an address, and not null).
+    let field = |at: u64| -> Option<u64> {
+        if wide {
+            data.u32(at).and_then(va)
+        } else {
+            data.pointer(at).filter(|&address| address != 0)
+        }
+    };
     // Locators.
     let mut locators: BTreeMap<u64, Locator> = BTreeMap::new();
     for (start, bytes) in &data.blocks {
         let first = start.next_multiple_of(4);
         let end = start + bytes.len() as u64;
         let mut at = first;
-        while at + 24 <= end {
+        while !wide && at + 20 <= end {
+            // The descriptor and the hierarchy must lie in the data read
+            // before anything is read through them: most zero words are
+            // followed by words that are not such addresses.
+            if data.u32(at) == Some(0)
+                && let (Some(descriptor), Some(hierarchy)) = (field(at + 12), field(at + 16))
+                && data.contains(descriptor)
+                && data.u32(hierarchy) == Some(0)
+                && data.u32(hierarchy + 4).is_some_and(|bits| bits & !7 == 0)
+                && data.u32(hierarchy + 8).is_some_and(|count| count >= 1)
+                && let Some(array) = field(hierarchy + 12)
+                && let Some(own) = field(array)
+                && field(own) == Some(descriptor)
+                && descriptor_name(image, data, descriptor).is_some()
+            {
+                locators.insert(
+                    at,
+                    Locator {
+                        offset: i64::from(data.i32(at + 4).unwrap_or(0)),
+                        descriptor,
+                        hierarchy,
+                    },
+                );
+                if locators.len() >= MAX_VTABLES {
+                    model.reason("more complete object locators than are read");
+                    break;
+                }
+            }
+            at += 4;
+        }
+        while wide && at + 24 <= end {
             if data.u32(at) == Some(1)
                 && let Some(own) = rva(at)
                 && data.u32(at + 20) == Some(own)
@@ -143,7 +209,7 @@ pub(super) fn read(image: &Image, data: &Data, base: u64, model: &mut ClassModel
             "single"
         });
         let count = data.u32(hierarchy + 8).unwrap_or(0) as usize;
-        let array = data.u32(hierarchy + 12).and_then(va);
+        let array = field(hierarchy + 12);
         let (Some(array), true) = (array, count >= 1) else {
             model.classes[index].bases_partial = true;
             continue;
@@ -152,15 +218,21 @@ pub(super) fn read(image: &Image, data: &Data, base: u64, model: &mut ClassModel
             model.classes[index].bases_partial = true;
         }
         let entries: Vec<u64> = (0..count.min(MAX_BASES + 1) as u64)
-            .map_while(|slot| data.u32(array + 4 * slot).and_then(va))
+            .map_while(|slot| field(array.checked_add(4 * slot)?))
             .collect();
         if entries.len() < count.min(MAX_BASES + 1) {
             model.classes[index].bases_partial = true;
         }
         let mut next_direct = 1usize;
         for (position, &entry) in entries.iter().enumerate().skip(1) {
+            // A 32-bit entry address is a word of the file: it may sit at
+            // the top of the address space.
+            let Some(entry_end) = entry.checked_add(24) else {
+                model.classes[index].bases_partial = true;
+                continue;
+            };
             let (Some(base_descriptor), Some(contained), Some(mdisp), Some(pdisp), Some(vdisp)) = (
-                data.u32(entry).and_then(va),
+                field(entry),
                 data.u32(entry + 4),
                 data.i32(entry + 8),
                 data.i32(entry + 12),
@@ -169,7 +241,7 @@ pub(super) fn read(image: &Image, data: &Data, base: u64, model: &mut ClassModel
                 model.classes[index].bases_partial = true;
                 continue;
             };
-            let base_attributes = data.u32(entry + 20).unwrap_or(0);
+            let base_attributes = data.u32(entry_end - 4).unwrap_or(0);
             let direct = position == next_direct;
             if direct {
                 next_direct = position + 1 + contained as usize;
@@ -204,17 +276,23 @@ pub(super) fn read(image: &Image, data: &Data, base: u64, model: &mut ClassModel
     model.base_only = model.classes.len() - with_locator.len();
     // Vftables: the word before slot 0 holds a locator's address.
     let locator_at: HashMap<u64, u64> = locators.keys().map(|&at| (at, at)).collect();
+    let step = data.word;
     let mut tables = Vec::new();
     for word in data.words() {
-        let Some(value) = data.raw64(word) else {
+        let value = if wide {
+            data.raw64(word)
+        } else {
+            data.pointer(word)
+        };
+        let Some(value) = value else {
             continue;
         };
         if locator_at.contains_key(&value) {
-            tables.push((word + 8, value));
+            tables.push((word + step, value));
         }
     }
     let headers: std::collections::HashSet<u64> =
-        tables.iter().map(|(table, _)| table - 8).collect();
+        tables.iter().map(|(table, _)| table - step).collect();
     for (table, locator_address) in tables {
         if model.vtables.len() >= MAX_VTABLES {
             model.reason(format!("more than {MAX_VTABLES} vtables"));
@@ -228,13 +306,23 @@ pub(super) fn read(image: &Image, data: &Data, base: u64, model: &mut ClassModel
                 end = "slot_bound";
                 break;
             }
-            let at = table + 8 * slot;
+            let at = table + step * slot;
             if headers.contains(&at) {
                 end = "next_table";
                 break;
             }
-            match data.raw64(at) {
-                Some(value) if data.is_code(value) => slots.push(SlotTarget::Code(value)),
+            match data.raw_word(at) {
+                // In a 32-bit image whose tables share a section with code,
+                // a locator or another table's header is in that section
+                // too: such an address is no slot.
+                Some(value)
+                    if data.is_code(value)
+                        && data.may_point(at)
+                        && (wide
+                            || !(locators.contains_key(&value) || headers.contains(&value))) =>
+                {
+                    slots.push(SlotTarget::Code(value))
+                }
                 Some(_) => break,
                 None => {
                     end = "unreadable";

@@ -231,3 +231,17 @@ fn layouts_are_held_per_target_and_fit_their_sizes() {
     let attributes = known::layout_for_target("_OBJECT_ATTRIBUTES", AbiLayouts::Windows64).unwrap();
     assert_eq!(attributes.size, 0x30);
 }
+
+#[test]
+fn a_global_array_is_one_entity_at_its_base() {
+    // mov rax, [rcx*8 + 0x3000]; ret
+    let graph = block(&[&[0x48, 0x8b, 0x04, 0xcd, 0x00, 0x30, 0x00, 0x00], RET]);
+    let output = run_with(&graph, profile::current());
+    for (text, entity) in super::emit_text_inferred_tests::global_tokens(&output, 2) {
+        assert_eq!(text, "g_3000");
+        assert_eq!(
+            entity,
+            Some(super::tokens::EntityRef::Address { address: 0x3000 })
+        );
+    }
+}

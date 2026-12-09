@@ -2,6 +2,9 @@
 // Test builds are exempt: the emulator tests run fixed instruction bytes on
 // the host CPU and the import-path tests call libc to set up fixtures.
 #![cfg_attr(test, allow(unsafe_code))]
+// Shared test fixtures are included with `#[path]` by more than one test
+// module in this crate; each inclusion is a distinct module by design.
+#![cfg_attr(test, allow(clippy::duplicate_mod))]
 
 /// With the `mimalloc` feature, mimalloc is the global allocator of every
 /// zword executable. Allocation is a quarter to a third of a whole-binary
@@ -15,6 +18,37 @@
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// The version that is part of every stored identity: the analyzer version
+/// in a manifest, the name of a semantic cache entry, a graph analyzer name
+/// and a sweep profile name. An artifact ID is a digest over these, so it
+/// changes with this string.
+///
+/// A build of the package uses the package version. The unit tests of this
+/// library use `RECORDED_UNDER` instead, the package version their recorded
+/// artifact IDs, sweep keys and manifests were made with, so those tests
+/// compare real IDs whatever the package version is now. The names are
+/// compile-time constants joined with `concat!`, which is why the version
+/// is chosen here and not passed to each derivation as an argument.
+/// `a_real_build_names_its_artifacts_after_the_package_version` in
+/// `tests/sweep_run_to_completion.rs` checks the names a real build stores.
+#[cfg(not(test))]
+macro_rules! identity_version {
+    () => {
+        env!("CARGO_PKG_VERSION")
+    };
+}
+#[cfg(test)]
+macro_rules! identity_version {
+    () => {
+        "0.1.0"
+    };
+}
+
+/// The package version the recorded artifact IDs in this library's unit
+/// tests were made with. Changing it invalidates every one of them.
+#[cfg(test)]
+pub(crate) const RECORDED_UNDER: &str = identity_version!();
 
 mod aarch64;
 mod aarch64_jump_table;
@@ -210,7 +244,8 @@ mod wasm_pseudocode;
 mod wasm_scalar;
 pub mod wasm_store;
 pub mod wasm_sweep;
-#[cfg(windows)]
+// The principal rules and the operator override compile everywhere; the
+// checks themselves are Windows only.
 pub mod windows_path_trust;
 pub mod x86_32_abi;
 pub mod xbe;

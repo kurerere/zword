@@ -22,7 +22,7 @@ const MAX_SECTION_NAME_TABLE: u64 = 16 * 1024 * 1024;
 
 /// One thin native image inside a verified store file. `base` is the offset of
 /// the image in that file, which is non-zero for a universal Mach-O slice.
-pub(crate) struct Source {
+pub struct Source {
     backing: Backing,
     pub base: u64,
     pub size: u64,

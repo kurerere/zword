@@ -38,7 +38,7 @@ use rmcp::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 use zword::capsule::bootstrap;
 use zword::mcp_json::{encode_address, encode_addresses};
 use zword::{
@@ -839,6 +839,24 @@ struct Cli {
     #[arg(long = "import-root", value_name = "DIR")]
     import_root: Vec<PathBuf>,
 
+    /// Windows: treat this exact SID as trusted when the store and output
+    /// folders are checked, beside the user, SYSTEM and Administrators.
+    /// For an access list entry Zword refuses and you accept (the refusal
+    /// names the SID). Repeatable; broad groups such as Everyone or Users
+    /// are refused. ZWORD_TRUST_WINDOWS_SIDS does the same. Only the
+    /// operator sets it, at start-up; no request can.
+    #[arg(long = "trust-windows-sid", value_name = "SID")]
+    trust_windows_sid: Vec<String>,
+
+    /// Windows: refuse a store or output folder when any of its parents
+    /// can be changed by an account other than you, SYSTEM, Administrators
+    /// or TrustedInstaller. Without it such parents are noted once and
+    /// Zword keeps its own folders private. For computers that other
+    /// people can log on to. ZWORD_STRICT_PATH_TRUST=1 does the same. Only
+    /// the operator sets it, at start-up; no request can.
+    #[arg(long = "strict-path-trust")]
+    strict_path_trust: bool,
+
     /// Turn the debugger tools (debug_open, debug_read, debug_breakpoint,
     /// debug_run, debug_write, debug_close) on. They run, modify and kill
     /// live processes; off by default. Clients can then open only what
@@ -1352,7 +1370,7 @@ struct State {
     /// lock only so tests can set it; the server never changes it.
     policy: std::sync::RwLock<security::Policy>,
     store: PathBuf,
-    #[cfg(target_os = "linux")]
+    #[cfg(zword_linux)]
     bootstrap_lease: Option<bootstrap::NativeLease>,
     import_root: PathBuf,
     import_root_alias: Option<PathBuf>,
@@ -1430,7 +1448,7 @@ struct State {
     capsule_lease: Option<capsule::CapsuleReadLease>,
     /// A received bootstrap wrapper served read-only (Linux): the same
     /// capsule readers and no import root as a capsule store.
-    #[cfg(target_os = "linux")]
+    #[cfg(zword_linux)]
     bootstrap_read: Option<bootstrap::ReadLease>,
     /// What replies say about the store's records when this installation
     /// did not write them (a capsule, a received wrapper, a store copied
@@ -1659,7 +1677,7 @@ impl State {
     /// Whether this server serves a read-only store: a capsule, or a
     /// received bootstrap wrapper opened read-only.
     fn read_only(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(zword_linux)]
         if self.bootstrap_read.is_some() {
             return true;
         }
@@ -1672,7 +1690,7 @@ impl State {
         if let Some(lease) = &self.capsule_lease {
             lease.check()?;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(zword_linux)]
         if let Some(lease) = &self.bootstrap_read {
             lease.check()?;
         }
@@ -1715,7 +1733,7 @@ impl State {
         Self {
             policy: std::sync::RwLock::default(),
             store,
-            #[cfg(target_os = "linux")]
+            #[cfg(zword_linux)]
             bootstrap_lease: None,
             import_root,
             import_root_alias: None,
@@ -1759,7 +1777,7 @@ impl State {
             structured_content: false,
             symbol_path: Default::default(),
             capsule_lease: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(zword_linux)]
             bootstrap_read: None,
             store_provenance: None,
             #[cfg(test)]
@@ -1784,6 +1802,16 @@ impl State {
             import_roots: anchor.into_iter().collect(),
         };
         zword::types::symbols::auto_load(session, &search, &self.store)
+    }
+
+    /// The `debug_info` reply block of a decompile: load the DWARF an ELF
+    /// carries in its own sections, once (the store's verified snapshot;
+    /// no other path is read).
+    fn auto_debug_info(&self, session: &onecall::Session<'_>) -> Option<Value> {
+        if self.capsule_lease.is_some() {
+            return None;
+        }
+        zword::types::embedded::auto_load(session)
     }
 
     /// The `pdb` block of inspect_artifact: what the symbol path holds for
@@ -2504,7 +2532,7 @@ struct AppleFirmwareRequest {
     /// Load base (0x...) overriding inference for raw images.
     #[serde(default)]
     base: Option<String>,
-    /// aarch64 or arm.
+    /// aarch64 or arm, or cortex-m with a flash base for raw inspect/select.
     #[serde(default)]
     arch: Option<String>,
     /// Unwrapped AES IV followed by the key, hex. Never searched for.
@@ -4059,6 +4087,8 @@ struct DecompileOneCallRequest {
     types: Option<bool>,
     /// PE: load a matching local PDB first (default true); see reply pdb.
     pdb: Option<bool>,
+    /// Load the ELF's own DWARF first (default true); false also skips pdb.
+    debug_info: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -4411,8 +4441,8 @@ impl Zword {
 
     /// A server offering only the selected tools: `all`, the groups of
     /// [`TOOL_GROUPS`], and tool names, separated by commas. A client then
-    /// loads only those tools' metadata.
-    #[cfg(test)]
+    /// loads only those tools' metadata. `setup --print` uses it to report
+    /// the catalog the server advertises.
     fn with_tools(state: Arc<State>, selection: &str) -> Result<Self> {
         let capsule_mode = state.read_only();
         let router = Self::selected_tool_router(selection, capsule_mode)?;
@@ -4969,7 +4999,8 @@ impl Zword {
         let reply_offset = arguments["offset"].as_u64().unwrap_or(0) as usize;
         let typed = arguments["types"].as_bool().unwrap_or(true);
         // decompile finds and loads a PE's PDB first (pdb false skips it).
-        let pdb = (tool == "decompile").then(|| arguments["pdb"] != false);
+        let debug_info = (tool == "decompile").then(|| arguments["debug_info"] != false);
+        let pdb = debug_info.map(|load| load && arguments["pdb"] != false);
         let mut arguments = arguments;
         if !annotate {
             arguments["annotations"] = json!(false);
@@ -5136,12 +5167,29 @@ impl Zword {
                     budget_ms
                 });
                 session.retry = retry(&binary_id);
+                // The reply budget the answer pages are shaped to; the
+                // presentation layers keep a rewritten declaration and its
+                // uses inside one answer at this size.
+                session.reply_bytes =
+                    Some(max_reply_bytes.unwrap_or(page_budget::DEFAULT_REPLY_BYTES));
                 let pdb = match pdb {
                     Some(true) => state.auto_pdb(
                         &session,
                         target.as_ref().and_then(|target| target.path.as_deref()),
                     ),
+                    Some(false) if debug_info == Some(false) => {
+                        Some(zword::types::embedded::disabled(
+                            "debug_info false: no PDB was searched for or loaded",
+                        ))
+                    }
                     Some(false) => Some(zword::types::symbols::disabled()),
+                    None => None,
+                };
+                let debug_info = match debug_info {
+                    Some(true) => state.auto_debug_info(&session),
+                    Some(false) => Some(zword::types::embedded::disabled(
+                        "debug_info false: the binary's own DWARF was not loaded",
+                    )),
                     None => None,
                 };
                 let mut value =
@@ -5201,6 +5249,10 @@ impl Zword {
                 if let Some(pdb) = pdb {
                     let brief = shape.is_some_and(|(_, detail)| detail == onecall::Detail::Brief);
                     value["pdb"] = zword::types::symbols::shown(pdb, brief);
+                }
+                if let Some(block) = debug_info {
+                    let brief = shape.is_some_and(|(_, detail)| detail == onecall::Detail::Brief);
+                    value["debug_info"] = zword::types::embedded::shown(block, brief);
                 }
                 if let Some(budget) = max_reply_bytes {
                     if tool == "decompile" {
@@ -10742,6 +10794,9 @@ impl Zword {
         if request.pdb == Some(false) {
             arguments["pdb"] = json!(false);
         }
+        if request.debug_info == Some(false) {
+            arguments["debug_info"] = json!(false);
+        }
         let memo = if request.entry {
             "image_entry".to_owned()
         } else if let Some(export) = &request.export {
@@ -10910,7 +10965,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "List one row per function with a direct control transfer to the entry of a target named directly or selected by an address inside it, from path or binary_id. via says how each row transfers: call, tail_jump (a direct jump from another function), conditional_branch (the branch of a function into a block split out of it), call_through_slot or jump_through_slot (through a named import slot or thunk); via_counts appears when one caller does it in more than one way. subject.fragment_of names the function a split-off block belongs to: ask for that function's callers next. Rows include up to eight sites and call_site_count when longer; detail full adds extent and confidence. Page with next_offset. Uses the bounded xrefs index, which omits register and virtual-table calls. For an Objective-C method IMP, via objc_message_send rows are sends of its selector (objc_message_sends lists each with a confidence; objc_message_send counts and bounds them). Empty rows are inconclusive."
+        description = "List one row per function with a direct control transfer to the entry of a target named directly or selected by an address inside it, from path or binary_id. via says how each row transfers: call, tail_jump (a direct jump from another function), conditional_branch (the branch of a function into a block split out of it), call_through_slot or jump_through_slot (through a named import slot or thunk); via_counts appears when one caller does it in more than one way. subject.fragment_of names the function a split-off block belongs to: ask for that function's callers next. Rows include up to eight sites; when there are more, call_site_count gives the number found and call_sites_truncated with call_sites_listed marks the shorter list (brief and full alike); page the sites with xrefs. Detail full adds extent and confidence. Page with next_offset. Uses the bounded xrefs index, which omits register and virtual-table calls. For an Objective-C method IMP, via objc_message_send rows are sends of its selector (objc_message_sends lists each with a confidence; objc_message_send counts and bounds them). Empty rows are inconclusive."
     )]
     async fn callers(&self, Parameters(request): Parameters<ReferencesRequest>) -> CallToolResult {
         self.call_graph("callers", false, request).await
@@ -10922,7 +10977,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "List the targets a function named directly or selected by an address inside it transfers control to, from path or binary_id. Each row is the target of a direct call (via call), of a direct jump that leaves the function (tail_jump), of a conditional branch that leaves it (conditional_branch: usually a block split out of the function), or a pointer slot (call_through_slot, jump_through_slot) with import name and library when known, plus up to eight sites and call_site_count when longer. Page with next_offset. Uses the bounded xrefs index; register and virtual-table targets are omitted."
+        description = "List the targets a function named directly or selected by an address inside it transfers control to, from path or binary_id. Each row is the target of a direct call (via call), of a direct jump that leaves the function (tail_jump), of a conditional branch that leaves it (conditional_branch: usually a block split out of the function), or a pointer slot (call_through_slot, jump_through_slot) with import name and library when known, plus up to eight sites; when there are more, call_site_count gives the number found and call_sites_truncated with call_sites_listed marks the shorter list (brief and full alike); page the sites with xrefs. Page with next_offset. Uses the bounded xrefs index; register and virtual-table targets are omitted."
     )]
     async fn callees(&self, Parameters(request): Parameters<ReferencesRequest>) -> CallToolResult {
         self.call_graph("callees", true, request).await
@@ -11544,7 +11599,7 @@ impl Zword {
             destructive_hint = true,
             open_world_hint = false
         ),
-        description = "Ask a background sweep job to stop. The job claims nothing more, releases queued candidates unanalyzed, publishes the candidates it is analyzing, and finishes with stop_reason cancelled. Returns the job state; poll sweep_job_status with wait_ms until status is finished. Published results are kept. Resume with start_sweep and the same sweep_id."
+        description = "Ask a background sweep job to stop. The job claims nothing more, releases queued candidates unanalyzed, publishes the candidates it is analyzing, and finishes with stop_reason cancelled. wait_ms waits up to that many milliseconds for the job to finish before answering, so the reply can already be the finished state; without it, poll sweep_job_status. Published results are kept. Resume with start_sweep and the same sweep_id."
     )]
     async fn cancel_sweep(
         &self,
@@ -11556,6 +11611,10 @@ impl Zword {
             Ok(identity) => identity,
             Err(error) => return failure(error),
         };
+        let wait_ms = request.wait_ms.unwrap_or(0);
+        if wait_ms > MAX_JOB_WAIT_MS {
+            return failure(anyhow::anyhow!("wait_ms must be at most {MAX_JOB_WAIT_MS}"));
+        }
         let job = self
             .state
             .sweep_jobs
@@ -11575,6 +11634,20 @@ impl Zword {
             && let Some(stop) = current.as_ref()
         {
             stop.store(true, Ordering::SeqCst);
+        }
+        // The job finishes shortly after the flag: wait for it when asked,
+        // so the reply can already be the finished state. When every waiter
+        // slot is taken the cancel still stands and the reply is the
+        // immediate state, not `busy`: the side effect already happened.
+        if wait_ms > 0
+            && job.outcome().is_none()
+            && let Ok(waiter) = self.state.coalesced_waiters.clone().try_acquire_owned()
+        {
+            let waiting = job.clone();
+            cancellable_wait(waiter, Duration::from_millis(wait_ms), move |slice| {
+                waiting.job.wait(slice)
+            })
+            .await;
         }
         match bounded_result(job.describe(&binary_id, &sweep_id)) {
             Ok(result) => result,
@@ -12702,7 +12775,7 @@ impl Zword {
             destructive_hint = true,
             open_world_hint = false
         ),
-        description = "Apply a type, by path or binary_id, at address (hex). Give one of: signature, a C prototype for the function at address (\"int parse(struct conn *c, int n)\": return type, parameter names and types, calling convention such as __stdcall); variable with type, the type of a parameter or local as the pseudocode prints it (rdi, v3) or of a stack slot relative to the stack pointer at entry (rsp-0x20), optionally with name; global true with type (and optional name) for a data address. Afterwards decompile prints *(T*)(p + 0x18) as p->field (and p->a.b[2]) where p's type is known and a member starts exactly there with that size, names parameters by the ABI's argument registers, and shows the prototype; anything else prints as before. Stored as an annotation (source declared, by agent or user)."
+        description = "Apply a type, by path or binary_id, at address (hex). Give one of: signature, a C prototype for the function at address (\"int parse(struct conn *c, int n)\": return type, parameter names and types, calling convention such as __stdcall); variable with type, the type of a parameter or local as the pseudocode prints it (rdi, v3) or of a stack slot relative to the stack pointer at entry (rsp-0x20), optionally with name; global true with type (and optional name) for a data address. Afterwards decompile prints *(T*)(p + 0x18), p[k] and *p as p->field (and p->a.b[2]) where p's type is known and a member of exactly that width starts at the byte offset, names parameters by the ABI's argument registers, and shows the prototype; anything else prints as before. status applied when the stored type changed the text (or a signature was set), partial with stored true and a message when it could not be shown (the function is too large for one answer, a dynamic index or pointer arithmetic on the variable, or a member that does not match), unchanged when nothing happened. Stored as an annotation (source declared, by agent or user)."
     )]
     async fn apply_type(
         &self,
@@ -12731,7 +12804,17 @@ impl Zword {
             Needs::FUNCTIONS,
             None,
             None,
-            move |session| zword::types::tools::apply(session, &apply, &writer),
+            move |session| {
+                zword::types::tools::apply(
+                    session,
+                    &apply,
+                    &writer,
+                    zword::types::tools::Budgets {
+                        decompile_bytes: zword::onecall::MCP_DECOMPILE_BYTES,
+                        reply_bytes: page_budget::DEFAULT_REPLY_BYTES,
+                    },
+                )
+            },
         )
         .await
     }
@@ -13915,7 +13998,7 @@ impl ServerHandler for Zword {
                 }),
             )));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(zword_linux)]
         if let Some(lease) = &self.state.bootstrap_lease
             && let Err(error) = lease.check()
         {
@@ -14788,8 +14871,15 @@ fn xa_unsupported(error: &anyhow::Error) -> bool {
         .is_some_and(|cause| cause.kind() == io::ErrorKind::Unsupported)
 }
 
+/// What a client is told when the Windows access-control check refused the
+/// store or an output folder. Fixed text: the folder, the principal and the
+/// commands are the operator's, on standard error.
+const STORE_TRUST_REFUSED: &str = "the server's store or output location failed the Windows access-control check, so nothing can be written there. Only the person who runs the server can fix this, and no tool call can: zword-mcp printed the folder, the principal that holds rights on it and the exact commands on its standard error at start-up, and `zword-mcp setup --print` shows them again. See \"Windows: when Zword refuses a folder\" in docs/install.md";
+
 fn public_error_message(error: &anyhow::Error) -> String {
-    if error.chain().any(|cause| cause.is::<io::Error>()) {
+    if format!("{error:#}").contains(zword::windows_path_trust::principal::REFUSAL_MARKER) {
+        STORE_TRUST_REFUSED.to_owned()
+    } else if error.chain().any(|cause| cause.is::<io::Error>()) {
         "local data I/O failed. Verify the input and store are available, then retry".to_owned()
     } else {
         format!("{error:#}")
@@ -15026,12 +15116,58 @@ fn canonical_directory(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// The catalog a `--tools` selection makes the server advertise, as
+/// `setup --print` reports it: the compact catalog's one-line summaries and
+/// shared argument descriptions are part of what a client loads, unlike the
+/// canonical descriptions exact-name discovery returns.
+fn advertised_tool_list(selection: &str) -> Result<setup::ToolList> {
+    let state = Arc::new(State::new(
+        PathBuf::new(),
+        PathBuf::new(),
+        1024,
+        WorkerLimits::new(4, None, None)?,
+    ));
+    let listed = Zword::with_tools(state, selection)?.advertised_tools();
+    Ok(setup::ToolList {
+        bytes: serde_json::to_vec(&listed)?.len(),
+        names: listed
+            .into_iter()
+            .map(|tool| tool.name.into_owned())
+            .collect(),
+    })
+}
+
 #[path = "zword_mcp/panic_hook.rs"]
 mod panic_hook;
+
+/// Whether the store location passes the Windows access-control check the
+/// store applies before it writes, and the notes of entries it ignored.
+fn store_trust_check(store: &Path) -> Result<Vec<String>> {
+    #[cfg(windows)]
+    zword::windows_path_trust::windows_profile::preflight_confidential_directory(store)?;
+    // The folder there must be the one recorded for the path; it is then
+    // held open until the process ends.
+    zword::store::trust::admit_store_location(store)?;
+    Ok(zword::windows_path_trust::take_ignored_notes())
+}
 
 fn main() -> Result<()> {
     panic_hook::install();
     let cli = Cli::parse();
+    // The operator override of the Windows access-control check: fixed
+    // here from the command line and the environment, before anything
+    // opens the store. No request reaches it.
+    let mut trusted = cli.trust_windows_sid.clone();
+    if let Some(CliCommand::Setup(args)) = &cli.command {
+        trusted.extend(args.trust_windows_sid.iter().cloned());
+    }
+    zword::windows_path_trust::install_operator_trusted_sids(&trusted)?;
+    let strict = cli.strict_path_trust
+        || matches!(&cli.command, Some(CliCommand::Setup(args)) if args.strict_path_trust);
+    zword::windows_path_trust::install_strict_path_trust(strict)?;
+    // Windows: a store whose parents other accounts can change is held
+    // open while the server, or a worker, runs.
+    zword::store::trust::hold_store_roots();
     // A worker applies its limits and waits for its parent before it
     // opens the store; it then runs on threads with large stacks.
     let worker = isolation_glue::prepare_worker(&cli)?;
@@ -15040,18 +15176,15 @@ fn main() -> Result<()> {
 
 async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
     if let Some(CliCommand::Setup(args)) = &cli.command {
-        let environment = setup::Environment::current()?;
+        let mut environment = setup::Environment::current()?;
+        environment.store_check = store_trust_check;
+        if let Some(note) = zword::windows_path_trust::principal::override_note(
+            zword::windows_path_trust::operator_trusted_sids()?,
+        ) {
+            eprintln!("zword-mcp: {note}");
+        }
         // The tools a --tools list selects, resolved as the server does.
-        let tools = |selection: &str| -> Result<setup::ToolList> {
-            let listed = Zword::selected_tool_router(selection, false)?.list_all();
-            Ok(setup::ToolList {
-                bytes: serde_json::to_vec(&listed)?.len(),
-                names: listed
-                    .into_iter()
-                    .map(|tool| tool.name.into_owned())
-                    .collect(),
-            })
-        };
+        let tools = advertised_tool_list;
         let outcomes = setup::run(args, &environment, &tools, &mut std::io::stdout().lock())?;
         let failed = outcomes
             .iter()
@@ -15080,7 +15213,7 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
     // installation made it (Bootstrap::session_mode, from the
     // installation's registry); a received one is served read-only unless
     // the operator asks for --hydrate-received.
-    #[cfg(target_os = "linux")]
+    #[cfg(zword_linux)]
     let (bootstrap_lease, bootstrap_read) = match bootstrap::probe(&cli.store)? {
         None => (None, None),
         Some(wrapper) => {
@@ -15092,13 +15225,13 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
             }
         }
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(zword_linux)]
     let is_bootstrap = bootstrap_lease.is_some() || bootstrap_read.is_some();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(zword_linux))]
     let is_bootstrap = false;
-    #[cfg(target_os = "linux")]
+    #[cfg(zword_linux)]
     let bootstrap_read_only = bootstrap_read.is_some();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(zword_linux))]
     let bootstrap_read_only = false;
     let capsule_lease = if is_bootstrap {
         None
@@ -15118,18 +15251,18 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
     };
     // The provenance replies carry, decided once for the one store root.
     let mut provenance = capsule_lease.as_ref().map(|lease| lease.provenance());
-    #[cfg(target_os = "linux")]
+    #[cfg(zword_linux)]
     if let Some(lease) = &bootstrap_read {
         provenance = Some(lease.provenance());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(zword_linux)]
     if let Some(lease) = &bootstrap_lease {
         provenance = Some(lease.provenance());
     }
     let store = if let Some(lease) = &capsule_lease {
         lease.root().to_owned()
     } else {
-        #[cfg(target_os = "linux")]
+        #[cfg(zword_linux)]
         let native_root = match (&bootstrap_lease, &bootstrap_read) {
             (Some(lease), _) => {
                 lease.check()?;
@@ -15141,7 +15274,7 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
             }
             (None, None) => cli.store.as_path(),
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(zword_linux))]
         let native_root = cli.store.as_path();
         // A store that does not exist yet, or is empty, is this
         // installation's once written; one that already holds records and
@@ -15190,6 +15323,30 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
             }
         ));
     }
+    if let Some(note) = zword::windows_path_trust::principal::override_note(
+        zword::windows_path_trust::operator_trusted_sids()?,
+    ) {
+        notes.push(format!("zword-mcp: {note}"));
+    }
+    // Say at start-up, with the folder, the principal and the commands,
+    // when the store location will be refused: a client is told only that
+    // it was. A read-only capsule store is not written.
+    if !capsule_mode && worker.is_none() {
+        match store_trust_check(&state.store) {
+            Ok(ignored) => {
+                notes.extend(ignored.into_iter().map(|note| format!("zword-mcp: {note}")));
+            }
+            Err(error) => notes.push(format!(
+                "zword-mcp: WARNING: the store {} will be refused, so tools that read or write it fail until this is fixed.\n{error:#}",
+                state.store.display()
+            )),
+        }
+    }
+    // A store folder that is not the one recorded for its path is not
+    // served at all, by the server or by a worker.
+    if !capsule_mode {
+        zword::store::trust::admit_store_location(&state.store)?;
+    }
     // An analysis worker's notes would repeat the server's own.
     if cli.listen.is_none() && worker.is_none() {
         for note in &notes {
@@ -15197,7 +15354,7 @@ async fn serve(cli: Cli, worker: Option<Vec<String>>) -> Result<()> {
         }
     }
     state.policy = std::sync::RwLock::new(policy);
-    #[cfg(target_os = "linux")]
+    #[cfg(zword_linux)]
     {
         state.bootstrap_lease = bootstrap_lease;
         state.bootstrap_read = bootstrap_read;
@@ -15279,7 +15436,9 @@ fn http_router(
     (router, move || cancellation.cancel())
 }
 
-/// How a server opens a bootstrap wrapper.
+/// How a server opens a bootstrap wrapper. Bootstrap wrappers are served
+/// on Linux only; the choice is still unit-tested everywhere.
+#[cfg(any(zword_linux, test))]
 #[derive(Debug, PartialEq, Eq)]
 enum BootstrapChoice {
     /// A wrapper this installation made: a writable native store.
@@ -15295,6 +15454,7 @@ enum BootstrapChoice {
 /// Whether a wrapper is received is decided by the installation's registry
 /// (`Bootstrap::session_mode`), never by the wrapper's bytes; making a
 /// received one writable is the operator's flag, never the directory's.
+#[cfg(any(zword_linux, test))]
 fn bootstrap_choice(received: bool, hydrate_received: bool) -> BootstrapChoice {
     match (received, hydrate_received) {
         (false, _) => BootstrapChoice::Hydrate,
@@ -15677,8 +15837,16 @@ mod tests {
             );
             ensure!(reply["image_selection"]["container"] == "archive");
             ensure!(reply["image_selection"]["container_read_in_place"] == true);
+            // The fixture's member is `nop; ret`: whether it returns the
+            // floating-point value it received or nothing is not in its own
+            // code, so the SysV row reports that value and the answer is
+            // partial rather than claiming a `void` function. The archive
+            // selection itself is what this test checks.
             ensure!(
-                reply["status"] == "complete",
+                reply["status"] == "partial"
+                    && reply["partial"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|row| row == "decompilation")),
                 "member decompile failed: {reply}"
             );
             ensure!(
@@ -17669,6 +17837,20 @@ mod tests {
                 "preview lost original input after pathname replacement"
             );
             ensure!(!store_root.join("objects").exists());
+            // The preview leaves nothing in staging. The only entry allowed
+            // is the pin's own private copy, which platforms without a
+            // descriptor pathname keep there (store::PinnedInput); it must
+            // go when the pin is dropped.
+            let pinned_copy = pinned.path().canonicalize()?;
+            for entry in fs::read_dir(store_root.join("staging"))? {
+                let leftover = entry?.path().canonicalize()?;
+                ensure!(
+                    leftover == pinned_copy,
+                    "preview left {} in staging",
+                    leftover.display()
+                );
+            }
+            drop(pinned);
             ensure!(fs::read_dir(store_root.join("staging"))?.next().is_none());
             Ok(())
         })();
@@ -18972,6 +19154,7 @@ mod tests {
             detail: Some("full".to_owned()),
             types: None,
             pdb: None,
+            debug_info: None,
         })
     }
 
@@ -19754,13 +19937,27 @@ mod tests {
         let binary_id = started["binary_id"].as_str().unwrap().to_owned();
         let sweep_id = started["sweep_id"].as_str().unwrap().to_owned();
 
-        // Cancel at once: the job cannot have published 401 results yet.
-        let cancelling = structured(
+        // Cancel at once: without wait_ms the reply is the immediate state
+        // (the job cannot have published 401 results yet). wait_ms then
+        // makes a cancel reply the finished state itself.
+        let immediate = structured(
             service
                 .cancel_sweep(sweep_job(&binary_id, &sweep_id, None))
                 .await,
         );
+        assert_eq!(immediate["cancel_requested"], true, "{immediate}");
+        assert!(
+            matches!(immediate["status"].as_str(), Some("running" | "finished")),
+            "{immediate}"
+        );
+        let cancelling = structured(
+            service
+                .cancel_sweep(sweep_job(&binary_id, &sweep_id, Some(MAX_JOB_WAIT_MS)))
+                .await,
+        );
         assert_eq!(cancelling["cancel_requested"], true);
+        assert_eq!(cancelling["status"], "finished", "{cancelling}");
+        assert_eq!(cancelling["stop_reason"], "cancelled", "{cancelling}");
         let stopped = structured(
             service
                 .sweep_job_status(sweep_job(&binary_id, &sweep_id, Some(MAX_JOB_WAIT_MS)))
@@ -21698,6 +21895,108 @@ mod tests {
         Ok(())
     }
 
+    /// A refusal of the Windows access-control check reaches a client as
+    /// fixed text that says what happened and who can fix it: not the
+    /// generic I/O failure, and without the folder or the SID.
+    #[test]
+    fn store_trust_refusal_tells_the_client_what_failed_without_the_path() -> Result<()> {
+        use zword::windows_path_trust::principal::{Account, Refusal, Verdict};
+
+        let message = Refusal {
+            path: r"C:\Users\example\private-name".to_owned(),
+            sid: "S-1-5-21-1000000001-1000000002-1000000003-1001".to_owned(),
+            account: Account::NoneMapped,
+            mask: Some(0x001f_01ff),
+            inherit_only: false,
+            confidential: true,
+            verdict: Verdict::Directory,
+            user_sid: "S-1-5-21-7-8-9-1001".to_owned(),
+        }
+        .message();
+        // As the store reports it: an I/O error below other context.
+        let error = anyhow::Error::new(io::Error::new(io::ErrorKind::PermissionDenied, message))
+            .context("opening the store");
+        let reply = failure(error)
+            .structured_content
+            .context("expected a structured failure")?;
+        assert_eq!(reply["status"], "failed");
+        assert_eq!(reply["message"], STORE_TRUST_REFUSED);
+        let text = reply.to_string();
+        assert!(text.contains("Windows access-control check"), "{text}");
+        assert!(!text.contains("local data I/O failed"), "{text}");
+        assert!(!text.contains("private-name"), "{text}");
+        assert!(!text.contains("S-1-5-21-1000000001"), "{text}");
+        Ok(())
+    }
+
+    /// The trusted-SID override is the operator's: a start-up flag, passed
+    /// on to workers, and nothing in any tool's schema or description.
+    #[test]
+    fn trusted_windows_sids_are_a_start_up_flag_and_no_tool_argument() -> Result<()> {
+        let sid = "S-1-5-21-1000000001-1000000002-1000000003-1001";
+        let cli = Cli::try_parse_from([
+            "zword-mcp",
+            "--trust-windows-sid",
+            sid,
+            "--trust-windows-sid",
+            "S-1-5-80-1-2-3-4-5",
+        ])?;
+        assert_eq!(cli.trust_windows_sid, [sid, "S-1-5-80-1-2-3-4-5"]);
+        assert!(
+            Cli::try_parse_from(["zword-mcp"])?
+                .trust_windows_sid
+                .is_empty()
+        );
+        let setup = Cli::try_parse_from(["zword-mcp", "setup", "--trust-windows-sid", sid])?;
+        match setup.command {
+            Some(CliCommand::Setup(args)) => assert_eq!(args.trust_windows_sid, [sid]),
+            None => bail!("setup was not parsed"),
+        }
+        let state = Arc::new(State::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            1024,
+            WorkerLimits::new(4, None, None)?,
+        ));
+        let catalog = serde_json::to_string(&Zword::with_tools(state, "all")?.advertised_tools())?
+            .to_ascii_lowercase();
+        // Strict path trust is a start-up switch of the same kind.
+        assert!(!Cli::try_parse_from(["zword-mcp"])?.strict_path_trust);
+        assert!(Cli::try_parse_from(["zword-mcp", "--strict-path-trust"])?.strict_path_trust);
+        match Cli::try_parse_from(["zword-mcp", "setup", "--strict-path-trust"])?.command {
+            Some(CliCommand::Setup(args)) => assert!(args.strict_path_trust),
+            None => bail!("setup was not parsed"),
+        }
+        for word in [
+            "trust-windows-sid",
+            "trust_windows_sid",
+            "zword_trust_windows_sids",
+            "strict-path-trust",
+            "strict_path_trust",
+        ] {
+            assert!(!catalog.contains(word), "a tool mentions {word}");
+        }
+        Ok(())
+    }
+
+    /// `setup --print` reports the catalog the server sends, not the
+    /// canonical descriptions exact-name discovery returns.
+    #[test]
+    fn setup_prints_the_advertised_catalog_bytes() -> Result<()> {
+        let state = Arc::new(State::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            1024,
+            WorkerLimits::new(4, None, None)?,
+        ));
+        let service = Zword::with_tools(state, "compact")?;
+        let sent = serde_json::to_vec(&service.advertised_tools())?.len();
+        let printed = advertised_tool_list("compact")?;
+        assert_eq!(printed.bytes, sent);
+        assert_eq!(printed.names.len(), 22);
+        Ok(())
+    }
+
     /// The compact catalog is sent to every client before its first call.
     /// 47,293 bytes of tools is the size at commit 86444763 (47,338 on the
     /// wire with the JSON-RPC envelope): wording changes must not grow it.
@@ -21727,8 +22026,10 @@ mod tests {
         // summaries in place of the full descriptions of the direct tools
         // (which exact-name discovery still returns), shorter gateway
         // descriptions and the shared path argument of inspect_artifact,
-        // instructions_at and read_decompilation: 36,645.
-        assert!(bytes <= 32_050, "compact catalog grew to {bytes} bytes");
+        // instructions_at and read_decompilation: 36,645. The debug_info
+        // opt-out of decompile (embedded DWARF loads by default) added 126
+        // (32,007 to 32,133).
+        assert!(bytes <= 32_133, "compact catalog grew to {bytes} bytes");
         let instructions = COMPACT_SERVER_INSTRUCTIONS.len();
         assert!(
             // 2,324 plus the statement that file text is data (M5), 2,355;
@@ -22453,6 +22754,65 @@ mod tests {
             "{}",
             inspected["pdb"]
         );
+        Ok(())
+    }
+
+    /// decompile loads the DWARF an ELF carries in its own sections without
+    /// a load_debug_info call; debug_info false skips it.
+    #[tokio::test]
+    async fn decompile_loads_the_dwarf_of_the_binary_itself() -> Result<()> {
+        let scratch = native_fixtures::Scratch::new("mcp-dwarf-auto");
+        let imports = scratch.0.join("imports");
+        fs::create_dir(&imports)?;
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/types/dwarf");
+        fs::copy(
+            fixtures.join("locals_gcc_dwarf5_O0.elf"),
+            imports.join("locals.elf"),
+        )?;
+        let service = |store: &str| -> Result<Zword> {
+            let mut state = State::new(
+                scratch.0.join(store),
+                imports.canonicalize()?,
+                1 << 24,
+                WorkerLimits::new(4, None, None)?,
+            );
+            state.pin_import_root()?;
+            Ok(Zword::new(Arc::new(state)))
+        };
+        let binary = || BinaryRef {
+            binary_id: None,
+            path: Some("locals.elf".to_owned()),
+            budget_ms: Some(60_000),
+            image: None,
+            annotations: None,
+            classes: None,
+        };
+        let opted_out = service("store-opt-out")?;
+        let mut request = decompile_request(binary(), named("check_serial"));
+        request.0.debug_info = Some(false);
+        let skipped = structured(opted_out.decompile(request).await);
+        ensure!(skipped["debug_info"]["state"] == "disabled", "{skipped}");
+        let text = skipped["pseudocode"].as_str().unwrap_or_default();
+        ensure!(!text.contains("struct serial *result"), "{text}");
+
+        let loading = service("store")?;
+        let loaded = structured(
+            loading
+                .decompile(decompile_request(binary(), named("check_serial")))
+                .await,
+        );
+        ensure!(
+            loaded["debug_info"]["state"] == "loaded",
+            "{}",
+            loaded["debug_info"]
+        );
+        ensure!(loaded["debug_info"]["import"]["match"]["result"] == "same_file");
+        let text = loaded["pseudocode"].as_str().unwrap_or_default();
+        ensure!(
+            text.contains("int check_serial(const char *key, struct serial *result)"),
+            "{text}"
+        );
+        ensure!(loaded["types"]["signature"]["source"] == "debug_info");
         Ok(())
     }
 

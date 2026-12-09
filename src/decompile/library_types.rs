@@ -56,11 +56,13 @@ use super::abi::AbiId;
 use super::calls::{self, ArgPlace, CallTable, Callee, CalleeSource, RecoveredCall, Source};
 use super::emit::{Tree, VarIx};
 use super::hir::{Function, Op, Pred, Target, Terminator, ValueId, VarId};
+use super::id_hash::{IdMap, IdSet};
 use super::profile::SemanticProfile;
 use super::protos::{self, DataModel, Family, Signedness, TypeKind, TypeRef};
 use super::summary::{FunctionSummary, ParamPlace};
 use crate::ir::{BinaryOp, CallConvention};
 
+pub mod declared;
 pub mod known;
 
 use known::{FnSig, K, Layout, To};
@@ -571,10 +573,10 @@ struct Entry {
 #[derive(Debug, Clone, Default)]
 pub struct Typing {
     groups: Vec<Group>,
-    group_of: HashMap<ValueId, usize>,
+    group_of: IdMap<ValueId, usize>,
     /// Field addresses the text prints as `base->field`: the addition, its
     /// base and the offset.
-    field_addresses: HashMap<ValueId, (ValueId, i64)>,
+    field_addresses: IdMap<ValueId, (ValueId, i64)>,
     conflicts: Vec<Conflict>,
     slots: Vec<SlotType>,
     entry: Option<Entry>,
@@ -589,15 +591,20 @@ pub struct Typing {
     byte_arithmetic: Vec<(ValueId, usize)>,
     /// The readable-declarations layer's `void` evidence.
     void_exits: VoidExits,
-    /// The readable-declarations layer is on.
-    declarations: bool,
     /// The named-types layer is on.
     named: bool,
+    /// The use-types layer is on (`PassSet::USE_TYPES`).
+    use_types: bool,
     /// The calls whose callee has a prototype, by instruction, and the
     /// arguments (call instruction, value) that pass one of its integer
     /// parameters, outside a variadic tail (exact-casts layer).
-    prototyped: HashSet<super::origin::InsnIx>,
+    prototyped: IdSet<super::origin::InsnIx>,
+    // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
     integer_args: HashSet<(super::origin::InsnIx, ValueId)>,
+    /// The use-types layer: each argument that passes a parameter of a
+    /// call's prototype whose type is an integer or a pointer, outside a
+    /// variadic tail, with the parameter's spelling and size in bytes.
+    argument_types: Vec<(ValueId, String, u8)>,
 }
 
 /// A callee whose prototype declares no result.
@@ -630,6 +637,30 @@ pub struct VoidExits {
     pub unread: Option<super::return_uses::UnreadResult>,
 }
 
+/// The reply metadata for a result the return-types layer dropped: a `void`
+/// return whose source is the image's callers, with the call sites that
+/// ignore it. The typed emitter and the flat-listing fallback store the
+/// same value.
+pub(crate) fn callers_return(unread: &super::return_uses::UnreadResult) -> TypedName {
+    let sites = unread.calls.len();
+    TypedName {
+        name: "return".to_owned(),
+        kind: "return".to_owned(),
+        ty: "void".to_owned(),
+        c_type: "void".to_owned(),
+        source: "callers".to_owned(),
+        via: unread
+            .calls
+            .iter()
+            .map(|call| format!("0x{call:x}"))
+            .collect(),
+        role: format!(
+            "every call in the image ({sites} site{}) overwrites the result registers before reading them, and nothing in the image may take the function's address",
+            if sites == 1 { "" } else { "s" }
+        ),
+    }
+}
+
 impl Typing {
     /// The readable-declarations layer's `void` evidence.
     pub fn void_exits(&self) -> &VoidExits {
@@ -649,6 +680,14 @@ impl Typing {
         self.void_exits.unread = unread;
     }
 
+    /// The result the return-types layer dropped, as reply metadata: a
+    /// `void` return whose source is the image's callers, with the call
+    /// sites that ignore it. The typed emitter builds the same value, so a
+    /// reply says the same whether the text or the flat listing was stored.
+    pub(crate) fn unread_return(&self) -> Option<TypedName> {
+        self.void_exits.unread.as_ref().map(callers_return)
+    }
+
     /// The library types the function's text gives the parameters in the
     /// argument registers of `convention` (by index) and its result, for
     /// the calls of other functions (the callee-types layer). A parameter
@@ -666,7 +705,7 @@ impl Typing {
             .map(|register| {
                 let var = (0..function.vars.len())
                     .filter_map(|var| VarId::try_from(var).ok())
-                    .find(|&var| function.var_name(var) == *register)?;
+                    .find(|&var| function.var_is(var, register))?;
                 let mut found: Option<usize> = None;
                 for (id, value) in function.values.iter().enumerate() {
                     if value.op != Op::LiveIn(var) {
@@ -703,7 +742,7 @@ struct Pass<'a> {
     family: Option<Family>,
     convention: Option<CallConvention>,
     sp: Option<VarId>,
-    users: HashMap<ValueId, Vec<ValueId>>,
+    users: super::by_value::ByValue<ValueId>,
     live: Vec<ValueId>,
     /// Call values (or the tail call's block) with their recovered form and
     /// the computed target of an indirect call.
@@ -736,6 +775,12 @@ struct Pass<'a> {
     /// The array-types layer: the target whose libc or Win32 structure
     /// layouts type pointers to those structures (`known::AbiLayouts`).
     layouts: Option<known::AbiLayouts>,
+    /// A pointer the text steps by a constant may be typed, the emitter
+    /// scaling the step (`SemanticProfile::scales_typed_pointer_steps`).
+    scales_steps: bool,
+    /// The use-types layer (`PassSet::USE_TYPES`), over the array-types
+    /// layer and the ones below it.
+    use_types: bool,
 }
 
 /// The width of the integer type `ty` points at, if it is a pointer to one.
@@ -744,6 +789,24 @@ fn pointee_bits(ty: &LibType) -> Option<u16> {
         Pointee::Type(inner) if matches!(inner.class, TyClass::Signed | TyClass::Unsigned) => {
             Some(u16::from(inner.bytes) * 8)
         }
+        _ => None,
+    }
+}
+
+/// The bytes of the element a pointer type points at, for scaling a printed
+/// byte step by C's pointer arithmetic: an integer or pointer element, or a
+/// structure's layout size. Function pointers and opaque pointees have none.
+fn pointee_bytes(ty: &LibType) -> Option<u64> {
+    match ty.pointee()? {
+        Pointee::Type(inner)
+            if matches!(
+                inner.class,
+                TyClass::Signed | TyClass::Unsigned | TyClass::Pointer(_)
+            ) =>
+        {
+            Some(u64::from(inner.bytes))
+        }
+        Pointee::Struct(layout) => Some(u64::from(layout.size)),
         _ => None,
     }
 }
@@ -815,6 +878,7 @@ pub fn infer_layers(
         propagated,
         callee_types,
         false,
+        false,
     )
 }
 
@@ -834,13 +898,18 @@ pub fn infer_all(
     propagated: bool,
     callee_types: Option<&'static SemanticProfile>,
     arrays: bool,
+    use_types: bool,
 ) -> Typing {
     let Some(abi) = AbiId::default_for(format, architecture) else {
         return Typing::default();
     };
     let sp = (0..function.vars.len())
         .filter_map(|index| VarId::try_from(index).ok())
-        .find(|&var| matches!(function.var_name(var).as_str(), "rsp" | "sp" | "esp"));
+        .find(|&var| {
+            ["rsp", "sp", "esp"]
+                .iter()
+                .any(|name| function.var_is(var, name))
+        });
     let mut pass = Pass {
         function,
         callees,
@@ -848,7 +917,7 @@ pub fn infer_all(
         family: Family::for_format(format),
         convention: calls::convention_for_image(format, architecture),
         sp,
-        users: HashMap::new(),
+        users: Default::default(),
         live: Vec::new(),
         calls: Vec::new(),
         readable,
@@ -861,15 +930,18 @@ pub fn infer_all(
         layouts: (arrays && propagated && named && declarations && readable)
             .then(|| known::AbiLayouts::for_image(format, architecture))
             .flatten(),
+        scales_steps: callee_types.is_some_and(SemanticProfile::scales_typed_pointer_steps),
+        use_types: use_types && arrays && propagated && named && declarations && readable,
     };
     if propagated && named && declarations && readable {
         pass.bodies = pass.collect_bodies(callee_types);
     }
     pass.index(table);
-    let (prototyped, integer_args) = pass.prototype_arguments(table);
+    let (prototyped, integer_args, argument_types) = pass.prototype_arguments(table);
     let mut typing = pass.run();
     typing.prototyped = prototyped;
     typing.integer_args = integer_args;
+    typing.argument_types = argument_types;
     typing
 }
 
@@ -899,7 +971,7 @@ pub fn void_call_results(
         family: Family::for_format(format),
         convention: calls::convention_for_image(format, architecture),
         sp: None,
-        users: HashMap::new(),
+        users: Default::default(),
         live: Vec::new(),
         calls: Vec::new(),
         readable: true,
@@ -910,6 +982,8 @@ pub fn void_call_results(
         bodies: HashMap::new(),
         arrays: false,
         layouts: None,
+        scales_steps: callee_types.is_some_and(SemanticProfile::scales_typed_pointer_steps),
+        use_types: false,
     };
     pass.bodies = pass.collect_bodies(callee_types);
     let tails_void = function.blocks.iter().enumerate().all(|(index, block)| {
@@ -942,9 +1016,10 @@ impl<'a> Pass<'a> {
         for (index, block) in function.blocks.iter().enumerate() {
             for &id in block.phis.iter().chain(&block.body) {
                 self.live.push(id);
-                function.value(id).op.for_each_operand(|operand| {
-                    self.users.entry(operand).or_default().push(id);
-                });
+                function
+                    .value(id)
+                    .op
+                    .for_each_operand(|operand| self.users.push(operand, id));
                 if let Op::Call(site) = &function.value(id).op
                     && let Some(call) = table.of_value(id)
                 {
@@ -965,6 +1040,7 @@ impl<'a> Pass<'a> {
                 self.calls.push((call, target));
             }
         }
+        self.users.settle();
     }
 
     /// The propagated-types layer: whether `id` is the entry value of a
@@ -1006,6 +1082,18 @@ impl<'a> Pass<'a> {
 
     /// The prototype of a call and how its arguments line up.
     fn signature(&self, call: &RecoveredCall) -> Option<(CallSig, Mapping, ProtoSource)> {
+        // The use-types layer's documented declarations (`declared`): call
+        // recovery took the arguments from the row and says so.
+        if call.arity == Source::Prototype
+            && call.signature_evidence == Some(calls::SignatureEvidence::DocumentedDeclaration)
+        {
+            let row = declared::by_name(call.name.as_deref()?)?;
+            return Some((
+                CallSig::Known(row),
+                Mapping::ByIndex,
+                ProtoSource::BuiltInTable,
+            ));
+        }
         if call.arity == Source::Prototype {
             let callee = if let Some(import) = call.import {
                 let transfer = self.function.imports.get(import as usize)?;
@@ -1049,17 +1137,20 @@ impl<'a> Pass<'a> {
     }
 
     /// The calls whose callee has a prototype, and the arguments that pass
-    /// an integer parameter of it (not a variadic one).
+    /// an integer parameter of it (not a variadic one); and every argument
+    /// that passes an integer or pointer parameter, with its type.
     #[allow(clippy::type_complexity)]
     fn prototype_arguments(
         &self,
         table: &CallTable,
     ) -> (
-        HashSet<super::origin::InsnIx>,
+        IdSet<super::origin::InsnIx>,
         HashSet<(super::origin::InsnIx, ValueId)>,
+        Vec<(ValueId, String, u8)>,
     ) {
-        let mut prototyped = HashSet::new();
+        let mut prototyped = IdSet::default();
         let mut integer = HashSet::new();
+        let mut typed = Vec::new();
         for call in &table.calls {
             let Some((signature, mapping, _)) = self.signature(call) else {
                 continue;
@@ -1070,15 +1161,21 @@ impl<'a> Pass<'a> {
                 if mapping == Mapping::ByPlace && matches!(ty.class, TyClass::Other) {
                     break;
                 }
+                if matches!(ty.class, TyClass::Pointer(_))
+                    && let Some(value) = self.argument(call, mapping, index)
+                {
+                    typed.push((value, ty.spelling.clone(), ty.bytes));
+                }
                 if !matches!(ty.class, TyClass::Signed | TyClass::Unsigned) {
                     continue;
                 }
                 if let Some(value) = self.argument(call, mapping, index) {
                     integer.insert((call.instruction, value));
+                    typed.push((value, ty.spelling.clone(), ty.bytes));
                 }
             }
         }
-        (prototyped, integer)
+        (prototyped, integer, typed)
     }
 
     /// The callee when its prototype declares no result (`void`), or, with
@@ -1265,7 +1362,7 @@ impl<'a> Pass<'a> {
                     .iter()
                     .find(|arg| match (arg.place, wanted) {
                         (ArgPlace::Register(var), Err(register)) => {
-                            self.function.var_name(var) == register
+                            self.function.var_is(var, register)
                         }
                         (ArgPlace::Stack { offset }, Ok(wanted)) => offset == wanted,
                         _ => false,
@@ -1402,7 +1499,7 @@ impl<'a> Pass<'a> {
             return;
         }
         // A result narrower than its register: the reads of its low bits.
-        for &user in self.users.get(&result).map_or(&[][..], Vec::as_slice) {
+        for &user in self.users.of(result) {
             if let Op::Extract { lo: 0, .. } = self.value(user).op
                 && self.value(user).bits == bits
             {
@@ -1452,7 +1549,7 @@ impl<'a> Pass<'a> {
             // variable: nothing to type.
             let Some(var) = (0..self.function.vars.len())
                 .filter_map(|var| VarId::try_from(var).ok())
-                .find(|&var| self.function.var_name(var) == *register)
+                .find(|&var| self.function.var_is(var, register))
             else {
                 continue;
             };
@@ -1560,7 +1657,7 @@ impl<'a> Pass<'a> {
             };
             let Some(var) = (0..self.function.vars.len())
                 .filter_map(|var| VarId::try_from(var).ok())
-                .find(|&var| self.function.var_name(var) == *register)
+                .find(|&var| self.function.var_is(var, register))
             else {
                 continue;
             };
@@ -1585,11 +1682,7 @@ impl<'a> Pass<'a> {
                 } else if self.named && value.bits > bits {
                     // The named-types layer: a parameter narrower than its
                     // register is what the reads of its low bits take.
-                    for &user in self
-                        .users
-                        .get(&(id as ValueId))
-                        .map_or(&[][..], Vec::as_slice)
-                    {
+                    for &user in self.users.of(id as ValueId) {
                         if let Op::Extract { lo: 0, .. } = self.value(user).op
                             && self.value(user).bits == bits
                         {
@@ -1693,8 +1786,8 @@ impl<'a> Pass<'a> {
                     .sp
                     .map_or_else(|| "sp".to_owned(), |sp| self.function.var_name(sp)),
                 void_exits: self.void_exits(),
-                declarations: self.declarations,
                 named: self.named,
+                use_types: self.use_types,
                 ..Typing::default()
             };
             if self.readable {
@@ -1782,7 +1875,7 @@ impl<'a> Pass<'a> {
                     facts: list.clone(),
                 })
                 .collect::<Vec<_>>();
-            let typed: HashMap<ValueId, (Rc<LibType>, ProtoSource)> = groups
+            let typed: IdMap<ValueId, (Rc<LibType>, ProtoSource)> = groups
                 .iter()
                 .flat_map(|group| {
                     let source = group.facts[0].source;
@@ -1846,8 +1939,8 @@ impl<'a> Pass<'a> {
         }
         let mut typing = Typing {
             groups,
-            group_of: HashMap::new(),
-            field_addresses: HashMap::new(),
+            group_of: Default::default(),
+            field_addresses: Default::default(),
             conflicts,
             slots,
             entry,
@@ -1858,10 +1951,11 @@ impl<'a> Pass<'a> {
             readable: None,
             byte_arithmetic: Vec::new(),
             void_exits: self.void_exits(),
-            declarations: self.declarations,
             named: self.named,
-            prototyped: HashSet::new(),
-            integer_args: HashSet::new(),
+            use_types: self.use_types,
+            prototyped: Default::default(),
+            integer_args: Default::default(),
+            argument_types: Vec::new(),
         };
         self.check(&mut typing);
         if self.readable {
@@ -1897,7 +1991,7 @@ impl<'a> Pass<'a> {
             let mut bytes = Vec::new();
             let mut admitted = true;
             if group.ty.is_pointer() {
-                for &user in self.users.get(&id).map_or(&[][..], Vec::as_slice) {
+                for &user in self.users.of(id) {
                     match self.pointer_use(id, user, layout, &group.ty, &pointers) {
                         Ok(Some(offset)) => fields.push((user, (id, offset))),
                         Ok(None) => self.byte_results(user, &mut bytes),
@@ -1927,6 +2021,9 @@ impl<'a> Pass<'a> {
             None => {}
         }
         readable.buffers = self.stack_buffers(calls);
+        if self.use_types {
+            readable.aggregates = self.stack_aggregates(calls);
+        }
         readable
     }
 
@@ -1941,6 +2038,9 @@ impl<'a> Pass<'a> {
         let mut groups: Vec<usize> = Vec::new();
         let mut constants: Vec<ValueId> = Vec::new();
         let mut bits: Option<u16> = None;
+        // The use-types layer: the width of the documented result types of
+        // the call results returned, when narrower than the register.
+        let mut narrow: Option<u16> = None;
         for (index, block) in function.blocks.iter().enumerate() {
             match &block.term {
                 Terminator::Return { values, .. } => {
@@ -1956,6 +2056,18 @@ impl<'a> Pass<'a> {
                     bits = Some(width);
                     if matches!(self.value(value).op, Op::Const(_)) {
                         constants.push(value);
+                        continue;
+                    }
+                    if self.use_types
+                        && !typing.group_of.contains_key(&value)
+                        && let Some(fact) = self.narrow_result(value)
+                    {
+                        let width = u16::from(fact.ty.bytes) * 8;
+                        if narrow.is_some_and(|narrow| narrow != width) {
+                            return None;
+                        }
+                        narrow = Some(width);
+                        facts.push(fact);
                         continue;
                     }
                     let &group = typing.group_of.get(&value)?;
@@ -2009,7 +2121,21 @@ impl<'a> Pass<'a> {
         let Some(ty) = merge(&facts) else {
             return Some(Err(facts));
         };
-        let width = bits.unwrap_or(u16::from(self.model.pointer_bytes()) * 8);
+        let mut width = bits.unwrap_or(u16::from(self.model.pointer_bytes()) * 8);
+        if let Some(narrow) = narrow {
+            // Every value returned is a result of that width or a constant
+            // that type holds: the function's result is of that type.
+            let signed = matches!(ty.class, TyClass::Signed);
+            let room = narrow - u16::from(signed);
+            if !groups.is_empty()
+                || !constants.iter().all(|&constant| {
+                    matches!(self.value(constant).op, Op::Const(c) if c.get() >> room == 0)
+                })
+            {
+                return None;
+            }
+            width = narrow;
+        }
         // The named-types layer: a signed type too, when every returned
         // group prints with it (`Typing::for_tree`) and the constants
         // returned convert to it by the same bits.
@@ -2056,6 +2182,87 @@ impl<'a> Pass<'a> {
             via,
             role: fact.role.to_string(),
         }))
+    }
+
+    /// The documented result type of the call whose whole result register
+    /// `value` is, as a fact, when it is an integer type narrower than the
+    /// register (`DWORD` for `GetLastError`).
+    fn narrow_result(&self, value: ValueId) -> Option<Fact> {
+        let Op::CallResult { call, .. } = self.value(value).op else {
+            return None;
+        };
+        let recovered = self.table.of_value(call)?;
+        if recovered.result != Some(value) {
+            return None;
+        }
+        let (signature, _, source) = self.signature(recovered)?;
+        let (_, ret, _) = self.types(signature);
+        let ret = ret?;
+        if !matches!(ret.class, TyClass::Unsigned | TyClass::Signed)
+            || u16::from(ret.bytes) * 8 >= self.value(value).bits
+        {
+            return None;
+        }
+        let via: Rc<str> = match signature {
+            CallSig::Proto(row) => row.symbol().into(),
+            CallSig::Known(row) => row.name.into(),
+        };
+        Some(Fact {
+            ty: Rc::new(ret),
+            source,
+            via,
+            role: "returned result".into(),
+        })
+    }
+
+    /// The use-types layer: the frame addresses given to a prototype's
+    /// structure pointer parameter, by entry offset, with the bytes of the
+    /// structure: its layout's size, or the size its documentation states
+    /// (`known::documented_size`). A callee given the address may touch
+    /// that many bytes, so the frame object there is at least as large;
+    /// given to several such parameters, it is as large as the largest.
+    fn stack_aggregates(&self, calls: &[(&RecoveredCall, Option<ValueId>)]) -> Vec<(i64, u64)> {
+        let mut found: Vec<(i64, u64)> = Vec::new();
+        for &(call, _) in calls {
+            // Only a call given a frame address can size a frame object.
+            if !call
+                .args
+                .iter()
+                .any(|arg| self.stack_offset(arg.value).is_some())
+            {
+                continue;
+            }
+            let Some((signature, mapping, _)) = self.signature(call) else {
+                continue;
+            };
+            let (params, _, _) = self.types(signature);
+            for (index, (_, ty)) in params.into_iter().enumerate() {
+                if mapping == Mapping::ByPlace && matches!(ty.class, TyClass::Other) {
+                    break;
+                }
+                let bytes = match ty.pointee() {
+                    Some(Pointee::Struct(layout)) => Some(u64::from(layout.size)),
+                    Some(Pointee::Opaque) => self.layouts.and_then(|target| {
+                        let tag = ty.canon.strip_prefix("ptr(struct ")?.strip_suffix(')')?;
+                        known::documented_size(tag, target).map(u64::from)
+                    }),
+                    _ => None,
+                };
+                let (Some(bytes), Some(offset)) = (
+                    bytes.filter(|&bytes| bytes > 0),
+                    self.argument(call, mapping, index)
+                        .and_then(|value| self.stack_offset(value)),
+                ) else {
+                    continue;
+                };
+                match found.iter_mut().find(|known| known.0 == offset) {
+                    Some(known) => known.1 = known.1.max(bytes),
+                    None => found.push((offset, bytes)),
+                }
+            }
+        }
+        found.sort_unstable();
+        found
     }
 
     /// Frame arrays that a buffer argument with a constant size names
@@ -2173,7 +2380,7 @@ impl<'a> Pass<'a> {
             }
             let start = kept[index].offset;
             kept[index].values.push((id, offset - start));
-            for &user in self.users.get(&id).map_or(&[][..], Vec::as_slice) {
+            for &user in self.users.of(id) {
                 let read_as_address = match &self.value(user).op {
                     Op::Load { addr, .. } => *addr == id,
                     Op::Store { addr, v, .. } => *addr == id && *v != id,
@@ -2212,7 +2419,7 @@ impl<'a> Pass<'a> {
     /// slots and fields, and calls through typed function pointers.
     fn derive(
         &self,
-        typed: &HashMap<ValueId, (Rc<LibType>, ProtoSource)>,
+        typed: &IdMap<ValueId, (Rc<LibType>, ProtoSource)>,
         slots: &[SlotType],
         calls: &[(&RecoveredCall, Option<ValueId>)],
     ) -> (BTreeMap<ValueId, Vec<Fact>>, BTreeMap<Slot, Vec<Fact>>) {
@@ -2313,12 +2520,12 @@ impl<'a> Pass<'a> {
     /// Mark the groups whose type the text cannot show without changing
     /// what it means, and record the field accesses it prints.
     fn check(&self, typing: &mut Typing) {
-        let mut field_addresses = HashMap::new();
+        let mut field_addresses = IdMap::default();
         let mut byte_arithmetic = Vec::new();
         let pointers = if self.readable {
             pointer_members(typing)
         } else {
-            HashSet::new()
+            Default::default()
         };
         for (index, group) in typing.groups.iter_mut().enumerate() {
             let bits = u16::from(group.ty.bytes) * 8;
@@ -2336,7 +2543,7 @@ impl<'a> Pass<'a> {
                     let mut fields = Vec::new();
                     let mut bytes = Vec::new();
                     'members: for &member in &group.members {
-                        for &user in self.users.get(&member).map_or(&[][..], Vec::as_slice) {
+                        for &user in self.users.of(member) {
                             match self.pointer_use(member, user, layout, &group.ty, &pointers) {
                                 Ok(Some(offset)) => fields.push((user, (member, offset))),
                                 Ok(None) => {
@@ -2375,24 +2582,20 @@ impl<'a> Pass<'a> {
     /// to its low 32 bits (`(int32_t)v < 0`).
     fn read_as_signed(&self, members: &[ValueId]) -> bool {
         let signed = |id: ValueId| {
-            self.users.get(&id).is_some_and(|users| {
-                users.iter().any(|&user| {
-                    matches!(
-                        self.value(user).op,
-                        Op::Cmp {
-                            pred: Pred::Slt | Pred::Sle | Pred::Sgt | Pred::Sge,
-                            ..
-                        }
-                    )
-                })
+            self.users.of(id).iter().any(|&user| {
+                matches!(
+                    self.value(user).op,
+                    Op::Cmp {
+                        pred: Pred::Slt | Pred::Sle | Pred::Sgt | Pred::Sge,
+                        ..
+                    }
+                )
             })
         };
         members.iter().any(|&member| {
             signed(member)
-                || self.users.get(&member).is_some_and(|users| {
-                    users.iter().any(|&user| {
-                        matches!(self.value(user).op, Op::Extract { lo: 0, .. }) && signed(user)
-                    })
+                || self.users.of(member).iter().any(|&user| {
+                    matches!(self.value(user).op, Op::Extract { lo: 0, .. }) && signed(user)
                 })
         })
     }
@@ -2411,12 +2614,12 @@ impl<'a> Pass<'a> {
         if !matches!(bits, 32 | 64) {
             return false;
         }
-        let members: HashSet<ValueId> = group.members.iter().copied().collect();
+        let members: IdSet<ValueId> = group.members.iter().copied().collect();
         for &member in &group.members {
             if self.value(member).bits != bits {
                 return false;
             }
-            for &user in self.users.get(&member).map_or(&[][..], Vec::as_slice) {
+            for &user in self.users.of(member) {
                 let value = self.value(user);
                 let exact = match &value.op {
                     Op::Phi { .. } => members.contains(&user),
@@ -2481,7 +2684,7 @@ impl<'a> Pass<'a> {
         user: ValueId,
         layout: Option<&'static Layout>,
         ty: &LibType,
-        pointers: &HashSet<ValueId>,
+        pointers: &IdSet<ValueId>,
     ) -> Result<Option<i64>, NotRenderedReason> {
         // The readable-text layer: C scales the arithmetic of a pointer to
         // a one-byte integer by one, the text's byte arithmetic. The other
@@ -2501,27 +2704,37 @@ impl<'a> Pass<'a> {
         match &self.value(user).op {
             Op::Bin(BinaryOp::Add, ..) => {
                 let (base, offset) = self.split(user);
-                let Some(layout) = layout.filter(|_| base == member) else {
+                if base != member {
                     return Err(NotRenderedReason::PointerArithmetic);
-                };
-                // Every reader of the address must be a load or store of
-                // a field at that offset with the field's width.
-                let readers = self.users.get(&user).map_or(&[][..], Vec::as_slice);
-                let fits = !readers.is_empty()
+                }
+                // A load or store of a field exactly at the offset prints as
+                // the field access it is.
+                let readers = self.users.of(user);
+                if let Some(layout) = layout
+                    && !readers.is_empty()
                     && readers.iter().all(|&reader| match self.value(reader).op {
-                        Op::Load { addr, .. } if addr == user => {
-                            field_at(layout, offset, self.value(reader).bits).is_some()
+                        Op::Load { addr, .. } => {
+                            addr == user
+                                && field_at(layout, offset, self.value(reader).bits).is_some()
                         }
-                        Op::Store { addr, v, .. } if addr == user && v != user => {
-                            field_at(layout, offset, self.value(v).bits).is_some()
+                        Op::Store { addr, v, .. } => {
+                            addr == user
+                                && v != user
+                                && field_at(layout, offset, self.value(v).bits).is_some()
                         }
                         _ => false,
-                    });
-                if fits {
-                    Ok(Some(offset))
-                } else {
-                    Err(NotRenderedReason::PointerArithmetic)
+                    })
+                {
+                    return Ok(Some(offset));
                 }
+                // A constant byte step on a typed pointer: the emitter
+                // prints it in elements (or through a `char*`), so C scales
+                // it to the byte offset the code added. Rows before 83 keep
+                // such a pointer an integer, as their stored texts show it.
+                if self.scales_steps && pointee_bytes(ty).is_some_and(|bytes| bytes > 1) {
+                    return Ok(None);
+                }
+                Err(NotRenderedReason::PointerArithmetic)
             }
             Op::Bin(..) | Op::Not(_) | Op::Neg(_) | Op::Insert { .. } => {
                 Err(NotRenderedReason::PointerArithmetic)
@@ -2543,7 +2756,7 @@ impl Pass<'_> {
         &self,
         pointer: ValueId,
         user: ValueId,
-        pointers: &HashSet<ValueId>,
+        pointers: &IdSet<ValueId>,
     ) -> bool {
         match self.value(user).op {
             Op::Bin(BinaryOp::Add, a, b) => {
@@ -2561,18 +2774,12 @@ impl Pass<'_> {
     /// only where C reads a pointer as the text does: as the address of a
     /// load or store, as a call or effect argument, in an equality, or in
     /// a further step of byte arithmetic (at most four deep).
-    fn byte_pointer_flow(
-        &self,
-        pointer: ValueId,
-        pointers: &HashSet<ValueId>,
-        depth: usize,
-    ) -> bool {
+    fn byte_pointer_flow(&self, pointer: ValueId, pointers: &IdSet<ValueId>, depth: usize) -> bool {
         if depth > 4 {
             return false;
         }
         self.users
-            .get(&pointer)
-            .map_or(&[][..], Vec::as_slice)
+            .of(pointer)
             .iter()
             .all(|&user| match &self.value(user).op {
                 Op::Load { addr, .. } => *addr == pointer,
@@ -2608,7 +2815,7 @@ impl Pass<'_> {
                 continue;
             }
             out.push(at);
-            for &next in self.users.get(&at).map_or(&[][..], Vec::as_slice) {
+            for &next in self.users.of(at) {
                 stack.push((next, depth + 1));
             }
         }
@@ -2616,7 +2823,7 @@ impl Pass<'_> {
 }
 
 /// Every value of a pointer-typed group.
-fn pointer_members(typing: &Typing) -> HashSet<ValueId> {
+fn pointer_members(typing: &Typing) -> IdSet<ValueId> {
     typing
         .groups
         .iter()
@@ -2651,10 +2858,13 @@ pub struct Rendered<'t> {
     vars: Vec<Option<usize>>,
     /// Groups the printed text cannot type after all.
     blocked: HashSet<usize>,
-    params: HashMap<VarId, usize>,
+    params: IdMap<VarId, usize>,
     /// The parameters of an entry signature that the text can type and
-    /// name: their type and documented name.
-    entry_params: HashMap<VarId, (String, &'static str)>,
+    /// name: their type, documented name and pointee size in bytes.
+    entry_params: IdMap<VarId, (String, &'static str, Option<u64>)>,
+    /// The byte size of the element each pointer-typed parameter points at,
+    /// by the tree's variable: C scales printed pointer arithmetic by it.
+    element_bytes: IdMap<VarIx, u64>,
     /// The variable each conflict is printed as, when it is one.
     conflict_vars: Vec<Option<VarIx>>,
     /// The readable-text layer's return type, when the text can show it.
@@ -2662,16 +2872,134 @@ pub struct Rendered<'t> {
     /// The readable-text layer's buffers the text declares (indices), and
     /// the frame addresses inside them with their buffer and offset.
     buffers: Vec<usize>,
-    buffer_of: HashMap<ValueId, (usize, i64)>,
+    buffer_of: IdMap<ValueId, (usize, i64)>,
     /// The named-types layer: for a parameter register and a width below
     /// it, the group of the unsigned library type of exactly that width
     /// that every typed read of those low bits has.
-    narrow: HashMap<(VarId, u16), usize>,
+    narrow: IdMap<(VarId, u16), usize>,
+    /// The use-types layer: the call-result variables declared with the
+    /// callee's documented narrow unsigned result type, by variable, with
+    /// its group (`Typing::narrow_results`).
+    narrow_vars: IdMap<VarIx, usize>,
 }
 
 impl Typing {
+    /// The call results printed as variables (not `folded`) and read only
+    /// through cuts to their low bits that one printable group of an
+    /// unsigned integer type of exactly that width holds, by result, with
+    /// that group. A folded call prints as the whole register it returns,
+    /// whose cut keeps its cast.
+    fn narrow_results(
+        &self,
+        function: &Function,
+        table: &CallTable,
+        printable: &dyn Fn(usize) -> bool,
+        folded: &dyn Fn(ValueId) -> bool,
+    ) -> IdMap<ValueId, usize> {
+        // A result is narrowed only through a cut to its low bits that a
+        // group types: a function without typed values has none.
+        if self.group_of.is_empty() {
+            return Default::default();
+        }
+        let mut found: IdMap<ValueId, Option<usize>> = IdMap::default();
+        // The candidates by value, so that the test made of every operand
+        // of the function is an indexed read and not a hash.
+        let mut candidate = vec![false; function.values.len()];
+        for (id, value) in function.values.iter().enumerate() {
+            if matches!(value.op, Op::CallResult { .. })
+                && !self.group_of.contains_key(&(id as ValueId))
+                && !folded(id as ValueId)
+            {
+                found.insert(id as ValueId, None);
+                candidate[id] = true;
+            }
+        }
+        let is_candidate =
+            |operand: ValueId| candidate.get(operand as usize).copied().unwrap_or(false);
+        if found.is_empty() {
+            return Default::default();
+        }
+        // Without a typed cut of a candidate to its low bits nothing below
+        // finds a group, and the walk of every operand is not needed.
+        let typed_cut = function.values.iter().enumerate().any(|(id, value)| {
+            matches!(value.op, Op::Extract { v, lo: 0 } if is_candidate(v))
+                && self.group_of.contains_key(&(id as ValueId))
+        });
+        if !typed_cut {
+            return Default::default();
+        }
+        let mut refused: IdSet<ValueId> = IdSet::default();
+        for (id, value) in function.values.iter().enumerate() {
+            let user = id as ValueId;
+            let mut reads = Vec::new();
+            value.op.for_each_operand(|operand| {
+                if is_candidate(operand) {
+                    reads.push(operand);
+                }
+            });
+            for result in reads {
+                // A later call's site lists what every register holds; only
+                // the arguments call recovery shows (and a carried return
+                // register) are read there.
+                if let Op::Call(_) = value.op
+                    && let Some(call) = table.of_value(user)
+                    && !call.args.iter().any(|arg| arg.value == result)
+                    && call.carried.is_none_or(|carried| carried.value != result)
+                {
+                    continue;
+                }
+                let group = match value.op {
+                    Op::Extract { v, lo: 0 } if v == result => {
+                        self.group_of.get(&user).copied().filter(|&group| {
+                            let ty = &self.groups[group].ty;
+                            printable(group)
+                                && matches!(ty.class, TyClass::Unsigned)
+                                && u16::from(ty.bytes) * 8 == value.bits
+                                && value.bits < function.value(result).bits
+                        })
+                    }
+                    _ => None,
+                };
+                match (group, found.get(&result).copied().flatten()) {
+                    (None, _) => {
+                        refused.insert(result);
+                    }
+                    (Some(group), None) => {
+                        found.insert(result, Some(group));
+                    }
+                    (Some(group), Some(other)) if group == other => {}
+                    (Some(_), Some(_)) => {
+                        refused.insert(result);
+                    }
+                }
+            }
+        }
+        // What a terminator reads (a returned register, a condition, a
+        // tail call's register) is the whole register.
+        for block in &function.blocks {
+            block.term.for_each_operand(|operand| {
+                if is_candidate(operand) {
+                    refused.insert(operand);
+                }
+            });
+        }
+        found
+            .into_iter()
+            .filter(|(result, _)| !refused.contains(result))
+            .filter_map(|(result, group)| Some((result, group?)))
+            .collect()
+    }
+
     /// What the printer of `tree` shows.
-    pub fn for_tree<'t>(&'t self, function: &Function, tree: &Tree) -> Rendered<'t> {
+    /// `folded`: the values the text prints in place of a variable;
+    /// `table`: the function's recovered calls.
+    pub fn for_tree<'t>(
+        &'t self,
+        function: &Function,
+        table: &CallTable,
+        tree: &Tree,
+        folded: &dyn Fn(ValueId) -> bool,
+    ) -> Rendered<'t> {
         let mut blocked = HashSet::new();
         for (&address, &(base, _)) in &self.field_addresses {
             if tree.var(address).is_some()
@@ -2695,6 +3023,23 @@ impl Typing {
                 slot.push(id as ValueId);
             }
         }
+        // The use-types layer: a call's result that is read only as its
+        // low bits, every read of which the callee's documented result type
+        // types, is a variable of that type (`DWORD v = GetLastError();`):
+        // the variable holds exactly the bits the text reads.
+        let narrow_results = if self.use_types {
+            self.narrow_results(function, table, &printable, folded)
+        } else {
+            Default::default()
+        };
+        let mut narrow_vars = IdMap::default();
+        for (var, values) in members.iter().enumerate() {
+            if let [id] = values[..]
+                && let Some(&group) = narrow_results.get(&id)
+            {
+                narrow_vars.insert(var as VarIx, group);
+            }
+        }
         let vars = members
             .iter()
             .map(|values| {
@@ -2714,8 +3059,8 @@ impl Typing {
                 chosen.filter(|&group| printable(group))
             })
             .collect();
-        let mut params = HashMap::new();
-        let mut untypable: HashSet<VarId> = HashSet::new();
+        let mut params = IdMap::default();
+        let mut untypable: IdSet<VarId> = IdSet::default();
         for (id, value) in function.values.iter().enumerate() {
             if let Op::LiveIn(var) = value.op
                 && let Some(&group) = self.group_of.get(&(id as ValueId))
@@ -2729,14 +3074,16 @@ impl Typing {
         }
         // An entry parameter the body never reads still has its documented
         // type and name; one the text cannot type keeps its register.
-        let mut entry_params = HashMap::new();
+        let mut entry_params = IdMap::default();
         if let Some(entry) = &self.entry {
             for &(var, name, index) in &entry.params {
                 let Some((_, ty)) = entry.signature.params.get(index) else {
                     continue;
                 };
                 if !untypable.contains(&var) {
-                    entry_params.insert(var, (from_known(ty).spelling, name));
+                    let ty = from_known(ty);
+                    let pointee = pointee_bytes(&ty);
+                    entry_params.insert(var, (ty.spelling, name, pointee));
                 }
             }
         }
@@ -2753,7 +3100,7 @@ impl Typing {
         // A buffer whose frame address the text keeps in a variable would
         // assign an array to an integer: it is not declared.
         let mut buffers = Vec::new();
-        let mut buffer_of = HashMap::new();
+        let mut buffer_of = IdMap::default();
         for (index, buffer) in readable
             .map_or(&[][..], |readable| readable.buffers.as_slice())
             .iter()
@@ -2774,19 +3121,39 @@ impl Typing {
         let narrow = if self.named {
             self.narrow_params(function, &printable)
         } else {
-            HashMap::new()
+            Default::default()
         };
+        // The byte size of each pointer-typed parameter's element, by the
+        // tree's variable: a printed byte step on it is scaled by C.
+        let mut element_bytes = IdMap::default();
+        for (id, value) in function.values.iter().enumerate() {
+            let Op::LiveIn(var) = value.op else {
+                continue;
+            };
+            let Some(var_ix) = tree.var(id as ValueId) else {
+                continue;
+            };
+            let bytes = params
+                .get(&var)
+                .and_then(|&group| pointee_bytes(&self.groups[group].ty))
+                .or_else(|| entry_params.get(&var).and_then(|(_, _, bytes)| *bytes));
+            if let Some(bytes) = bytes.filter(|bytes| *bytes > 1) {
+                element_bytes.insert(var_ix, bytes);
+            }
+        }
         Rendered {
             typing: Some(self),
             vars,
             blocked,
             params,
             entry_params,
+            element_bytes,
             conflict_vars,
             returns,
             buffers,
             buffer_of,
             narrow,
+            narrow_vars,
         }
     }
 }
@@ -2801,8 +3168,8 @@ impl Typing {
         &self,
         function: &Function,
         printable: &dyn Fn(usize) -> bool,
-    ) -> HashMap<(VarId, u16), usize> {
-        let mut found: HashMap<(VarId, u16), Option<usize>> = HashMap::new();
+    ) -> IdMap<(VarId, u16), usize> {
+        let mut found: IdMap<(VarId, u16), Option<usize>> = IdMap::default();
         for (id, value) in function.values.iter().enumerate() {
             let Op::Extract { lo: 0, v } = value.op else {
                 continue;
@@ -2881,6 +3248,24 @@ impl Rendered<'_> {
         })
     }
 
+    /// The use-types layer: the type of the prototype parameter every call
+    /// that passes `value` passes it to, when they agree and it is `bytes`
+    /// wide (an integer or a pointer).
+    pub fn argument_type(&self, value: ValueId, bytes: u8) -> Option<&str> {
+        let typing = self.typing()?;
+        let mut found: Option<&str> = None;
+        for (argument, spelling, size) in &typing.argument_types {
+            if *argument != value {
+                continue;
+            }
+            if *size != bytes || found.is_some_and(|known| known != spelling) {
+                return None;
+            }
+            found = Some(spelling);
+        }
+        found
+    }
+
     /// The width of the integer a variable's pointer type points at
     /// (exact-casts layer): `int *` is 32.
     pub fn var_pointee_bits(&self, var: VarIx) -> Option<u16> {
@@ -2894,6 +3279,15 @@ impl Rendered<'_> {
         pointee_bits(&self.typing()?.groups[group].ty)
     }
 
+    /// The use-types layer: the documented narrow unsigned type a call's
+    /// result variable is declared with, and its width. The text reads the
+    /// variable as the `uintN_t` of that width.
+    pub fn narrow_result_type(&self, var: VarIx) -> Option<(&str, u16)> {
+        let &group = self.narrow_vars.get(&var)?;
+        let ty = &self.typing()?.groups[group].ty;
+        Some((ty.spelling.as_str(), u16::from(ty.bytes) * 8))
+    }
+
     /// The type a variable is declared with.
     pub fn var_type(&self, var: VarIx) -> Option<&str> {
         let group = (*self.vars.get(var as usize)?)?;
@@ -2904,7 +3298,7 @@ impl Rendered<'_> {
     pub fn param_type(&self, var: VarId) -> Option<&str> {
         match self.params.get(&var) {
             Some(&group) => Some(&self.typing()?.groups[group].ty.spelling),
-            None => self.entry_params.get(&var).map(|(ty, _)| ty.as_str()),
+            None => self.entry_params.get(&var).map(|(ty, ..)| ty.as_str()),
         }
     }
 
@@ -2978,7 +3372,33 @@ impl Rendered<'_> {
     /// The documented name of the parameter in `var`, for an entry
     /// signature.
     pub fn param_name(&self, var: VarId) -> Option<&'static str> {
-        self.entry_params.get(&var).map(|(_, name)| *name)
+        self.entry_params.get(&var).map(|(_, name, _)| *name)
+    }
+
+    /// The byte size of the element the pointer-typed variable `var` points
+    /// at: a `uint32_t *` is 4, for scaling a printed byte step (C scales
+    /// pointer arithmetic by the pointee's size; the IR adds bytes).
+    pub fn var_element_bytes(&self, var: VarIx) -> Option<u64> {
+        if let Some(&Some(group)) = self.vars.get(var as usize)
+            && let Some(bytes) = pointee_bytes(&self.typing()?.groups[group].ty)
+        {
+            return (bytes > 1).then_some(bytes);
+        }
+        self.element_bytes
+            .get(&var)
+            .copied()
+            .filter(|size| *size > 1)
+    }
+
+    /// The byte size of the element the pointer-typed parameter `var`
+    /// points at, where the text reads the parameter directly (its entry
+    /// value printed by its register name, no variable of the tree).
+    pub fn param_element_bytes(&self, var: VarId) -> Option<u64> {
+        let bytes = match self.params.get(&var) {
+            Some(&group) => pointee_bytes(&self.typing()?.groups[group].ty),
+            None => self.entry_params.get(&var).and_then(|(_, _, bytes)| *bytes),
+        };
+        bytes.filter(|size| *size > 1)
     }
 
     /// The return type of an entry signature, or the readable-text layer's
@@ -3021,6 +3441,33 @@ impl Rendered<'_> {
             .and_then(|row| row.ty.as_ref())
             .map(|ty| u16::from(ty.bytes) * 8)
             .filter(|&bits| bits > 0)
+    }
+
+    /// The unsigned integer type a typed pointer argument gives the stack
+    /// slot at `offset` (`DWORD` for an `LPDWORD` parameter), as the
+    /// declaration spells it, with its width in bits.
+    pub fn stack_slot_unsigned_type(&self, offset: i64) -> Option<(String, u16)> {
+        let typing = self.typing()?;
+        let ty = typing
+            .slots
+            .iter()
+            .find(|row| row.slot == Slot::Stack(offset))?
+            .ty
+            .as_ref()?;
+        (ty.class == TyClass::Unsigned && matches!(ty.bytes, 1 | 2 | 4 | 8))
+            .then(|| (ty.spelling.clone(), u16::from(ty.bytes) * 8))
+    }
+
+    /// The use-types layer: the bytes of the structure that a prototype's
+    /// structure pointer parameter says the frame address at `offset`
+    /// points to (`stack_aggregates`).
+    pub fn stack_aggregate_bytes(&self, offset: i64) -> Option<u64> {
+        let readable = self.typing()?.readable.as_ref()?;
+        readable
+            .aggregates
+            .iter()
+            .find(|&&(at, _)| at == offset)
+            .map(|&(_, bytes)| bytes)
     }
 
     /// The stack buffers the text declares: their offset from the entry
@@ -3175,7 +3622,7 @@ impl Rendered<'_> {
                     "parameter",
                     &typing.groups[group],
                 );
-            } else if let (Some((ty, _)), Some(entry)) =
+            } else if let (Some((ty, ..)), Some(entry)) =
                 (self.entry_params.get(&var), &typing.entry)
             {
                 report.counts.typed_parameters += 1;
@@ -3314,6 +3761,12 @@ impl Rendered<'_> {
                 });
             }
         }
+        // The return-types layer dropped a result every caller in the image
+        // ignores: the report says so, even when the readable typing has no
+        // return type of its own.
+        if let Some(unread) = typing.unread_return() {
+            report.returns = Some(unread);
+        }
         report.entry = typing.entry.as_ref().map(|entry| EntrySignature {
             signature: render_signature(entry.signature),
             entry: entry.evidence.to_owned(),
@@ -3411,7 +3864,8 @@ pub struct TypedName {
     pub ty: String,
     /// The type with typedefs resolved.
     pub c_type: String,
-    /// `built_in_table`, `symbol`, `imported`, `declared` or `debug_info`.
+    /// `built_in_table`, `symbol`, `imported`, `declared`, `debug_info`, or
+    /// `callers` for a result every call in the image ignores.
     pub source: String,
     /// The callees and structures whose declarations agree on the type.
     pub via: Vec<String>,
@@ -3449,6 +3903,17 @@ pub struct TypeCounts {
     pub typed_parameters: usize,
     pub typed_memory: usize,
     pub conflicts: usize,
+}
+
+/// Pairs of identifiers are paired by the analysed binary, so a map keyed
+/// by them keeps the randomly keyed default hasher (`id_hash`).
+#[cfg(test)]
+#[test]
+fn integer_arguments_keep_the_default_hasher() {
+    fn check(typing: &Typing) {
+        super::id_hash::randomly_keyed_set(&typing.integer_args);
+    }
+    let _: fn(&Typing) = check;
 }
 
 #[cfg(test)]

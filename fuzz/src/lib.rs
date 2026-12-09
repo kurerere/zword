@@ -22,7 +22,10 @@ use std::{
 use common::{Scratch, checks};
 use sha2::{Digest, Sha256};
 
+// Only the HTTP admission checks of the server's security module are
+// fuzzed; the rest of it is used by zword-mcp, not here.
 #[cfg(unix)]
+#[allow(dead_code)]
 #[path = "../../src/bin/zword_mcp/security.rs"]
 mod production_http_security;
 
@@ -458,9 +461,17 @@ fn fuzz_mcp_transport(data: &[u8]) -> Result<(), String> {
         } else {
             let body: &[u8] = match case {
                 1 => data.get(1..).unwrap_or_default(),
-                2 => &[b'X'; production_http_security::MAX_HTTP_BODY_BYTES + 1],
+                // Case 2 declares one byte over the cap and sends one byte:
+                // the guard refuses it on the declared length before it
+                // reads a body, so the harness need not allocate the cap.
+                2 => b"X",
                 8 => b"{",
                 _ => INITIALIZE,
+            };
+            let declared = if case == 2 {
+                production_http_security::MAX_HTTP_BODY_BYTES + 1
+            } else {
+                body.len()
             };
             let host = if case == 4 {
                 format!("attacker.example:{}", bound.port())
@@ -470,7 +481,7 @@ fn fuzz_mcp_transport(data: &[u8]) -> Result<(), String> {
             let bearer = if case == 3 { "wrong" } else { TOKEN };
             let mut header = format!(
                 "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n",
-                body.len()
+                declared
             );
             if case == 5 {
                 header.push_str("Origin: https://attacker.example\r\n");

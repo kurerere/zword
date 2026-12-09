@@ -50,11 +50,11 @@ The current build supports local evaluation with a headless CLI, shared MCP sess
 
 ### Local candidate evidence
 
-Earlier private beta checks exercised packaging, checksum verification, first use, interrupted sweep recovery, and saved-result reopening on selected Windows and Linux environments. Those observations belong to their original builds and do not certify the next archive. A release candidate needs one frozen source revision and the six exact downloadable archives, each with checksum and provenance checks, clean native CLI and MCP setup, concurrent clients, interruption recovery, source-free replay, and a previous-store upgrade. [First-use procedure](quickstart.md) · [Release readiness](preview-readiness.md) · [Public evidence status](../benchmarks/evidence-status.md)
+Earlier private beta checks exercised packaging, checksum verification, first use, interrupted sweep recovery, and saved-result reopening on selected Windows and Linux environments. Those observations belong to their original builds and do not certify the next archive. A release candidate needs one frozen source revision and the six exact downloadable archives, each with checksum and provenance checks, clean native CLI and MCP setup, concurrent clients, interruption recovery, source-free replay, and a previous-store upgrade. [First-use procedure](quickstart.md) · [Public evidence status](../benchmarks/evidence-status.md)
 
 ### Previous beta.1 evidence
 
-Earlier private Windows and Linux archives exercised manifest checks, first use, interruption recovery, and saved-result reopening. Those runs belong to their original builds. The next developer preview needs new native checks of the exact six downloadable archives, including a clean user profile, runtime prerequisites, source-free replay, and store upgrade. [Release readiness](preview-readiness.md)
+Earlier private Windows and Linux archives exercised manifest checks, first use, interruption recovery, and saved-result reopening. Those runs belong to their original builds. The next developer preview needs new native checks of the exact six downloadable archives, including a clean user profile, runtime prerequisites, source-free replay, and store upgrade.
 
 ### Reliability and agent acceptance evidence
 
@@ -277,7 +277,7 @@ A sweep run in one process (`zword sweep-run --all`) verifies its snapshot once 
 
 ## Public preview qualification
 
-The [private preview readiness plan](preview-readiness.md) prioritizes a path from input file and question to a byte-backed answer, actionable limits, and durable evidence. Its peer and package gates must be rerun on the exact candidate.
+The preview prioritizes a path from input file and question to a byte-backed answer, actionable limits, and durable evidence. Peer and package checks must be rerun on the exact candidate.
 
 The preview target matrix covers Windows, Linux, and macOS on x86-64 and ARM64. The release workflow builds native archives and tests the unpacked CLI and MCP, but all six exact final archives still need clean-install, concurrent-client, interrupted-recovery, source-free replay, and previous-store checks. Older private package receipts do not qualify the next candidate.
 

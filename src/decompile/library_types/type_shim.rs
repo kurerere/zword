@@ -849,6 +849,21 @@ pub(super) fn model(windows: bool) -> ModelShim {
     for signature in &known::OPENSSL {
         collect.known_root(signature);
     }
+    // The use-types layer's documented declarations: ntdll's on Windows,
+    // Darwin's in the LP64 model.
+    let declared: &[super::known::FnSig] = if windows {
+        &super::declared::NTDLL
+    } else {
+        &super::declared::DARWIN
+    };
+    let frameworks: &[super::known::FnSig] = if windows {
+        &[]
+    } else {
+        &super::declared::DARWIN_FRAMEWORKS
+    };
+    for signature in declared.iter().chain(frameworks) {
+        collect.known_root(signature);
+    }
     // The array-types layer's target layouts. `stat` differs between the
     // two LP64 ports and is left incomplete; the others are alike on both.
     let layouts: &[&'static Layout] = if windows {

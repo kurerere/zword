@@ -621,13 +621,46 @@ class Image:
                 return False
         return False
 
+    # The Microsoft x64 stack probe, __chkstk (chkstk.asm), whole:
+    # sub rsp,10h; mov [rsp],r10; mov [rsp+8],r11; xor r11,r11;
+    # lea r10,[rsp+18h]; sub r10,rax; cmovb r10,r11; mov r11,gs:[10h];
+    # cmp r10,r11; jae done; and r10w,0F000h; next: lea r11,[r11-1000h];
+    # mov byte ptr [r11],0; cmp r10,r11; jne next; done: mov r10,[rsp];
+    # mov r11,[rsp+8]; add rsp,10h; ret. The system libraries' form touches
+    # each page with `test [r11],r11b` and loops with `jb next`.
+    MSVC_X64_CHKSTK_HEAD = bytes.fromhex(
+        "4883ec10" "4c891424" "4c895c2408" "4d33db" "4c8d542418" "4c2bd0" "4d0f42d3"
+        "654c8b1c2510000000" "4d3bd3")
+    MSVC_X64_CHKSTK_TAIL = bytes.fromhex("4c8b1424" "4c8b5c2408" "4883c410" "c3")
+    MSVC_X64_CHKSTK = (
+        MSVC_X64_CHKSTK_HEAD
+        + bytes.fromhex("7316" "664181e200f0" "4d8d9b00f0ffff" "41c60300" "4d3bd3" "75f0")
+        + MSVC_X64_CHKSTK_TAIL,
+        MSVC_X64_CHKSTK_HEAD
+        + bytes.fromhex("7315" "664181e200f0" "4d8d9b00f0ffff" "45841b" "4d3bd3" "72f1")
+        + MSVC_X64_CHKSTK_TAIL,
+    )
+
+    def stack_probe(self, addr):
+        """The Microsoft x64 stack probe, byte for byte: it is handed a size
+        in rax, touches the stack pages down to rsp less that size, and
+        returns with every register, rax included, as it found it. Its
+        caller then subtracts rax from rsp."""
+        if self.arch != "x86_64":
+            return False
+        return any((self.read(addr, len(probe)) or b"") == probe for probe in self.MSVC_X64_CHKSTK)
+
     def preserves_result(self, addr):
         """MSVC's __security_check_cookie (`cmp rcx, [rip+cookie]; jne`):
-        it returns with rax as it found it, which its callers rely on."""
+        it returns with rax as it found it, which its callers rely on. So
+        does the stack probe (`stack_probe`), whose caller subtracts the rax
+        it handed it from rsp."""
         if self.arch != "x86_64":
             return False
         b = self.read(addr, 10) or b""
-        return b[:3] == b"\x48\x3b\x0d" and (b[7:8] == b"\x75" or b[7:9] == b"\xf2\x75")
+        if b[:3] == b"\x48\x3b\x0d" and (b[7:8] == b"\x75" or b[7:9] == b"\xf2\x75"):
+            return True
+        return self.stack_probe(addr)
 
     def has_system_call(self, start, end):
         """Whether AArch64 code in [start, end) holds an svc, hvc or smc."""

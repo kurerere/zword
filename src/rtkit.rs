@@ -906,7 +906,7 @@ pub(crate) mod fixtures {
             0x9100_0000 | (((imm & 0xfff) as u32) << 10) | (rn << 5) | rd
         };
         let text_va = base + text_offset;
-        let mut emit = |code: &mut Vec<u8>, word: u32| code.extend(word.to_le_bytes());
+        let emit = |code: &mut Vec<u8>, word: u32| code.extend(word.to_le_bytes());
         // Function A at text_va: pacibsp; stp x29,x30,[sp,#-16]!; adrp x0; add x0; ret
         emit(&mut code, 0xd503_237f);
         emit(&mut code, 0xa9bf_7bfd);

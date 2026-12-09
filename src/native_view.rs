@@ -716,7 +716,8 @@ pub(crate) fn publish(root: &Path, bytes: &[u8]) -> Result<store::Snapshot> {
         crate::macos_path_trust::admit_fd(
             file.as_raw_fd(),
             crate::macos_path_trust::ObjectKind::ConfidentialFile,
-        )?;
+        )
+        .context("native view staging file failed the macOS path trust check")?;
     }
     file.write_all(bytes)?;
     file.sync_all()?;

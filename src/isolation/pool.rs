@@ -558,7 +558,7 @@ struct Worker {
     stderr_tail: Arc<Mutex<String>>,
     stderr_done: Mutex<Option<mpsc::Receiver<()>>>,
     containment: Containment,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(zword_linux, zword_android))]
     cgroup: Option<super::cgroup::Group>,
     ready_at: Instant,
     /// Asked to exit while idle: takes no new calls. Set under the pending
@@ -915,7 +915,7 @@ impl Pool {
                 }
             }
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(zword_linux, zword_android))]
         let cgroup = match super::cgroup::Group::place(
             pid,
             slot,
@@ -931,7 +931,7 @@ impl Pool {
                 None
             }
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(zword_linux, zword_android)))]
         let _ = generation;
 
         let (sender, frames) = mpsc::channel::<Vec<u8>>();
@@ -1025,7 +1025,7 @@ impl Pool {
                 stderr_tail: tail,
                 stderr_done: Mutex::new(Some(stderr_done)),
                 containment,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(zword_linux, zword_android))]
                 cgroup,
                 ready_at: Instant::now(),
                 retiring: AtomicBool::new(false),
@@ -1911,7 +1911,7 @@ fn classify(
     if stderr.contains("memory allocation of") && stderr.contains("failed") {
         return Reason::OutOfMemory;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(zword_linux, zword_android))]
     if worker
         .cgroup
         .as_ref()
@@ -1957,9 +1957,10 @@ fn classify(
     {
         use std::os::unix::process::ExitStatusExt;
         let _ = (worker, limits);
-        // SIGXCPU (24 on Linux and macOS): the CPU-time limit.
+        // SIGXCPU: the CPU-time limit (24 on Linux, macOS and the BSDs,
+        // but some Linux architectures number it differently).
         match status.signal() {
-            Some(24) => Reason::CpuLimit,
+            Some(libc::SIGXCPU) => Reason::CpuLimit,
             Some(signal) => Reason::Signal(signal),
             None => Reason::ExitCode(
                 status

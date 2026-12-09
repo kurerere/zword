@@ -56,6 +56,9 @@ struct Proof {
     provenance: String,
     slot: Option<u64>,
     witnesses: Vec<ScopeEvidence>,
+    /// The stack-cookie routines a handler identified by its code reaches
+    /// (`handler_kind::CookieRoutines`); `None` for every other proof.
+    cookie_routines: Option<handler_kind::CookieRoutines>,
 }
 
 enum OwnerState {
@@ -429,10 +432,14 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
     // Every row, for the extent of a handler routine.
     let mut rows = BTreeMap::new();
     let mut declared = BTreeMap::new();
-    for row in runtime.chunks_exact(12) {
+    // The Windows loader sorts the directory by BeginAddress when it maps an
+    // image; the file's row order carries no meaning (see `pe_eh::read_index`).
+    let mut ordered: Vec<&[u8]> = runtime.chunks_exact(12).collect();
+    ordered.sort_unstable_by_key(|row| dword(row, 0));
+    for row in ordered {
         let (start, end, unwind) = (dword(row, 0), dword(row, 4), dword(row, 8));
         if start <= previous_start || start < previous_end || start >= end {
-            return Err("overlapping, unsorted, or empty PE exception owners");
+            return Err("overlapping or empty PE exception owners");
         }
         previous_start = start;
         previous_end = end;
@@ -532,6 +539,7 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
                     slot: found.name.as_ref().and_then(|name| name.slot_address),
                     provenance: found.provenance,
                     witnesses: found.witnesses,
+                    cookie_routines: found.cookie_routines,
                 });
             }
             Err(reason) => reason,
@@ -559,6 +567,7 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
                 provenance: TEMPLATE.to_owned(),
                 slot: proof.slot,
                 witnesses: proof.witnesses,
+                cookie_routines: None,
             });
         }
         if let Some(witnesses) = gs_check::prove_no_continuation(
@@ -576,6 +585,7 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
                 provenance: TEMPLATE.to_owned(),
                 slot: None,
                 witnesses,
+                cookie_routines: None,
             });
         }
         if let Some(witnesses) = c_scope_dispatcher::prove_c_scope_handler(
@@ -608,6 +618,7 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
                 provenance: TEMPLATE.to_owned(),
                 slot: None,
                 witnesses,
+                cookie_routines: None,
             });
         }
         if let Some(local) = fh4_handler::prove(
@@ -643,6 +654,7 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
                 provenance: TEMPLATE.to_owned(),
                 slot: None,
                 witnesses: local.witnesses,
+                cookie_routines: None,
             });
         }
         Err(unidentified(&reason))
@@ -754,6 +766,9 @@ pub(super) fn build(image: &Image, unwind_in_code: bool) -> Result<KindIndex, &'
             state,
         });
     }
+    // The lookups below binary-search this vector by start, and the file's
+    // row order is not an address order (see the validation loop).
+    owners.sort_unstable_by_key(|owner| owner.start);
     owners.shrink_to_fit();
     handlers.shrink_to_fit();
     Ok(KindIndex {
@@ -1312,6 +1327,64 @@ fn decode_owner(
         fh3: fh3_data,
     };
     Ok(OwnerEvidence::Table { table, provenance })
+}
+
+/// What a routine of the stack-cookie handler family is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GsRoutine {
+    /// A language handler the exception directory declares, identified by
+    /// its code as a stack-cookie handler, under the name the C runtime
+    /// gives the handler with that record layout and delegate.
+    Handler(&'static str),
+    /// The routine such a handler calls with the establisher frame, the
+    /// dispatcher context and the cookie record (`__GSHandlerCheckCommon`).
+    Common,
+    /// The comparison of RCX with the cookie that the handler or its helper
+    /// reaches (`__security_check_cookie`).
+    Check,
+}
+
+/// The routines of the stack-cookie handlers the exception directory
+/// declares and `handler_kind` identified by their code, by address,
+/// ascending. An address two handlers give different roles is left out.
+pub(super) fn gs_routines(index: &KindIndex) -> Vec<(u64, GsRoutine)> {
+    let mut found: BTreeMap<u64, Option<GsRoutine>> = BTreeMap::new();
+    let mut add = |rva: u64, role: GsRoutine| {
+        found
+            .entry(index.base.wrapping_add(rva))
+            .and_modify(|known| {
+                if *known != Some(role) {
+                    *known = None;
+                }
+            })
+            .or_insert(Some(role));
+    };
+    for (rva, proof) in &index.handlers {
+        let Ok(proof) = proof else {
+            continue;
+        };
+        let Some(routines) = proof.cookie_routines else {
+            continue;
+        };
+        let name = match (proof.kind, proof.cookie) {
+            (ScopeKind::GsCheck, CookieRecord::AtData) => Some("__GSHandlerCheck"),
+            (ScopeKind::C, CookieRecord::AfterScopeTable) => Some("__GSHandlerCheck_SEH"),
+            (ScopeKind::Fh3, CookieRecord::AfterWord) => Some("__GSHandlerCheck_EH"),
+            (ScopeKind::Fh4, CookieRecord::AfterWord) => Some("__GSHandlerCheck_EH4"),
+            _ => None,
+        };
+        if let Some(name) = name {
+            add(*rva, GsRoutine::Handler(name));
+        }
+        if let Some(helper) = routines.helper {
+            add(helper, GsRoutine::Common);
+        }
+        add(routines.check, GsRoutine::Check);
+    }
+    found
+        .into_iter()
+        .filter_map(|(address, role)| Some((address, role?)))
+        .collect()
 }
 
 /// Counts for measurement: (owners, per-handler `(rva, kind or reason, owners)`).

@@ -159,3 +159,144 @@ fn rules_declare_their_routines_parameters() {
     assert_eq!(parameters("gcc_crtstuff"), Some(0));
     assert_eq!(parameters("no_such_rule"), None);
 }
+
+/// notepad.exe 0x140027440 (`__chkstk`), all 78 bytes.
+const CHKSTK: &[u8] = &[
+    0x48, 0x83, 0xec, 0x10, // sub rsp, 0x10
+    0x4c, 0x89, 0x14, 0x24, // mov [rsp], r10
+    0x4c, 0x89, 0x5c, 0x24, 0x08, // mov [rsp+8], r11
+    0x4d, 0x33, 0xdb, // xor r11, r11
+    0x4c, 0x8d, 0x54, 0x24, 0x18, // lea r10, [rsp+0x18]
+    0x4c, 0x2b, 0xd0, // sub r10, rax
+    0x4d, 0x0f, 0x42, 0xd3, // cmovb r10, r11
+    0x65, 0x4c, 0x8b, 0x1c, 0x25, 0x10, 0x00, 0x00, 0x00, // mov r11, gs:[0x10]
+    0x4d, 0x3b, 0xd3, // cmp r10, r11
+    0x73, 0x16, // jae done
+    0x66, 0x41, 0x81, 0xe2, 0x00, 0xf0, // and r10w, 0xf000
+    0x4d, 0x8d, 0x9b, 0x00, 0xf0, 0xff, 0xff, // next: lea r11, [r11-0x1000]
+    0x41, 0xc6, 0x03, 0x00, // mov byte [r11], 0
+    0x4d, 0x3b, 0xd3, // cmp r10, r11
+    0x75, 0xf0, // jne next
+    0x4c, 0x8b, 0x14, 0x24, // done: mov r10, [rsp]
+    0x4c, 0x8b, 0x5c, 0x24, 0x08, // mov r11, [rsp+8]
+    0x48, 0x83, 0xc4, 0x10, // add rsp, 0x10
+    0xc3, // ret
+];
+
+/// `CHKSTK` with the bytes at `at` replaced.
+fn chkstk_with(at: usize, bytes: &[u8]) -> Vec<u8> {
+    let mut code = CHKSTK.to_vec();
+    code[at..at + bytes.len()].copy_from_slice(bytes);
+    code
+}
+
+#[test]
+fn the_stack_probe_is_recognised_by_its_whole_body() {
+    assert_eq!(CHKSTK.len(), 78);
+    assert!(is_msvc_x64_stack_probe(0x1_4002_7440, CHKSTK));
+    // Wherever it stands, and with whatever follows it.
+    let mut padded = CHKSTK.to_vec();
+    padded.extend_from_slice(&[0xcc; 6]);
+    assert!(is_msvc_x64_stack_probe(0x1000, &padded));
+    // Cut short it is not the routine.
+    assert!(!is_msvc_x64_stack_probe(
+        0x1000,
+        &CHKSTK[..CHKSTK.len() - 1]
+    ));
+    assert!(!is_msvc_x64_stack_probe(0x1000, &CHKSTK[..40]));
+}
+
+/// ntdll.dll 0x180166410 (`__chkstk`): each page is touched by a read
+/// (`test [r11], r11b`) and the loop runs while the new stack pointer is
+/// below the page (`jb`).
+#[test]
+fn the_reading_form_of_the_stack_probe_is_recognised() {
+    let mut code = CHKSTK[..40].to_vec();
+    code.extend_from_slice(&[
+        0x73, 0x15, // jae done
+        0x66, 0x41, 0x81, 0xe2, 0x00, 0xf0, // and r10w, 0xf000
+        0x4d, 0x8d, 0x9b, 0x00, 0xf0, 0xff, 0xff, // next: lea r11, [r11-0x1000]
+        0x45, 0x84, 0x1b, // test [r11], r11b
+        0x4d, 0x3b, 0xd3, // cmp r10, r11
+        0x72, 0xf1, // jb next
+        0x4c, 0x8b, 0x14, 0x24, // done: mov r10, [rsp]
+        0x4c, 0x8b, 0x5c, 0x24, 0x08, // mov r11, [rsp+8]
+        0x48, 0x83, 0xc4, 0x10, // add rsp, 0x10
+        0xc3, // ret
+    ]);
+    assert!(is_msvc_x64_stack_probe(0x1_8016_6410, &code));
+    // The two forms do not mix: the read with `jne`, the store with `jb`.
+    let mut mixed = code.clone();
+    mixed[61] = 0x75;
+    assert!(!is_msvc_x64_stack_probe(0x1000, &mixed));
+    assert!(!is_msvc_x64_stack_probe(
+        0x1000,
+        &chkstk_with(62, &[0x72, 0xf0])
+    ));
+    // `test [r11], r10b` is another instruction.
+    let mut other = code;
+    other[57] = 0x13;
+    assert!(!is_msvc_x64_stack_probe(0x1000, &other));
+}
+
+/// Routines that begin as the probe does (the forty bytes the function
+/// index names `__chkstk` by are the same in all but one) and do something
+/// else are not the probe.
+#[test]
+fn a_look_alike_of_the_stack_probe_is_not_recognised() {
+    let cases: &[(&str, Vec<u8>)] = &[
+        // `mov rax, [rsp]` in place of `mov r10, [rsp]`: RAX, the size the
+        // caller subtracts, comes back changed, and R10 is not restored.
+        (
+            "returns another rax",
+            chkstk_with(64, &[0x48, 0x8b, 0x04, 0x24]),
+        ),
+        // `mov r11, [rsp+0x10]`: R11 is restored from the wrong slot.
+        (
+            "restores r11 from another slot",
+            chkstk_with(68, &[0x4c, 0x8b, 0x5c, 0x24, 0x10]),
+        ),
+        // `add rsp, 0x18`: the stack pointer is not handed back.
+        (
+            "moves the stack pointer",
+            chkstk_with(73, &[0x48, 0x83, 0xc4, 0x18]),
+        ),
+        // `mov byte [r11], 1`: stores something other than the touch.
+        ("stores a one", chkstk_with(55, &[0x41, 0xc6, 0x03, 0x01])),
+        // `mov byte [r10], 0`: stores at the new stack pointer.
+        (
+            "stores elsewhere",
+            chkstk_with(55, &[0x41, 0xc6, 0x02, 0x00]),
+        ),
+        // `sub r10, rcx`: the size is read from another register.
+        ("size in rcx", chkstk_with(21, &[0x4c, 0x2b, 0xd1])),
+        // `mov r11, gs:[0x18]`: not the stack limit.
+        (
+            "another thread field",
+            chkstk_with(28, &[0x65, 0x4c, 0x8b, 0x1c, 0x25, 0x18, 0x00, 0x00, 0x00]),
+        ),
+        // `mov r11, fs:[0x10]`.
+        ("another segment", chkstk_with(28, &[0x64])),
+        // `jne` back to the store instead of the `lea`: another loop.
+        ("another loop", chkstk_with(62, &[0x75, 0xf7])),
+        // `jae` past the restore of R10.
+        ("skips a restore", chkstk_with(40, &[0x73, 0x1a])),
+        // `int3` in place of `ret`.
+        ("does not return", chkstk_with(77, &[0xcc])),
+        // `xchg rax, rax`-free variant: `lea r10, [rsp+0x10]`, the return
+        // address slot instead of the caller's stack pointer.
+        (
+            "another base",
+            chkstk_with(16, &[0x4c, 0x8d, 0x54, 0x24, 0x10]),
+        ),
+    ];
+    for (what, code) in cases {
+        assert_eq!(code.len(), CHKSTK.len(), "{what}");
+        assert_ne!(code.as_slice(), CHKSTK, "{what}");
+        assert!(!is_msvc_x64_stack_probe(0x1000, code), "{what}");
+    }
+    // Something else entirely with the same first bytes.
+    let mut other = STACK_PROBE_START.to_vec();
+    other.extend_from_slice(&[0x48, 0x83, 0xc4, 0x10, 0xc3]);
+    assert!(!is_msvc_x64_stack_probe(0x1000, &other));
+}

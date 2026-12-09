@@ -120,9 +120,9 @@ pub(crate) struct Summary {
     pub preserved_writes: Vec<(&'static str, bool)>,
 }
 
-/// Summaries one thread keeps, for one image at a time.
+/// Summaries one capture keeps, for one image at a time.
 const MAX_CACHED_SUMMARIES: usize = 1 << 16;
-/// Fingerprint bytes one thread keeps; the cache starts over beyond it, so
+/// Fingerprint bytes one capture keeps; the cache starts over beyond it, so
 /// that callees of hostile size cannot grow it without bound.
 const MAX_CACHED_BYTES: usize = 16 << 20;
 /// Bytes at a callee's start read for the cache's image key.
@@ -138,7 +138,8 @@ const CHECKED_BYTES: usize = 64;
 /// the cache does not keep a second copy of the callees' code.
 type Fingerprint = Vec<(u64, Vec<u8>)>;
 
-struct Cache {
+#[derive(Default)]
+pub(crate) struct Cache {
     image: u64,
     /// The verified capture the summaries were computed from, for an image
     /// that reads one.
@@ -147,15 +148,6 @@ struct Cache {
     summaries: std::collections::HashMap<(u64, u32), (Arc<Fingerprint>, Summary)>,
     /// Fingerprint bytes held in `summaries`.
     bytes: usize,
-}
-
-thread_local! {
-    static CACHE: std::cell::RefCell<Cache> = std::cell::RefCell::new(Cache {
-        image: 0,
-        capture: None,
-        summaries: std::collections::HashMap::new(),
-        bytes: 0,
-    });
 }
 
 /// The fingerprint of every summary of a verified capture.
@@ -247,7 +239,8 @@ const MAX_NESTING_INSTRUCTIONS: usize = 32;
 
 /// The [`Summary`] of `target`, or an empty one when the callee is not
 /// understood completely. The summary is a function of the image's bytes
-/// alone; a thread reuses it for later callers of the same callee.
+/// alone; handles of one capture reuse it for later callers of the same
+/// callee.
 /// `key` is the image's [`image_key`].
 pub(crate) fn summarize(image: &crate::image::Image, key: u64, target: u64) -> Summary {
     summarize_at(image, key, target, NESTED_DEPTH).0
@@ -264,8 +257,11 @@ fn summarize_at(
     depth: u32,
 ) -> (Summary, Option<Arc<Fingerprint>>) {
     let capture = image.verified_capture_id();
-    let cached = CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
+    let cached = (|| {
+        let mut cache = image
+            .callee_summaries()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if cache.image != key || cache.capture != capture {
             cache.image = key;
             cache.capture = capture;
@@ -280,7 +276,7 @@ fn summarize_at(
             crate::io_stats::count(crate::io_stats::Event::SummaryStale);
             None
         }
-    });
+    })();
     if let Some((summary, fingerprint)) = cached {
         crate::io_stats::count(crate::io_stats::Event::SummaryHit);
         return (summary, Some(fingerprint));
@@ -304,12 +300,13 @@ fn summarize_at(
     if let Some(fingerprint) = &fingerprint
         && image.capture_failure().is_none()
     {
-        CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            if cache.image == key && cache.capture == capture {
-                cache.remember((target, depth), Arc::clone(fingerprint), summary.clone());
-            }
-        });
+        let mut cache = image
+            .callee_summaries()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.image == key && cache.capture == capture {
+            cache.remember((target, depth), Arc::clone(fingerprint), summary.clone());
+        }
     }
     (summary, fingerprint)
 }
@@ -887,6 +884,67 @@ pub(crate) fn keep_across_calls(ir: &mut FunctionIr, kept: &[(u64, Vec<String>)]
                         zero_extend_upper: false,
                     });
                 }
+            }
+        }
+        if !added.is_empty() {
+            instruction.effects.extend(added);
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// Add to every direct call of `ir` under `convention` whose callee
+/// `keeps_all` accepts a write of each register of `roots` with its value
+/// from before the call, beside those [`keep_across_calls`] added. The
+/// callee is one whose code shows that it hands every one of them back (the
+/// Microsoft x64 stack probe, `decompile::pe_stack_probe`). Returns how
+/// many calls changed.
+pub(crate) fn keep_registers_across(
+    ir: &mut FunctionIr,
+    convention: CallConvention,
+    roots: &[&str],
+    mut keeps_all: impl FnMut(u64) -> bool,
+) -> u32 {
+    let mut changed = 0;
+    for instruction in ir
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.instructions)
+    {
+        let [
+            Effect::AbiCall {
+                target: ControlTarget::Direct { address },
+                convention: called,
+                ..
+            },
+            kept @ ..,
+        ] = instruction.effects.as_slice()
+        else {
+            continue;
+        };
+        if *called != convention || !kept.iter().all(keeps) || !keeps_all(*address) {
+            continue;
+        }
+        let present = kept_registers(&instruction.effects)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let mut added = Vec::new();
+        for root in roots {
+            if present.iter().any(|known| known == root) {
+                continue;
+            }
+            if let Some(slice) = whole_register(root) {
+                added.push(Effect::Write {
+                    destination: Location::Register {
+                        slice: slice.clone(),
+                    },
+                    value: Value::Read {
+                        location: Box::new(Location::Register { slice }),
+                    },
+                    zero_extend_upper: false,
+                });
             }
         }
         if !added.is_empty() {

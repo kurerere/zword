@@ -51,6 +51,7 @@ use super::hir::{
     Assumption, AssumptionKind, BlockId, Class, Function, IntrinsicDef, Op, RetLoc, Target,
     Terminator, ValueId, VarId,
 };
+use super::id_hash::{IdMap, IdSet};
 use super::origin::{AssumptionId, Basis};
 use super::simplify;
 
@@ -129,7 +130,7 @@ fn known_second_modifier(modifier: Option<&IrValue>) -> Option<Option<u64>> {
 
 /// Every pointer authentication of x30 by an instruction key.
 fn collect(function: &Function, x30: VarId, sp: VarId) -> Vec<Pac> {
-    let mut results: HashMap<ValueId, Vec<(u8, ValueId)>> = HashMap::new();
+    let mut results: IdMap<ValueId, Vec<(u8, ValueId)>> = IdMap::default();
     for (id, value) in function.values.iter().enumerate() {
         if let Op::Result { of, index } = value.op {
             results.entry(of).or_default().push((index, id as ValueId));
@@ -357,9 +358,9 @@ pub fn run(function: &mut Function, ir: &FunctionIr) -> bool {
     // candidate store to it ran, a phi merges candidates computed before
     // it, and a re-signing signs an authenticated candidate, which under
     // the assumption is the entry address again.
-    let mut signed: HashMap<ValueId, Signature> = HashMap::new();
-    let mut restored: HashSet<ValueId> = HashSet::new();
-    let mut checks: HashMap<ValueId, ()> = HashMap::new();
+    let mut signed: IdMap<ValueId, Signature> = IdMap::default();
+    let mut restored: IdSet<ValueId> = IdSet::default();
+    let mut checks: IdMap<ValueId, ()> = IdMap::default();
     let mut signatures: Vec<Signature> = Vec::new();
     for pac in &pacs {
         if pac.op == Aarch64PacOp::Sign
@@ -374,7 +375,7 @@ pub fn run(function: &mut Function, ir: &FunctionIr) -> bool {
         }
     }
     // Slots a signing's result is stored to; other loads are not copies.
-    let pac_results: HashSet<ValueId> = pacs.iter().filter_map(|pac| pac.result).collect();
+    let pac_results: IdSet<ValueId> = pacs.iter().filter_map(|pac| pac.result).collect();
     let signed_slots: HashSet<i64> = stores
         .iter()
         .filter(|&&(_, _, v)| pac_results.contains(&v))
@@ -399,14 +400,14 @@ pub fn run(function: &mut Function, ir: &FunctionIr) -> bool {
         .flat_map(|block| block.phis.iter().copied())
         .filter(|&phi| function.value(phi).bits == 64)
         .collect();
-    let slot_holds = |set: &HashMap<ValueId, ()>, offset: i64| {
+    let slot_holds = |set: &IdMap<ValueId, ()>, offset: i64| {
         stores.iter().all(|&(_, at_offset, v)| {
             !overlaps(at_offset, width(v), offset, 8)
                 || (at_offset == offset && function.value(v).bits == 64 && set.contains_key(&v))
         })
     };
     for &signature in &signatures {
-        let mut set: HashMap<ValueId, ()> = HashMap::new();
+        let mut set: IdMap<ValueId, ()> = IdMap::default();
         for pac in &pacs {
             if pac.op == Aarch64PacOp::Sign
                 && pac.signature == Some(signature)
@@ -421,7 +422,7 @@ pub fn run(function: &mut Function, ir: &FunctionIr) -> bool {
         phis.iter().for_each(|&phi| {
             set.insert(phi, ());
         });
-        let authenticated = |set: &HashMap<ValueId, ()>| -> Vec<&Pac> {
+        let authenticated = |set: &IdMap<ValueId, ()>| -> Vec<&Pac> {
             pacs.iter()
                 .filter(|pac| {
                     pac.op == Aarch64PacOp::Authenticate
@@ -432,7 +433,7 @@ pub fn run(function: &mut Function, ir: &FunctionIr) -> bool {
         };
         let mut converged = false;
         for _ in 0..MAX_ROUNDS {
-            let restoring: HashSet<ValueId> = authenticated(&set)
+            let restoring: IdSet<ValueId> = authenticated(&set)
                 .iter()
                 .filter_map(|pac| pac.result)
                 .collect();
@@ -521,7 +522,7 @@ pub fn run(function: &mut Function, ir: &FunctionIr) -> bool {
     }
     // What a slot holds, by offset, computed once per slot.
     let mut slot_signatures: HashMap<i64, Option<Signature>> = HashMap::new();
-    let compute_slot_signature = |signed: &HashMap<ValueId, Signature>, offset: i64| {
+    let compute_slot_signature = |signed: &IdMap<ValueId, Signature>, offset: i64| {
         if stack_effect || frame.escapes(offset) {
             return None;
         }
@@ -554,7 +555,7 @@ pub fn run(function: &mut Function, ir: &FunctionIr) -> bool {
     // and state an exit observes (an authenticated return's target and
     // the link register the caller does not rely on). Anything else keeps
     // the signing in the text.
-    let mut users: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    let mut users: IdMap<ValueId, Vec<ValueId>> = IdMap::default();
     for (id, value) in function.values.iter().enumerate() {
         if at[id].is_none() {
             continue;
@@ -565,7 +566,7 @@ pub fn run(function: &mut Function, ir: &FunctionIr) -> bool {
             }
         });
     }
-    let mut contained: HashMap<ValueId, bool> = signed.keys().map(|&id| (id, true)).collect();
+    let mut contained: IdMap<ValueId, bool> = signed.keys().map(|&id| (id, true)).collect();
     // Each round drops at least one copy; a longer chain than the bound
     // leaves the function as it is.
     let mut settled = false;
@@ -701,7 +702,7 @@ pub fn run(function: &mut Function, ir: &FunctionIr) -> bool {
 
     // A constant is a leaf: it leaves its block. Everything rewritten here
     // holds only under the assumption, and says so in its basis.
-    let folded: HashSet<ValueId> = folded.into_iter().collect();
+    let folded: IdSet<ValueId> = folded.into_iter().collect();
     for &id in &folded {
         let value = &mut function.values[id as usize];
         value.op = Op::constant(0);

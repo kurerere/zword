@@ -976,6 +976,7 @@ fn sparse_coverage_warnings(
 
 /// Reconstruct truthful coverage warnings from the admitted original family
 /// on a warm hit. The advisory warm record's warning text is never trusted.
+#[allow(dead_code)]
 pub(crate) fn current_sparse_coverage_warnings(
     files: &DyldFiles,
     image_index: u64,

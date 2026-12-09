@@ -29,6 +29,12 @@
 #   PGO_PROFILE     cargo profile of the final build (default dist)
 #   PGO_TARGET      target triple (default: the host's)
 #   PGO_WORK        scratch directory (default target/pgo)
+#   PGO_STORE_DIR   directory of the training and check stores and of the state directory the
+#                   trained builds use (ZWORD_STATE_DIR). Default: <work>, with the user's own
+#                   state directory. On Windows zword refuses a store whose folder, or a folder
+#                   above it, lets another account write (a checkout on a second drive, a CI
+#                   workspace), so the default there is a new folder under %LOCALAPPDATA%, removed
+#                   when the script ends
 #   PGO_CANDIDATES  candidates of the zword self-sweep (default 4000)
 #   PGO_JOBS        cargo -j (default: cargo's)
 #   PGO_CHECK       1 (default) compares plain and PGO rows on the fixtures; 0 skips it
@@ -43,7 +49,8 @@
 #                   PGO, features, commit, training set), the layout the benchmark harnesses read
 #                   through ZWORD_BIN_DIR (peer and mainstream comparisons) or ZWORD_BIN and
 #                   ZWORD_MCP_BIN (Borer gate, Ghidra comparison)
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "pgo-build.sh: line $LINENO: command failed with exit code $?" >&2' ERR
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -110,6 +117,42 @@ case "$work" in /*|[A-Za-z]:*) ;; *) work="$root/$work" ;; esac
 rm -rf "$work/raw" "$work/train" "$work/check"
 mkdir -p "$work/raw" "$work/train"
 
+stores=${PGO_STORE_DIR:-}
+if [ -n "$stores" ]; then
+  case "$stores" in /*|[A-Za-z]:*) ;; *) stores="$root/$stores" ;; esac
+  rm -rf "$stores/train" "$stores/check" "$stores/state"
+  mkdir -p "$stores"
+  export ZWORD_STATE_DIR="$stores/state"
+elif [ "$exe" = .exe ] && [ -n "${LOCALAPPDATA:-}" ] && command -v cygpath > /dev/null; then
+  # %LOCALAPPDATA% gives write access to its owner, SYSTEM and Administrators only.
+  stores=$(mktemp -d "$(cygpath -u "$LOCALAPPDATA")/zword-pgo-XXXXXXXX")
+  stores=$(cygpath -am "$stores")
+  trap 'rm -rf "$stores"' EXIT
+  export ZWORD_STATE_DIR="$stores/state"
+else
+  stores=$work
+fi
+mkdir -p "$stores/train"
+echo "stores: $stores"
+
+# Runs a zword command and prints its standard output. A failing command is shown with both of
+# its output streams on standard error; zword reports most errors as JSON on standard output.
+zword_reply() {
+  local status=0
+  "$@" > "$work/command.out" 2> "$work/command.err" || status=$?
+  if [ "$status" != 0 ]; then
+    {
+      echo "command failed with exit code $status: $*"
+      echo "-- standard output"
+      cat "$work/command.out"
+      echo "-- standard error"
+      cat "$work/command.err"
+    } >&2
+    return "$status"
+  fi
+  cat "$work/command.out"
+}
+
 echo "== instrumented build ($profile, $target)"
 cargo_build "-Cprofile-generate=$work/raw" --target-dir "$work/gen" --bin zword
 gen="$work/gen/$target/$outdir/zword$exe"
@@ -121,19 +164,21 @@ done
 
 sweep() { # zword, input, store, extra prepare args...
   local z=$1 input=$2 store=$3; shift 3
-  local id sweep_id
-  id=$("$z" import "$input" --store "$store" | sed -n 's/.*"binary_id": *"\([0-9a-f]*\)".*/\1/p' | head -n1)
-  [ -n "$id" ] || { echo "import of $input printed no binary_id" >&2; return 1; }
-  sweep_id=$("$z" sweep-prepare "$id" --store "$store" "$@" |
-    sed -n 's/.*"sweep_id": *"\([^"]*\)".*/\1/p' | head -n1)
+  local id sweep_id reply run
+  run="$work/train/$(basename "$store").run.json"
+  reply=$(zword_reply "$z" import "$input" --store "$store")
+  id=$(printf '%s\n' "$reply" | sed -n 's/.*"binary_id": *"\([0-9a-f]*\)".*/\1/p' | head -n1)
+  [ -n "$id" ] || { printf 'import of %s printed no binary_id:\n%s\n' "$input" "$reply" >&2; return 1; }
+  reply=$(zword_reply "$z" sweep-prepare "$id" --store "$store" "$@")
+  sweep_id=$(printf '%s\n' "$reply" | sed -n 's/.*"sweep_id": *"\([^"]*\)".*/\1/p' | head -n1)
   if [ -z "$sweep_id" ]; then
     # Inputs without native code to sweep train import and discovery only.
     echo "  $(basename "$input"): no sweep"
     return 0
   fi
-  "$z" sweep-run "$id" "$sweep_id" --store "$store" --all --workers 1 > "$store.run.json" 2> /dev/null
-  "$z" sweep-page "$id" "$sweep_id" --store "$store" --limit 128 > /dev/null
-  echo "  $(basename "$input"): $(sed -n 's/.*"complete": *\([0-9]*\).*/complete \1/p' "$store.run.json" | head -n1)"
+  zword_reply "$z" sweep-run "$id" "$sweep_id" --store "$store" --all --workers 1 > "$run"
+  zword_reply "$z" sweep-page "$id" "$sweep_id" --store "$store" --limit 128 > /dev/null
+  echo "  $(basename "$input"): $(sed -n 's/.*"complete": *\([0-9]*\).*/complete \1/p' "$run" | head -n1)"
 }
 
 echo "== training"
@@ -144,10 +189,10 @@ for input in "${inputs[@]}"; do
   sum=$( (sha256sum "$input" 2>/dev/null || shasum -a 256 "$input") | cut -d' ' -f1)
   if [ "$input" = "$gen" ]; then
     echo "$sum zword$exe (the instrumented build itself, sweep-prepare --max-candidates $candidates)" >> "$work/training.txt"
-    sweep "$gen" "$input" "$work/train/s$n" --max-candidates "$candidates"
+    sweep "$gen" "$input" "$stores/train/s$n" --max-candidates "$candidates"
   else
     echo "$sum ${input#"$root"/}" >> "$work/training.txt"
-    sweep "$gen" "$input" "$work/train/s$n"
+    sweep "$gen" "$input" "$stores/train/s$n"
   fi
 done
 
@@ -165,21 +210,25 @@ if [ "$check" = 1 ]; then
   echo "== plain build for the output check"
   cargo_build "" --target-dir "$work/plain" --bin zword
   plain="$work/plain/$target/$outdir/zword$exe"
-  mkdir -p "$work/check"
+  mkdir -p "$work/check" "$stores/check"
   status=0
   for input in "${inputs[@]}"; do
     [ "$input" = "$gen" ] && continue
     name=$(basename "$input")
     for build in plain pgo; do
       z=$plain; [ $build = pgo ] && z="$out/zword$exe"
-      store="$work/check/$build-$name"
-      id=$("$z" import "$input" --store "$store" | sed -n 's/.*"binary_id": *"\([0-9a-f]*\)".*/\1/p' | head -n1)
-      sweep_id=$("$z" sweep-prepare "$id" --store "$store" | sed -n 's/.*"sweep_id": *"\([^"]*\)".*/\1/p' | head -n1)
+      store="$stores/check/$build-$name"
+      rows="$work/check/$build-$name.rows.json"
+      reply=$(zword_reply "$z" import "$input" --store "$store")
+      id=$(printf '%s\n' "$reply" | sed -n 's/.*"binary_id": *"\([0-9a-f]*\)".*/\1/p' | head -n1)
+      [ -n "$id" ] || { printf 'import of %s printed no binary_id:\n%s\n' "$input" "$reply" >&2; exit 1; }
+      reply=$(zword_reply "$z" sweep-prepare "$id" --store "$store")
+      sweep_id=$(printf '%s\n' "$reply" | sed -n 's/.*"sweep_id": *"\([^"]*\)".*/\1/p' | head -n1)
       if [ -n "$sweep_id" ]; then
-        "$z" sweep-run "$id" "$sweep_id" --store "$store" --all --workers 1 > /dev/null 2>&1
-        "$z" sweep-page "$id" "$sweep_id" --store "$store" --limit 128 > "$store.rows.json"
+        zword_reply "$z" sweep-run "$id" "$sweep_id" --store "$store" --all --workers 1 > /dev/null
+        zword_reply "$z" sweep-page "$id" "$sweep_id" --store "$store" --limit 128 > "$rows"
       else
-        : > "$store.rows.json"
+        : > "$rows"
       fi
     done
     if cmp -s "$work/check/plain-$name.rows.json" "$work/check/pgo-$name.rows.json"; then

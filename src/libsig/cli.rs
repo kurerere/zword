@@ -108,6 +108,11 @@ pub fn build(args: &BuildArgs) -> Result<Value> {
             match &args.output {
                 Some(path) => {
                     let text = format::write(&set);
+                    #[cfg(target_os = "macos")]
+                    let _directory = crate::macos_path_trust::admit_output_parent(
+                        path,
+                        "signature set output directory",
+                    )?;
                     std::fs::write(path, &text)
                         .with_context(|| format!("writing {}", path.display()))?;
                     row["output"] = json!(path.display().to_string());

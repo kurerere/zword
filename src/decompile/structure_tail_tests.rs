@@ -248,3 +248,79 @@ fn a_chain_of_authentications_before_a_jump_is_followed_to_a_bounded_depth() {
         }
     }
 }
+
+/// A Microsoft x64 resolver thunk: the argument registers spilled to the
+/// home space, `rsp -= 0x28`, a call, the registers reloaded, `rsp +=
+/// 0x28` and `jmp rax`. `between` stands after the call.
+fn resolver_thunk(argument: Value, between: Vec<Effect>) -> FunctionIr {
+    use crate::decompile::ssa_build::tests::{based, load, store};
+    let arguments = ["rcx", "rdx", "r8", "r9"];
+    let mut effects: Vec<Effect> = arguments
+        .iter()
+        .enumerate()
+        .map(|(index, root)| store(based("rsp", 8 + 8 * index as i64), read(root)))
+        .collect();
+    effects.push(write("rsp", add(read("rsp"), constant(u64::MAX - 0x27))));
+    effects.push(write("rcx", argument));
+    effects.push(call(CallConvention::MicrosoftX64, Some(1)));
+    effects.extend(between);
+    effects.extend(
+        arguments
+            .iter()
+            .enumerate()
+            .map(|(index, root)| write(root, load(based("rsp", 0x30 + 8 * index as i64)))),
+    );
+    effects.push(write("rsp", add(read("rsp"), constant(0x28))));
+    effects.push(jump_to("rax"));
+    function(vec![block(0, &[], effects)])
+}
+
+#[test]
+fn a_resolver_thunk_that_reloads_its_spilled_arguments_tail_calls_the_result() {
+    let ir = resolver_thunk(constant(0x5000), Vec::new());
+    let output = crate::decompile::emit::tests::run_profile(
+        &ir,
+        Some(side("pe", "x86_64")),
+        crate::decompile::profile::current(),
+    );
+    let text = text(&output);
+    // The entry values pass on untouched: the callee takes what the
+    // caller passed, as `(?)` says.
+    assert!(text.contains("(*v1)(?)); /* tail call */"), "{text}");
+    assert!(!text.contains("__jump_indirect"), "{text}");
+    // The spills nothing printed reads are saves the header names.
+    assert!(!text.contains("rsp + 8"), "{text}");
+    assert!(
+        text.contains("saves of rcx, rdx, r8, r9 not shown"),
+        "{text}"
+    );
+    assert!(check_traces("resolver_thunk", &ir, &output) > 0);
+    // Before the use-types layer the jump stays as it is.
+    let before = crate::decompile::emit::tests::run_profile(
+        &ir,
+        Some(side("pe", "x86_64")),
+        crate::decompile::profile::without_use_types(crate::decompile::profile::current()),
+    );
+    let before = crate::decompile::emit::tests::text(&before);
+    assert!(before.contains("__jump_indirect"), "{before}");
+}
+
+#[test]
+fn a_resolver_thunk_whose_slots_may_change_stays_an_indirect_jump() {
+    use crate::decompile::ssa_build::tests::{based, store};
+    let current = crate::decompile::profile::current();
+    // The resolver is given an address of the frame: it may write the slots.
+    let given = resolver_thunk(add(read("rsp"), constant(0x30)), Vec::new());
+    // A store between the call and the reloads writes a slot.
+    let written = resolver_thunk(
+        constant(0x5000),
+        vec![store(based("rsp", 0x38), constant(7))],
+    );
+    for ir in [given, written] {
+        let output =
+            crate::decompile::emit::tests::run_profile(&ir, Some(side("pe", "x86_64")), current);
+        let text = text(&output);
+        assert!(text.contains("__jump_indirect"), "{text}");
+        assert!(!text.contains("tail call"), "{text}");
+    }
+}

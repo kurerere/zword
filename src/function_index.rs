@@ -68,6 +68,10 @@ const CELL_FUNCTION_INDEX_PROFILE: &str = "function-index-v9-cell";
 const R5900_ABI2_FUNCTION_INDEX_PROFILE: &str = "function-index-v10-r5900-abi2-frames";
 const MACHO_SELECTOR_TAIL_FUNCTION_INDEX_PROFILE: &str = "function-index-v11-macho-selector-tails";
 const AARCH64_ELF_FUNCTION_INDEX_PROFILE: &str = "function-index-v12-aarch64-elf-names";
+/// v13 names the import slots of a PE32 i386 image (its 4-byte import
+/// address table, ordinary and delay-load rows), which v6 left unnamed
+/// (tester report H6). A v6 file of such an image is not reused.
+const PE_I386_FUNCTION_INDEX_PROFILE: &str = "function-index-v13-pe-i386-imports";
 const MAGIC: &[u8; 8] = b"ZWFNIX01";
 /// The name under which a published index is attested (see `store::trust`).
 const TRUST_KIND: &str = "function-index";
@@ -713,6 +717,10 @@ fn profile_for_format(format: &str) -> &'static str {
     }
 }
 
+fn is_pe_i386(format: &str, architecture: &str) -> bool {
+    format == "pe" && architecture == "i386"
+}
+
 fn is_arm64_macho(format: &str, architecture: &str) -> bool {
     format == "macho" && architecture == "aarch64"
 }
@@ -737,7 +745,10 @@ fn open(
         serde_json::from_slice(loaded.section(0)).context("function index header")?;
     ensure!(
         header.schema_version == FUNCTION_INDEX_SCHEMA_VERSION
-            && (header.profile == profile_for_format(&header.format)
+            && ((header.profile == profile_for_format(&header.format)
+                && !is_pe_i386(&header.format, &header.architecture))
+                || (is_pe_i386(&header.format, &header.architecture)
+                    && header.profile == PE_I386_FUNCTION_INDEX_PROFILE)
                 || (header.format == "elf"
                     && header.architecture == "x86_64"
                     && header.profile == ORBIS_FUNCTION_INDEX_PROFILE)
@@ -1693,7 +1704,19 @@ fn build_index(
             }
             Err(error) => warnings.push(format!("PE exports were not read: {error:#}")),
         }
-        match image.pe_import_index() {
+        // `pe_import_index` reads PE32+ images only; the 4-byte import
+        // address table of a PE32 i386 image is read here (profile v13), so
+        // its imports are named as an x64 image's are.
+        let pe32_imports = (image.info.architecture == "i386").then(|| {
+            image
+                .read_pe32_import_index()
+                .map_err(|error| format!("{error:#}"))
+        });
+        let imports = match &pe32_imports {
+            Some(read) => read.as_ref().map(Option::as_ref).map_err(String::as_str),
+            None => image.pe_import_index(),
+        };
+        match imports {
             Ok(Some(imports)) => {
                 for (slot, target) in imports {
                     let name = match (&target.name, target.ordinal) {
@@ -2113,6 +2136,8 @@ fn build_index(
         schema_version: FUNCTION_INDEX_SCHEMA_VERSION,
         profile: if image.info.format == "elf" && image.info.architecture == "aarch64" {
             AARCH64_ELF_FUNCTION_INDEX_PROFILE
+        } else if is_pe_i386(&image.info.format, &image.info.architecture) {
+            PE_I386_FUNCTION_INDEX_PROFILE
         } else if image.info.format == "elf"
             && crate::cell_decode::CellIsa::for_architecture(&image.info.architecture).is_some()
         {

@@ -63,7 +63,9 @@ fn dwarf_of_the_binary_is_loaded_and_applied() {
     let store = scratch.0.join("store");
     let elf = fixture("dwarf/c_gcc_dwarf4_O0.elf", &scratch.0.join("in"));
     let elf = elf.to_str().unwrap();
-    let plain = run(&store, &["decompile", elf, "process"]);
+    // The binary carries DWARF, which a decompile loads unless told not to.
+    let plain = run(&store, &["decompile", elf, "process", "--no-debug-info"]);
+    assert_eq!(plain["debug_info"]["state"], "disabled", "{plain}");
     let id = plain["binary_id"].as_str().unwrap().to_owned();
     let plain_text = plain["pseudocode"].as_str().unwrap().to_owned();
     assert!(
@@ -132,6 +134,96 @@ fn dwarf_of_the_binary_is_loaded_and_applied() {
     assert_eq!(removed["status"], "applied", "{removed}");
     let again = run(&store, &["decompile", &id, "process"]);
     assert_eq!(again["pseudocode"].as_str().unwrap(), plain_text);
+}
+
+#[test]
+fn embedded_dwarf_is_loaded_by_the_first_decompile() {
+    let scratch = fixtures::Scratch::new("types-dwarf-auto");
+    let store = scratch.0.join("store");
+    let elf = fixture("dwarf/locals_gcc_dwarf5_O0.elf", &scratch.0.join("in"));
+    let elf = elf.to_str().unwrap();
+
+    // No load call: the first decompile imports the binary's own DWARF.
+    let first = run(
+        &store,
+        &["decompile", elf, "check_serial", "--detail", "full"],
+    );
+    let id = first["binary_id"].as_str().unwrap().to_owned();
+    let block = &first["debug_info"];
+    assert_eq!(block["state"], "loaded", "{block}");
+    assert_eq!(block["format"], "dwarf", "{block}");
+    assert_eq!(block["import"]["match"]["result"], "same_file", "{block}");
+    assert_eq!(block["import"]["provenance"], "debug_info", "{block}");
+    assert!(block["source"].as_str().unwrap().starts_with("observed"));
+    let text = first["pseudocode"].as_str().unwrap();
+    assert!(
+        text.contains("int check_serial(const char *key, struct serial *result)"),
+        "{text}"
+    );
+    assert_eq!(first["types"]["applied"], true, "{first}");
+    assert_eq!(first["types"]["signature"]["source"], "debug_info");
+    // Locals at frame slots are named.
+    for local in ["checksum", "length", "parts"] {
+        assert!(
+            text.contains(local),
+            "{local} missing:
+{text}"
+        );
+    }
+    // The record of the file says where the facts came from.
+    let listed = run(&store, &["types", &id, "--kind", "debug_file", "--full"]);
+    let row = &listed["rows"][0]["value"];
+    assert_eq!(row["format"], "dwarf", "{listed}");
+    assert_eq!(row["match"]["result"], "same_file", "{listed}");
+
+    // Loaded once: the second decompile reads what was stored.
+    let second = run(&store, &["decompile", &id, "check_serial"]);
+    assert_eq!(second["debug_info"]["state"], "loaded", "{second}");
+    assert_eq!(second["debug_info"]["already_loaded"], true, "{second}");
+    assert_eq!(second["pseudocode"], first["pseudocode"]);
+
+    // Removed by the operator: not loaded again.
+    let sha256 = block["import"]["sha256"].as_str().unwrap();
+    let removed = run(&store, &["types-remove", &id, "--debug-file", sha256]);
+    assert_eq!(removed["status"], "applied", "{removed}");
+    let after = run(&store, &["decompile", &id, "check_serial"]);
+    assert_eq!(after["debug_info"]["state"], "removed", "{after}");
+    let after_text = after["pseudocode"].as_str().unwrap();
+    assert!(
+        !after_text.contains("struct serial *result"),
+        "{after_text}"
+    );
+
+    // Opted out on a fresh store: nothing is imported or shown.
+    let other = scratch.0.join("store-opt-out");
+    let skipped = run(
+        &other,
+        &["decompile", elf, "check_serial", "--no-debug-info"],
+    );
+    assert_eq!(skipped["debug_info"]["state"], "disabled", "{skipped}");
+    let skipped_text = skipped["pseudocode"].as_str().unwrap();
+    assert!(
+        skipped_text.contains("check_serial(uint64_t rdi"),
+        "{skipped_text}"
+    );
+    assert_eq!(skipped_text, after_text);
+    let listed = run(&other, &["types", &id, "--kind", "debug_file"]);
+    assert_eq!(listed["rows"].as_array().map(Vec::len), Some(0), "{listed}");
+}
+
+#[test]
+fn a_binary_without_debug_info_gets_no_debug_block() {
+    let scratch = fixtures::Scratch::new("types-dwarf-none");
+    let store = scratch.0.join("store");
+    let elf = fixture("dwarf/locals_gcc_O0_nodebug.elf", &scratch.0.join("in"));
+    let answer = run(
+        &store,
+        &["decompile", elf.to_str().unwrap(), "check_serial"],
+    );
+    assert!(answer.get("debug_info").is_none(), "{answer}");
+    let id = answer["binary_id"].as_str().unwrap();
+    let listed = run(&store, &["types", id, "--kind", "debug_file"]);
+    assert_eq!(listed["rows"].as_array().map(Vec::len), Some(0), "{listed}");
 }
 
 #[test]
@@ -236,4 +328,25 @@ fn a_pdb_is_matched_by_guid_and_age() {
     let main = run(&store, &["decompile", &id, "main"]);
     let text = main["pseudocode"].as_str().unwrap();
     assert!(text.contains("g_root.callback = "), "{text}");
+    // L2: find-function says where a name the index does not hold is, and
+    // it searches the data names debug info stored, not only functions.
+    let found = run(&store, &["find-function", &id, "helper"]);
+    assert_eq!(found["status"], "partial", "{found}");
+    assert_eq!(found["total"], 0, "{found}");
+    assert_eq!(found["annotated_matches"]["total"], 1, "{found}");
+    let helper_row = &found["annotated_matches"]["rows"][0];
+    assert_eq!(helper_row["name"], "helper", "{found}");
+    assert_eq!(helper_row["address"], "0x1400011c0", "{found}");
+    assert_eq!(helper_row["source"], "debug_info", "{found}");
+    let note = found["note"].as_str().unwrap_or_default();
+    assert!(note.contains("annotated_matches"), "{found}");
+    assert!(note.contains("not evidence"), "{found}");
+    let global = run(&store, &["find-function", &id, "g_counter"]);
+    assert_eq!(global["total"], 0, "{global}");
+    assert_eq!(global["annotated_matches"]["total"], 1, "{global}");
+    let global_row = &global["annotated_matches"]["rows"][0];
+    assert_eq!(global_row["name_kind"], "type.global", "{global}");
+    assert_eq!(global_row["name"], "g_counter", "{global}");
+    assert_eq!(global_row["address"], "0x140003000", "{global}");
+    assert_eq!(global_row["source"], "debug_info", "{global}");
 }

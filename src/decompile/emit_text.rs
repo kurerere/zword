@@ -407,6 +407,9 @@ struct Printer<'a> {
     fold_failed: bool,
     /// Types from known prototypes (`library_types`).
     types: Option<&'a super::library_types::Rendered<'a>>,
+    /// A typed pointer's byte step prints in its elements, or through
+    /// `char*` (`SemanticProfile::scales_typed_pointer_steps`).
+    scales_pointer_steps: bool,
     /// The readable-text layer (`readable_text`): implicit conversions,
     /// plain C idioms and stack buffers.
     readable_text: bool,
@@ -425,9 +428,17 @@ struct Printer<'a> {
     /// The readable-declarations layer (`readable_declarations`): why a
     /// function the summary has return a value is declared `void`.
     void_return: Option<super::readable_declarations::VoidReturn>,
+    /// The return-types layer's evidence (`return_uses`) that every caller
+    /// ignores the result: the text states that the return value is not
+    /// shown, as `docs/pseudocode-semantics.md` promises.
+    dropped_return: Option<&'a super::return_uses::UnreadResult>,
     /// The readable-declarations layer and a `void` definition: a tail
     /// call prints as `f(...); return;`, as C allows in a `void` function.
     void_tail_calls: bool,
+    /// Semantic row 83: the function is a register thunk, and its tail
+    /// call says that every register passes through
+    /// (`xmm_results::thunk_note`).
+    thunk_note: bool,
     /// What a return statement gives its value to (`Dest`).
     return_dest: Dest,
     /// Which named frame slots and globals the text printed.
@@ -447,6 +458,9 @@ struct Printer<'a> {
     pointer_ok: Option<ValueId>,
     /// The propagated-types layer (`PassSet::PROPAGATED_TYPES`).
     propagated_types: bool,
+    /// The use-types layer (`PassSet::USE_TYPES`): signed parameters, and
+    /// the exact types of the casts the text prints.
+    use_types: bool,
 }
 
 /// What a value is given to, for the readable-text layer's implicit
@@ -467,6 +481,27 @@ enum Dest {
     StructPointer(u16),
     /// Anything else: the value keeps its form.
     Other,
+}
+
+/// The use-types layer's spelling of a call-result variable the
+/// inferred-types layer declares `uintN_t`: the callee's documented unsigned
+/// result type of that width (`DWORD`), which C reads alike.
+fn narrow_result_type<'t>(
+    types: Option<&'t super::library_types::Rendered<'t>>,
+    decls: &super::inferred_types::Inferred,
+    var: VarIx,
+) -> Option<&'t str> {
+    let (spelling, bits) = types?.narrow_result_type(var)?;
+    (decls.var(var) == Some(super::inferred_types::Decl::Uint(bits))).then_some(spelling)
+}
+
+/// The address a global the inferred-types layer names stands for, so a
+/// saved global name reaches its declaration and its uses.
+fn place_entity(place: super::inferred_types::Place) -> Option<EntityRef> {
+    match place {
+        super::inferred_types::Place::Frame(_) => None,
+        super::inferred_types::Place::Global(address) => Some(EntityRef::Address { address }),
+    }
 }
 
 impl Printer<'_> {
@@ -696,7 +731,10 @@ impl Printer<'_> {
         self.named(var);
         if !std::mem::replace(&mut self.declared[var as usize], true) {
             self.declared_in[var as usize] = self.open_blocks.last().copied().unwrap_or(0);
-            let typed = self.types.and_then(|types| types.var_type(var));
+            let typed = self
+                .types
+                .and_then(|types| types.var_type(var))
+                .or_else(|| narrow_result_type(self.types, self.decls, var));
             let inferred = self.decls.var(var).map(|decl| self.decls.spelling(decl));
             let name = typed
                 .map(str::to_owned)
@@ -766,6 +804,58 @@ impl Printer<'_> {
                     .effects
                     .iter()
                     .any(|effect| matches!(effect, Effect::Call { .. } | Effect::AbiCall { .. }))
+            })
+    }
+
+    /// The use-types layer's structure return: the structure every return
+    /// of the function gives a pointer to, when each return shows a
+    /// variable the struct-types layer declares a pointer to it, or the
+    /// constant 0 (at least one a variable), and no exit leaves the
+    /// function another way (a tail call, an unrecovered jump).
+    fn struct_return(&self) -> Option<u16> {
+        if !self.use_types || !self.readable_text {
+            return None;
+        }
+        let function = self.function;
+        let mut found: Option<u16> = None;
+        for block in &function.blocks {
+            match &block.term {
+                Terminator::Return { values, .. } => {
+                    if emit::float_returned_lane(function, values).is_some() {
+                        return None;
+                    }
+                    let value = emit::returned(function, values)?;
+                    if self.bits(value) != 64 {
+                        return None;
+                    }
+                    if self.tree.var(value).is_none() && self.constant(value) == Some(0) {
+                        continue;
+                    }
+                    let index = self.struct_pointer(value)?;
+                    if found.is_some_and(|found| found != index) {
+                        return None;
+                    }
+                    found = Some(index);
+                }
+                Terminator::TailCall { .. } | Terminator::Unrecovered { .. } => return None,
+                Terminator::IndirectJump { targets, .. } if targets.is_empty() => return None,
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// The block's last instruction is x86 `int 0x2c` (`cd 2c`).
+    fn ends_in_int2c(&self, block: BlockId) -> bool {
+        let block = &self.function.blocks[block as usize];
+        block.insn_count > 0
+            && super::original_instruction(
+                self.ir,
+                self.function,
+                block.first_insn + block.insn_count - 1,
+            )
+            .is_some_and(|instruction| {
+                instruction.size == 2 && instruction.bytes.as_str() == "cd2c"
             })
     }
 
@@ -1108,6 +1198,28 @@ impl Printer<'_> {
         }
     }
 
+    /// The use-types layer: a function's address stored to a slot declared
+    /// `code_ptr_t` (`propagated_types`) prints as the function designator,
+    /// without the integer cast it takes as a value. Returns whether `id`
+    /// was printed.
+    fn code_designator(&mut self, line: &mut Line, id: ValueId) -> bool {
+        let value = self.function.value(id);
+        if self.tree.var(id).is_some() || !matches!(value.op, Op::Const(_)) {
+            return false;
+        }
+        let Some(shown) = self.calls.constants.get(id) else {
+            return false;
+        };
+        let Some(bare) = super::inferred_types::function_designator(&shown.text, value.bits) else {
+            return false;
+        };
+        let (kind, entity) = super::literals::token_of(shown);
+        let basis = value.basis.weakest(Basis::Assumed);
+        self.token_with(line, bare, kind, value.origin, basis, entity, None);
+        line.text.push_str(&shown.comment);
+        true
+    }
+
     /// A value given to `dest`, as `operation` (the value's own operation)
     /// or `operand` prints it. Under the readable-text layer, an unsigned
     /// extension to the destination's width loses its cast, since C
@@ -1162,7 +1274,8 @@ impl Printer<'_> {
                     .decls
                     .spelling(super::inferred_types::Decl::Struct(index));
                 self.cast(line, id, &spelling);
-                if operation {
+                if self.data_address_pointer(line, id, operation) {
+                } else if operation {
                     self.operation(line, id, UNARY);
                 } else {
                     self.operand(line, id, UNARY);
@@ -1171,6 +1284,9 @@ impl Printer<'_> {
             return;
         }
         if let Dest::TypedPointer(bits) = dest {
+            if self.data_address_pointer(line, id, operation) {
+                return;
+            }
             // A join or step of the pointer's group, a load of it, or 0 is
             // a pointer; anything else is converted to one.
             let pointer = if operation {
@@ -1217,8 +1333,14 @@ impl Printer<'_> {
         if self.readable_text && inline {
             let value = self.function.value(id);
             match (dest, &value.op) {
-                (Dest::Pointer, Op::Const(_)) => {
-                    if let Some(shown) = self.calls.constants.get(id)
+                (Dest::Pointer, Op::Const(_) | Op::Load { .. }) => {
+                    // A constant, or (the use-types layer) a load of an
+                    // import pointer slot.
+                    let shown = match value.op {
+                        Op::Const(_) => self.calls.constants.get(id),
+                        _ => self.calls.constants.slot_value(id),
+                    };
+                    if let Some(shown) = shown
                         && let Some(bare) = without_integer_cast(&shown.text, value.bits)
                     {
                         let (kind, entity) = super::literals::token_of(shown);
@@ -1384,6 +1506,114 @@ impl Printer<'_> {
         if continues { precedence } else { UNARY }
     }
 
+    /// A constant byte step on a pointer the text gives a declared type:
+    /// C scales pointer arithmetic by the element's size, so a whole number
+    /// of elements prints in elements, and any other step through a
+    /// `char*`, which C does not scale.
+    fn pointer_add(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        op: BinaryOp,
+        base: ValueId,
+        constant: ValueId,
+        count: u128,
+        element: u64,
+        min: u8,
+    ) {
+        let all = mask(self.bits(id));
+        let count_negative = count > all / 2;
+        let negative = count_negative != (op == BinaryOp::Subtract);
+        let magnitude = if count_negative {
+            all.wrapping_sub(count).wrapping_add(1) & all
+        } else {
+            count
+        };
+        let element = u128::from(element);
+        let whole = element != 0 && magnitude % element == 0;
+        let parens = ADD < min;
+        if parens {
+            line.text.push('(');
+        }
+        let value = self.function.value(id);
+        let symbol = if negative { "-" } else { "+" };
+        // The base is read as the pointer its type says, not converted to
+        // an integer by the inferred-types layer.
+        if whole {
+            self.pointer_ok = Some(base);
+            self.operand(line, base, ADD);
+        } else {
+            self.cast(line, id, "char*");
+            self.pointer_ok = Some(base);
+            self.operand(line, base, UNARY);
+        }
+        self.pointer_ok = None;
+        line.text.push(' ');
+        self.token(line, symbol, TokenKind::Operator, value.origin, value.basis);
+        line.text.push(' ');
+        let step = if whole {
+            magnitude / element
+        } else {
+            magnitude
+        };
+        let constant_value = self.function.value(constant);
+        self.token(
+            line,
+            &literal(step),
+            TokenKind::Literal,
+            constant_value.origin,
+            constant_value.basis,
+        );
+        if parens {
+            line.text.push(')');
+        }
+    }
+
+    /// The byte size of the element `id` points at, when the text gives
+    /// it a pointer type the library-types layer declares: a variable of
+    /// the tree, or a parameter read directly by its register name.
+    fn typed_element(&self, id: ValueId) -> Option<u64> {
+        if !self.scales_pointer_steps {
+            return None;
+        }
+        let types = self.types?;
+        if let Some(var) = self.tree.var(id) {
+            return types.var_element_bytes(var);
+        }
+        match self.function.value(id).op {
+            Op::LiveIn(var) => types.param_element_bytes(var),
+            _ => None,
+        }
+    }
+
+    /// Whether `id` prints as a typed pointer stepped in its elements
+    /// (`p + 1` for four bytes of a `uint32_t *p`, see `pointer_add`): an
+    /// expression whose value C treats as that pointer, so arithmetic on
+    /// it is scaled again.
+    fn element_step(&self, id: ValueId) -> bool {
+        if !self.is_inline(id) {
+            return false;
+        }
+        let &Op::Bin(BinaryOp::Add | BinaryOp::Subtract, base, step) = &self.function.value(id).op
+        else {
+            return false;
+        };
+        let Some(element) = self.typed_element(base) else {
+            return false;
+        };
+        let Some(count) = self.constant(step) else {
+            return false;
+        };
+        let all = mask(self.bits(id));
+        let magnitude = if count > all / 2 {
+            all.wrapping_sub(count).wrapping_add(1) & all
+        } else {
+            count
+        };
+        let element = u128::from(element);
+        element != 0 && magnitude % element == 0
+    }
+
     fn binary(
         &mut self,
         line: &mut Line,
@@ -1395,7 +1625,99 @@ impl Printer<'_> {
     ) {
         let bits = self.bits(id);
         let count = self.constant(b);
+        // Byte arithmetic on a typed pointer's element step (`p + 1`): C
+        // would scale the other operand by the element size, so the step is
+        // taken through a `char*`, which C does not scale:
+        // `(char*)(p + 1) + i` adds the bytes the IR adds.
+        if matches!(op, BinaryOp::Add | BinaryOp::Subtract) && self.element_step(a) {
+            let parens = ADD < min;
+            if parens {
+                line.text.push('(');
+            }
+            self.cast(line, id, "char*");
+            self.pointer_ok = Some(a);
+            self.operand(line, a, UNARY);
+            self.pointer_ok = None;
+            let symbol = if op == BinaryOp::Add { '+' } else { '-' };
+            let _ = write!(line.text, " {symbol} ");
+            self.operand(line, b, MULTIPLY);
+            if parens {
+                line.text.push(')');
+            }
+            return;
+        }
+        if op == BinaryOp::Add && self.element_step(b) {
+            let parens = ADD < min;
+            if parens {
+                line.text.push('(');
+            }
+            self.operand(line, a, ADD);
+            let _ = write!(line.text, " + ");
+            self.cast(line, id, "char*");
+            self.pointer_ok = Some(b);
+            self.operand(line, b, UNARY);
+            self.pointer_ok = None;
+            if parens {
+                line.text.push(')');
+            }
+            return;
+        }
         let x86_count = count.map(|count| count & if bits == 64 { 63 } else { 31 });
+        // A declared pointer type scales C's arithmetic: the IR adds bytes,
+        // so a constant step prints in elements (`out + 1` for four bytes
+        // of a `uint32_t *`). A step that is no whole number of elements is
+        // taken through a `char*`, which C does not scale. A step that is
+        // not a constant is byte arithmetic too, and a pointer-typed step
+        // operand is an address.
+        if matches!(op, BinaryOp::Add | BinaryOp::Subtract)
+            && let Some(element) = self.typed_element(a)
+        {
+            if let Some(count) = count {
+                self.pointer_add(line, id, op, a, b, count, element, min);
+                return;
+            }
+            let parens = ADD < min;
+            if parens {
+                line.text.push('(');
+            }
+            self.cast(line, id, "char*");
+            self.pointer_ok = Some(a);
+            self.operand(line, a, UNARY);
+            self.pointer_ok = None;
+            let symbol = if op == BinaryOp::Add { '+' } else { '-' };
+            let _ = write!(line.text, " {symbol} ");
+            if self.typed_element(b).is_some() {
+                self.cast(line, id, "uintptr_t");
+                self.pointer_ok = Some(b);
+                self.operand(line, b, UNARY);
+                self.pointer_ok = None;
+            } else {
+                self.operand(line, b, MULTIPLY);
+            }
+            if parens {
+                line.text.push(')');
+            }
+            return;
+        }
+        // The same byte arithmetic with the declared pointer on the right:
+        // C would scale the integer by the element size, so the pointer is
+        // cast to `char*`.
+        if op == BinaryOp::Add && self.typed_element(b).is_some() {
+            let parens = ADD < min;
+            if parens {
+                line.text.push('(');
+            }
+            self.operand(line, a, ADD);
+            let _ = write!(line.text, " + ");
+            self.cast(line, id, "char*");
+            self.pointer_ok = Some(b);
+            self.operand(line, b, UNARY);
+            self.pointer_ok = None;
+            if parens {
+                line.text.push(')');
+            }
+            return;
+        }
         // The operator C gives the exact result for, with its precedence
         // and the least precedence of each operand.
         let form: Option<(&str, u8, u8, u8)> = match op {
@@ -1440,7 +1762,13 @@ impl Printer<'_> {
             }
             self.cast(line, id, &type_name(bits));
             line.text.push('(');
-            self.cast(line, id, &format!("int{bits}_t"));
+            // The use-types layer: a value already of the signed type is
+            // shifted as it is.
+            if self.use_types && self.signed_already(a, bits) {
+                self.cite(line, id);
+            } else {
+                self.cast(line, id, &format!("int{bits}_t"));
+            }
             self.signed_operand(line, a, bits);
             let _ = write!(line.text, " >> {count})");
             if parens {
@@ -1468,11 +1796,15 @@ impl Printer<'_> {
                 line.text.push('(');
             }
             // The cast makes the shifted operand unsigned of the width,
-            // whatever type the text gives it.
-            self.cast(line, id, &type_name(bits));
-            self.operand(line, a, UNARY);
+            // whatever type the text gives it. The use-types layer spells a
+            // 64-bit literal unsigned by its suffix (`1ull`).
+            if !self.unsigned_literal(line, a, bits) {
+                self.cast(line, id, &type_name(bits));
+                self.operand(line, a, UNARY);
+            }
             let _ = write!(line.text, " {symbol} (");
-            self.operand(line, b, AND + 1);
+            let count = self.masked_count(line, b);
+            self.operand(line, count, AND + 1);
             let _ = write!(line.text, " & {:#x}))", bits - 1);
             if !parens {
                 line.text.pop();
@@ -1651,7 +1983,15 @@ impl Printer<'_> {
             if equality && null(b) {
                 self.pointer_ok = Some(a);
             }
-            self.compared(line, a, ADD);
+            // The use-types layer: a cut printed as a signed integer of the
+            // compared width (a parameter declared `int32_t`) compared for
+            // equality: C converts both sides to one type of that width, so
+            // they are equal exactly when their bits are.
+            if equality && self.signed_cut(a, bits) {
+                self.print_low(line, a, bits, ADD, false);
+            } else {
+                self.compared(line, a, ADD);
+            }
             self.pointer_ok = None;
             line.text.push(' ');
             self.token(line, symbol, TokenKind::Operator, value.origin, value.basis);
@@ -1659,7 +1999,11 @@ impl Printer<'_> {
             if equality && null(a) {
                 self.pointer_ok = Some(b);
             }
-            self.compared(line, b, ADD);
+            if equality && self.signed_cut(b, bits) {
+                self.print_low(line, b, bits, ADD, false);
+            } else {
+                self.compared(line, b, ADD);
+            }
             self.pointer_ok = None;
         } else {
             self.infix(line, id, symbol, (a, ADD), (b, ADD));
@@ -1675,6 +2019,20 @@ impl Printer<'_> {
         let function = self.function;
         let value = function.value(id);
         let bits = value.bits;
+        // The use-types layer: a load of a pointer slot the loader binds
+        // to an import is the import's address (`Constants::slot_value`);
+        // the address of an access, like a data symbol's, takes no cast.
+        if let Some(shown) = self.calls.constants.slot_value(id) {
+            let text = match without_integer_cast(&shown.text, bits) {
+                Some(bare) if self.pointer_ok == Some(id) => bare,
+                _ => shown.text.as_str(),
+            };
+            let (kind, entity) = super::literals::token_of(shown);
+            let basis = value.basis.weakest(Basis::Assumed);
+            self.token_with(line, text, kind, value.origin, basis, entity, None);
+            line.text.push_str(&shown.comment);
+            return;
+        }
         if self.inferred() && self.pointer_step(line, id, min) {
             return;
         }
@@ -1682,9 +2040,17 @@ impl Printer<'_> {
         if self.inferred()
             && let Some((index, named)) = self.decls.taken_slot(id)
         {
-            let name = format!("&{}", named.name());
+            // The use-types layer: an address inside a frame object is
+            // the address of the field that starts there.
+            let name = match self.decls.inner_fields.get(&id) {
+                Some(field) => format!("&{}.{}", named.name(), field.name()),
+                None => format!("&{}", named.name()),
+            };
             self.token(line, &name, TokenKind::Local, value.origin, value.basis);
             self.named_used[index] = true;
+            return;
+        }
+        if self.folded_operation(line, id, min) {
             return;
         }
         if self.readable_text && self.readable_operation(line, id, min) {
@@ -1941,6 +2307,7 @@ impl Printer<'_> {
                     self.dereference(line, inner, bits, addr);
                 } else if let Some(divide) = emit::mips_division(function, id) {
                     self.mips_division(line, id, &divide);
+                } else if self.repeated_constant(line, id) {
                 } else {
                     let text = match function.intrinsics.get(*name as usize) {
                         Some(IntrinsicDef::Value {
@@ -2104,12 +2471,14 @@ impl Printer<'_> {
         {
             let computed = self.function.value(address);
             let base = self.decls.global_arrays[array].0;
-            self.token(
+            self.token_with(
                 line,
-                &format!("g_{base:x}"),
+                &self.decls.array_name(base),
                 TokenKind::Global,
                 computed.origin,
                 computed.basis,
+                Some(EntityRef::Address { address: base }),
+                None,
             );
             if let Op::Bin(_, a, b) = computed.op {
                 // The constant and the scaling C makes by itself.
@@ -2122,19 +2491,123 @@ impl Printer<'_> {
             self.arrays_used[array] = true;
             return;
         }
+        // The use-types layer: a store of 0 to several fields or objects
+        // of the frame is a store of 0 to each
+        // (`inferred_types/frame.rs`): `local_110 = local_10c`, before
+        // the ` = 0` of the store.
+        if self.inferred()
+            && !self.decls.zero_stores.is_empty()
+            && let Some(targets) = self.decls.zero_stores.get(&id).cloned()
+        {
+            self.cite(line, address);
+            for (position, (index, field)) in targets.into_iter().enumerate() {
+                let Some(named) = self.decls.named.get(index).copied() else {
+                    continue;
+                };
+                if position > 0 {
+                    line.text.push_str(" = ");
+                }
+                self.token_with(
+                    line,
+                    &named.name(),
+                    TokenKind::Local,
+                    value.origin,
+                    value.basis,
+                    place_entity(named.place),
+                    None,
+                );
+                if let Some(field) = field {
+                    line.text.push('.');
+                    self.token(
+                        line,
+                        &field.name(),
+                        TokenKind::Field,
+                        value.origin,
+                        Basis::Assumed,
+                    );
+                }
+                self.named_used[index] = true;
+            }
+            return;
+        }
+        // The use-types layer: a field of a frame object
+        // (`inferred_types/frame.rs`), `local_48.field_8`; a load of
+        // fewer bits is the field's low bits, and one kept in a typed
+        // pointer is converted to it.
+        if self.inferred()
+            && !self.decls.object_at.is_empty()
+            && let Some((index, field, low)) = self.decls.object_field(address, bits)
+            && let Some(named) = self.decls.named.get(index)
+        {
+            match self.decls.pointer_loads.get(&id) {
+                Some(&width) => self.cast(line, id, &format!("uint{width}_t *")),
+                None if low => self.cast(line, id, &type_name(bits)),
+                None => {}
+            }
+            self.cite(line, address);
+            self.token_with(
+                line,
+                &named.name(),
+                TokenKind::Local,
+                value.origin,
+                value.basis,
+                place_entity(named.place),
+                None,
+            );
+            line.text.push('.');
+            self.token(
+                line,
+                &field.name(),
+                TokenKind::Field,
+                value.origin,
+                Basis::Assumed,
+            );
+            self.named_used[index] = true;
+            return;
+        }
+        // The use-types layer: a reload of a spilled entry value is the
+        // entry value.
+        if self.inferred()
+            && let Some(&entry) = self.decls.forwarded.get(&id)
+        {
+            self.cite(line, id);
+            self.leaf(line, entry);
+            return;
+        }
+        // The use-types layer: the low bits of a wider frame slot.
+        if self.inferred()
+            && !self.decls.pointer_loads.contains_key(&id)
+            && let Some(&index) = self.decls.narrow_at.get(&(address, bits))
+            && let Some(named) = self.decls.named.get(index)
+        {
+            self.cast(line, id, &type_name(bits));
+            self.cite(line, address);
+            self.token_with(
+                line,
+                &named.name(),
+                TokenKind::Local,
+                value.origin,
+                value.basis,
+                place_entity(named.place),
+                None,
+            );
+            self.named_used[index] = true;
+            return;
+        }
         // A frame slot or a global the inferred-types layer names.
         if self.inferred()
             && (!self.decls.pointer_loads.contains_key(&id)
                 || self.decls.named_pointers.contains(&id))
             && let Some((index, named)) = self.decls.named_access(address, bits)
         {
-            let name = named.name();
+            let name = self.decls.named_name(named);
             let kind = match named.place {
                 super::inferred_types::Place::Frame(_) => TokenKind::Local,
                 super::inferred_types::Place::Global(_) => TokenKind::Global,
             };
+            let entity = place_entity(named.place);
             self.cite(line, address);
-            self.token(line, &name, kind, value.origin, value.basis);
+            self.token_with(line, &name, kind, value.origin, value.basis, entity, None);
             self.named_used[index] = true;
             return;
         }
@@ -2163,9 +2636,11 @@ impl Printer<'_> {
                 .types
                 .and_then(|types| types.buffer(address))
                 .is_some_and(|(_, offset)| offset == 0);
+        // An import's address (`Constants::slot_value`) is one token.
         let simple = self.tree.var(address).is_some()
             || self.function.value(address).op.is_leaf()
-            || buffer_start;
+            || buffer_start
+            || self.calls.constants.slot_value(address).is_some();
         // A typed pointer is an address as it is (`inferred_types`).
         self.pointer_ok = Some(address);
         if let Some(shown) = self.calls.constants.place(address) {
@@ -2615,7 +3090,7 @@ impl Printer<'_> {
         // own exception flags to: when nothing reads the updated flags, the
         // old ones reach nothing the text shows, and they are not printed.
         let status_only = |var: super::hir::VarId| {
-            matches!(function.var_name(var).as_str(), "fpsr" | "mxcsr_status")
+            (function.var_is(var, "fpsr") || function.var_is(var, "mxcsr_status"))
                 && writes.contains(&var)
                 && !results.iter().any(|&(bind, _)| {
                     matches!(function.value(bind).op,
@@ -3109,7 +3584,13 @@ impl Printer<'_> {
                     } else {
                         Dest::Other
                     };
-                    self.give(&mut line, *v, dest, TERNARY, false);
+                    // The use-types layer: a function's address given to a
+                    // code-pointer slot is the function designator.
+                    let code =
+                        named_type.is_some_and(|ty| ty == super::inferred_types::CODE_POINTER_TYPE);
+                    if !(code && self.code_designator(&mut line, *v)) {
+                        self.give(&mut line, *v, dest, TERNARY, false);
+                    }
                 } else {
                     let name = format!("__store{bits}");
                     self.call_like(&mut line, id, &name, &[*addr, *v]);
@@ -3508,10 +3989,13 @@ impl Printer<'_> {
                 if let Some(value) = emit::returned(function, values)
                     && let Some(lane) = emit::float_returned_lane(function, values)
                 {
-                    // XMM0's value, under the type its writer's width gives.
+                    // The floating-point register's value, under the type
+                    // its writer's width gives.
+                    let register =
+                        emit::float_returned_register(function, values).unwrap_or_default();
                     line.text
                         .push_str(if target.is_some() { ", " } else { " " });
-                    self.float_label(line, lane, "xmm0", origin, None);
+                    self.float_label(line, lane, &register, origin, None);
                     self.float_operand(line, value, lane, TOP);
                 } else if let Some(value) = emit::returned(function, values) {
                     line.text
@@ -3598,7 +4082,11 @@ impl Printer<'_> {
                     line.text.push_str("; ");
                     self.token(line, "return", TokenKind::Keyword, origin, Basis::Assumed);
                 }
-                line.text.push_str("; /* tail call */");
+                line.text.push_str(if self.thunk_note {
+                    "; /* tail call: thunk; every register, floating-point included, passes through unchanged */"
+                } else {
+                    "; /* tail call */"
+                });
             }
             Terminator::IndirectJump {
                 target, targets, ..
@@ -3639,6 +4127,18 @@ impl Printer<'_> {
                 let text = format!("__continue_in_parent(0x{target:x})");
                 self.token(line, &text, TokenKind::Keyword, origin, Basis::Derived);
                 line.text.push(';');
+                self.notes(line, condense::NoteHost::Exit(block));
+            }
+            // The use-types layer: `int 0x2c`, Windows' assertion trap,
+            // under the name of the MSVC intrinsic that emits it. What runs
+            // after it is still not recovered, and the replay stops there.
+            Terminator::Unrecovered {
+                target: None,
+                targets,
+                ..
+            } if targets.is_empty() && self.use_types && self.ends_in_int2c(block) => {
+                self.token(line, "__int2c", TokenKind::Unknown, origin, Basis::Unknown);
+                line.text.push_str("();");
                 self.notes(line, condense::NoteHost::Exit(block));
             }
             Terminator::Unrecovered {
@@ -3801,7 +4301,8 @@ impl Printer<'_> {
     }
 
     /// Whether two arms print the same statements, so that one `if` can
-    /// stand for both.
+    /// stand for both. Under the use-types layer an arm may hold `if`s,
+    /// the same tests of the same blocks with the same arms (`same_nodes`).
     fn same_arm(&self, a: &[Node], b: &[Node]) -> bool {
         let (a, b) = (self.shown(a), self.shown(b));
         a.len() == b.len()
@@ -3822,6 +4323,9 @@ impl Printer<'_> {
                     Node::Stmt(Stmt::Effect { value: x, .. }),
                     Node::Stmt(Stmt::Effect { value: y, .. }),
                 ) => x == y,
+                (Node::If { .. }, Node::If { .. }) if self.use_types => {
+                    self.same_nodes(std::slice::from_ref(x), std::slice::from_ref(y))
+                }
                 _ => false,
             })
     }
@@ -4255,6 +4759,12 @@ impl Printer<'_> {
     fn orphan(&mut self, nodes: &[Node]) {
         for node in nodes {
             match node {
+                // The arms of an `if` of an arm printed once for two tests
+                // (`same_arm`, use-types layer) run on no line either.
+                Node::If { then_, else_, .. } if self.use_types => {
+                    self.orphan(then_);
+                    self.orphan(else_);
+                }
                 Node::Stmt(Stmt::MemJoin { .. }) => self.orphan_joins += 1,
                 Node::Stmt(Stmt::HiddenSave { .. }) => self.orphans += 1,
                 Node::Stmt(statement) if self.silent(statement) => self.orphans += 1,
@@ -4794,6 +5304,9 @@ impl Printer<'_> {
             .calls
             .calls
             .iter()
+            // The stack probe is called under its own contract, read from
+            // its code, not under the convention.
+            .filter(|call| !call.stack_probe)
             .filter(|call| {
                 if self.qualified_abi_header {
                     call.assumption.is_some()
@@ -4915,10 +5428,15 @@ impl Printer<'_> {
             ));
         }
         if self.condensed.quiet_canary_stores > 0 {
-            parts.push(
-                "the stack canary at fs:0x28 is intact: its copy in the frame and its checks are not shown"
-                    .to_owned(),
-            );
+            // The use-types layer: Darwin's guard is a variable of libSystem.
+            let guard = if self.condensed.quiet_darwin_canary {
+                "__stack_chk_guard"
+            } else {
+                "at fs:0x28"
+            };
+            parts.push(format!(
+                "the stack canary {guard} is intact: its copy in the frame and its checks are not shown"
+            ));
         }
         let quiet = self.condensed.quiet_checks;
         if quiet > 0 {
@@ -4931,6 +5449,13 @@ impl Printer<'_> {
                     stores => format!(" and {stores} stores"),
                 }
             ));
+        }
+        match self.condensed.quiet_probes.as_slice() {
+            [] => {}
+            [size] => parts.push(format!(
+                "the stack probe of the 0x{size:x}-byte frame not shown"
+            )),
+            probes => parts.push(format!("{} stack probes not shown", probes.len())),
         }
         if function
             .assumptions
@@ -4950,6 +5475,18 @@ impl Printer<'_> {
             parts.push(format!(
                 "saves of {} not shown",
                 self.tree.hidden_saves.join(", ")
+            ));
+        }
+        // The return-types layer dropped the function's result because every
+        // caller in the image ignores it: the text says the value is not
+        // shown, with the evidence, as `docs/pseudocode-semantics.md`
+        // promises. It joins the `// assumes:` line, which the function
+        // would otherwise not have, rather than taking a line of its own.
+        if let Some(unread) = self.dropped_return {
+            let sites = unread.calls.len();
+            parts.push(format!(
+                "the return value is not shown: every call in the image ({sites} site{}) overwrites the result registers before reading them",
+                plural(sites)
             ));
         }
         if !parts.is_empty() {
@@ -5013,11 +5550,25 @@ impl Printer<'_> {
             "uint64_t"
         };
         let typed_return = self.types.and_then(|types| types.return_type());
+        // The use-types layer: a function whose every return gives one
+        // structure pointer variable (or 0) returns that pointer type.
+        let struct_return = if typed_return.is_none() && scalar_type == "uint64_t" {
+            self.struct_return()
+        } else {
+            None
+        };
+        let struct_spelling = struct_return.map(|index| {
+            self.decls
+                .spelling(super::inferred_types::Decl::Struct(index))
+        });
         let returns = match self.summary.returns {
             // The readable-declarations layer: every exit leaves no value
             // or what a `void` callee left.
             _ if self.void_return.is_some() => "void",
-            Returns::Value | Returns::Sometimes => typed_return.as_deref().unwrap_or(scalar_type),
+            Returns::Value | Returns::Sometimes => typed_return
+                .as_deref()
+                .or(struct_spelling.as_deref())
+                .unwrap_or(scalar_type),
             Returns::Nothing | Returns::NoReturn => "void",
         };
         // Returns that show XMM0: the function returns its lane when every
@@ -5049,7 +5600,14 @@ impl Printer<'_> {
                 } else {
                     FloatLane::Register
                 };
-                self.float_label(&mut line, lane, "xmm0", EMPTY_ORIGIN, None);
+                // The convention's own return register: `xmm0` for the
+                // Microsoft x64 and System V AMD64 rows, `v0` for AAPCS64.
+                let register = self
+                    .summary
+                    .convention
+                    .and_then(super::xmm_results::FloatConvention::of)
+                    .map_or("xmm0", |convention| convention.return_register());
+                self.float_label(&mut line, lane, register, EMPTY_ORIGIN, None);
                 match lane {
                     FloatLane::Float => "uint32_t",
                     FloatLane::Double => "uint64_t",
@@ -5061,6 +5619,10 @@ impl Printer<'_> {
                 // readable-text layer's implicit conversions.
                 self.return_dest = if !self.readable_text || returns == "void" {
                     Dest::Other
+                } else if let Some(index) = struct_return
+                    && struct_spelling.as_deref() == Some(returns)
+                {
+                    Dest::StructPointer(index)
                 } else if typed_return.as_deref() == Some(returns) {
                     if returns.ends_with('*') {
                         Dest::Pointer
@@ -5111,9 +5673,8 @@ impl Printer<'_> {
             }
             // A parameter in an XMM register is the whole register, as
             // the text reads it; a library type never replaces that.
-            let float = self.summary.convention == Some(crate::ir::CallConvention::MicrosoftX64)
-                && matches!(param.place, ParamPlace::Register(_))
-                && super::xmm_results::argument_register(&param.name).is_some();
+            let float = matches!(param.place, ParamPlace::Register(_))
+                && float_parameter(self.summary.convention, &param.name);
             let (typed, renamed) = match (self.types, param.place) {
                 (Some(types), ParamPlace::Register(var)) if !float => {
                     (types.param_type(var), types.param_name(var))
@@ -5159,6 +5720,21 @@ impl Printer<'_> {
         self.header_end = self.lines.len();
     }
 
+    /// The use-types layer: a global or array named by its data symbol
+    /// keeps the symbol's address in a comment after its declared name, as
+    /// a constant the literals layer prints does after each use.
+    fn symbol_comment(&self, line: &mut Line, name: &str, entity: Option<EntityRef>) {
+        if let Some(EntityRef::Address { address }) = entity
+            && self
+                .decls
+                .symbols
+                .get(&address)
+                .is_some_and(|symbol| symbol == name)
+        {
+            line.text.push_str(&format!(" /* {address:#x} */"));
+        }
+    }
+
     /// The declarations after the header: the variables that are assigned
     /// on several paths or named outside the block of their assignment,
     /// unless the function's own block declared them where it first
@@ -5174,6 +5750,7 @@ impl Printer<'_> {
         let typed = |var: usize| -> Option<String> {
             types
                 .and_then(|types| types.var_type(var as VarIx))
+                .or_else(|| narrow_result_type(types, decls, var as VarIx))
                 .map(str::to_owned)
                 .or_else(|| match decls.var(var as VarIx) {
                     Some(
@@ -5214,8 +5791,9 @@ impl Printer<'_> {
         // The frame slots and globals the inferred-types layer names, by
         // width: `uint64_t local_28, local_30;`, `extern uint32_t g_6b094;`.
         for global in [false, true] {
-            for bits in [8u16, 16, 32, 64] {
-                let names: Vec<String> = self
+            // 128 bits: a spilled vector register (the use-types layer).
+            for bits in [8u16, 16, 32, 64, 128] {
+                let names: Vec<(String, Option<EntityRef>)> = self
                     .decls
                     .named
                     .iter()
@@ -5227,7 +5805,7 @@ impl Printer<'_> {
                             && matches!(named.place, super::inferred_types::Place::Global(_))
                                 == global
                     })
-                    .map(|(_, named)| named.name())
+                    .map(|(_, named)| (self.decls.named_name(named), place_entity(named.place)))
                     .collect();
                 if names.is_empty() {
                     continue;
@@ -5237,14 +5815,16 @@ impl Printer<'_> {
                     line.text.push_str("extern ");
                 }
                 line.text.push_str(&type_name(bits));
-                for (index, name) in names.iter().enumerate() {
+                for (index, (name, entity)) in names.iter().enumerate() {
                     line.text.push_str(if index == 0 { " " } else { ", " });
                     let kind = if global {
                         TokenKind::Global
                     } else {
                         TokenKind::Local
                     };
-                    self.token(&mut line, name, kind, EMPTY_ORIGIN, Basis::Assumed);
+                    let (origin, basis) = (EMPTY_ORIGIN, Basis::Assumed);
+                    self.token_with(&mut line, name, kind, origin, basis, *entity, None);
+                    self.symbol_comment(&mut line, name, *entity);
                 }
                 line.text.push(';');
                 lines.push(line);
@@ -5260,21 +5840,26 @@ impl Printer<'_> {
             line.text.push_str("extern ");
             line.text.push_str(&type_name(bits));
             line.text.push(' ');
-            self.token(
+            let name = self.decls.array_name(base);
+            self.token_with(
                 &mut line,
-                &format!("g_{base:x}"),
+                &name,
                 TokenKind::Global,
                 EMPTY_ORIGIN,
                 Basis::Assumed,
+                Some(EntityRef::Address { address: base }),
+                None,
             );
-            line.text.push_str("[];");
+            line.text.push_str("[]");
+            self.symbol_comment(&mut line, &name, Some(EntityRef::Address { address: base }));
+            line.text.push(';');
             lines.push(line);
         }
         // The propagated-types layer: the slots and globals of a library
         // type or `const char *`, by type; a pointer spelled with `*` on a
         // line of its own (`T *a, b` would not make `b` a pointer).
         for global in [false, true] {
-            let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
+            let mut groups: Vec<(&str, Vec<(String, Option<EntityRef>)>)> = Vec::new();
             for (index, named) in self.decls.named.iter().enumerate() {
                 let Some(ty) = self.decls.named_types.get(&index) else {
                     continue;
@@ -5288,8 +5873,13 @@ impl Printer<'_> {
                     .iter_mut()
                     .find(|(known, _)| *known == ty.as_str() && !ty.ends_with('*'))
                 {
-                    Some((_, names)) => names.push(named.name()),
-                    None => groups.push((ty.as_str(), vec![named.name()])),
+                    Some((_, names)) => {
+                        names.push((self.decls.named_name(named), place_entity(named.place)))
+                    }
+                    None => groups.push((
+                        ty.as_str(),
+                        vec![(self.decls.named_name(named), place_entity(named.place))],
+                    )),
                 }
             }
             for (ty, names) in groups {
@@ -5303,13 +5893,15 @@ impl Printer<'_> {
                 } else {
                     TokenKind::Local
                 };
-                for (index, name) in names.iter().enumerate() {
+                for (index, (name, entity)) in names.iter().enumerate() {
                     if index > 0 {
                         line.text.push_str(", ");
                     } else if !ty.ends_with('*') {
                         line.text.push(' ');
                     }
-                    self.token(&mut line, name, kind, EMPTY_ORIGIN, Basis::Assumed);
+                    let (origin, basis) = (EMPTY_ORIGIN, Basis::Assumed);
+                    self.token_with(&mut line, name, kind, origin, basis, *entity, None);
+                    self.symbol_comment(&mut line, name, *entity);
                 }
                 line.text.push(';');
                 lines.push(line);
@@ -5526,6 +6118,15 @@ pub(crate) fn case_labels(values: &[u64]) -> String {
     labels.join(" ")
 }
 
+/// Whether `name` is an argument register of `convention` the text shows as
+/// a floating-point value (semantic rows 74 and 83).
+fn float_parameter(convention: Option<crate::ir::CallConvention>, name: &str) -> bool {
+    convention
+        .and_then(super::xmm_results::FloatConvention::of)
+        .and_then(|convention| super::xmm_results::argument_register(convention, name))
+        .is_some()
+}
+
 /// Where a register stands among Go's further integer result registers
 /// (`ssa_build::go_further_result_registers`), on either architecture.
 fn go_result_position(register: &str) -> usize {
@@ -5656,6 +6257,7 @@ fn emit_with(
         profile.is_readable(),
         profile.has_readable_structure(),
         profile.has_readable_declarations(),
+        profile.has_use_types(),
     )?;
     let void_return = types
         .filter(|_| profile.has_readable_declarations())
@@ -5664,6 +6266,11 @@ fn emit_with(
         });
     let void_tail_calls = profile.has_readable_declarations()
         && (void_return.is_some() || matches!(summary.returns, Returns::Nothing));
+    // The return-types layer dropped the function's result because every
+    // caller in the image overwrites it: the text says so.
+    let dropped_return = types
+        .filter(|_| profile.has_return_types())
+        .and_then(|types| types.void_exits().unread.as_ref());
     let mut coverage = Coverage {
         blocks: ir.blocks.len(),
         recorded_instructions: ir.blocks.iter().map(|block| block.instructions.len()).sum(),
@@ -5679,8 +6286,18 @@ fn emit_with(
             LiftStatus::Opaque => coverage.rendered_opaque += 1,
         }
     }
-    let condensed = condense::plan(function, calls, &tree, summary.convention);
-    let rendered = types.map(|types| types.for_tree(function, &tree));
+    let condensed = condense::plan(
+        function,
+        calls,
+        &tree,
+        summary.convention,
+        profile.has_use_types(),
+    );
+    let rendered = types.map(|types| {
+        types.for_tree(function, calls, &tree, &|id: ValueId| {
+            condensed.fold.get(id as usize).copied().unwrap_or(false)
+        })
+    });
     let in_buffer = |value| {
         rendered
             .as_ref()
@@ -5690,6 +6307,28 @@ fn emit_with(
         rendered
             .as_ref()
             .and_then(|rendered| rendered.stack_slot_bits(offset))
+    };
+    // The use-types layer: a taken frame slot of an unsigned library type
+    // is declared with it.
+    let slot_type = |offset| {
+        rendered
+            .as_ref()
+            .filter(|_| profile.has_use_types())
+            .and_then(|rendered| rendered.stack_slot_unsigned_type(offset))
+    };
+    // The use-types layer: the aggregate a prototype's structure pointer
+    // says a frame address points to.
+    let aggregate = |offset| {
+        rendered
+            .as_ref()
+            .filter(|_| profile.has_use_types())
+            .and_then(|rendered| rendered.stack_aggregate_bytes(offset))
+    };
+    // An entry value no library type or parameter name replaces.
+    let plain_entry = |register| {
+        rendered.as_ref().is_none_or(|rendered| {
+            rendered.param_type(register).is_none() && rendered.param_name(register).is_none()
+        })
     };
     let folded = |id: ValueId| condensed.fold.get(id as usize).copied().unwrap_or(false);
     let var_type = |var| {
@@ -5712,6 +6351,11 @@ fn emit_with(
             .as_ref()
             .is_some_and(|rendered| rendered.integer_argument(value))
     };
+    let argument_type = |value, bytes| {
+        rendered
+            .as_ref()
+            .and_then(|rendered| rendered.argument_type(value, bytes).map(str::to_owned))
+    };
     let decls = if profile.has_readable_text() && profile.has_inferred_types() {
         super::inferred_types::infer(
             function,
@@ -5727,8 +6371,7 @@ fn emit_with(
             |register| {
                 let header = summary.params.iter().any(|param| {
                     param.place == ParamPlace::Register(register)
-                        && !(summary.convention == Some(crate::ir::CallConvention::MicrosoftX64)
-                            && super::xmm_results::argument_register(&param.name).is_some())
+                        && !float_parameter(summary.convention, &param.name)
                 });
                 !header
                     || rendered.as_ref().is_some_and(|rendered| {
@@ -5746,6 +6389,10 @@ fn emit_with(
                     .map(|rendered| rendered.buffer_extents())
                     .unwrap_or_default(),
                 typed_slot: &typed_slot,
+                slot_type: &slot_type,
+                home_space: summary.convention == Some(crate::ir::CallConvention::MicrosoftX64),
+                plain_entry: &plain_entry,
+                aggregate: &aggregate,
             }),
             profile.has_exact_casts(),
             // The struct-types layer names its structures after the entry.
@@ -5759,12 +6406,16 @@ fn emit_with(
                     var_unsigned: &var_unsigned,
                     var_word_type: &var_word_type,
                     integer_argument: &integer_argument,
+                    argument_type: &argument_type,
+                    uses: profile.has_cast_types() && profile.has_use_types(),
                 },
             ),
             // The array-types layer: scaled indexes print as subscripts.
             profile.has_exact_casts() && profile.has_array_types(),
             // The cast-types layer: 64-bit signed variables.
             profile.has_exact_casts() && profile.has_cast_types(),
+            // The use-types layer: signed parameters.
+            profile.has_exact_casts() && profile.has_cast_types() && profile.has_use_types(),
         )
     } else {
         super::inferred_types::Inferred::default()
@@ -5812,13 +6463,16 @@ fn emit_with(
             types: rendered.as_ref(),
             readable_text: profile.has_readable_text(),
             inferred_types: profile.has_readable_text() && profile.has_inferred_types(),
+            scales_pointer_steps: profile.scales_typed_pointer_steps(),
             decls: &decls,
             readable_structure: profile.has_readable_structure(),
             exact_casts: profile.has_readable_text()
                 && profile.has_inferred_types()
                 && profile.has_exact_casts(),
             void_return: void_return.clone(),
+            dropped_return,
             void_tail_calls,
+            thunk_note: super::xmm_results::thunk_note(profile, ir, summary.convention),
             return_dest: Dest::Other,
             pointer_ok: None,
             propagated_types: profile.has_readable_text()
@@ -5829,6 +6483,9 @@ fn emit_with(
             arrays_used: vec![false; decls.global_arrays.len()],
             array_types: profile.has_array_types(),
             cast_types: profile.has_exact_casts() && profile.has_cast_types(),
+            use_types: profile.has_exact_casts()
+                && profile.has_cast_types()
+                && profile.has_use_types(),
         };
         printer.number_all(&tree.nodes);
         printer.header();
@@ -5855,6 +6512,15 @@ fn emit_with(
     // A printing that is given up is released before the next one starts:
     // its lines and tokens are as large as the ones that replace them, and
     // a large function would otherwise hold both at once.
+    //
+    // The use-types layer: a spill whose reloads print as the entry value
+    // it spilled runs where it stands but prints nothing.
+    let mut condensed = condensed;
+    for &store in &decls.forwarded_stores {
+        if let Some(quiet) = condensed.quiet.get_mut(store as usize) {
+            *quiet = true;
+        }
+    }
     let mut printer = print(vec![false; tree.vars.len()], condensed.clone());
     if printer.fold_failed {
         // A fold the plan made did not print: print without folds.
@@ -5957,6 +6623,40 @@ fn emit_with(
                 role,
             });
         }
+    }
+    // The use-types layer: the frame objects declared as structures, each
+    // labelled inferred with its extent (`inferred_types/frame.rs`).
+    let mut objects: Vec<(usize, usize)> = decls
+        .objects
+        .iter()
+        .map(|(&slot, &structure)| (slot, structure))
+        .collect();
+    objects.sort_unstable();
+    for (slot, structure) in objects {
+        let (Some(named), Some(layout)) = (decls.named.get(slot), decls.structs.get(structure))
+        else {
+            continue;
+        };
+        let report = library_types.get_or_insert_with(|| super::library_types::LibraryTypes {
+            basis: "inferred".to_owned(),
+            ..super::library_types::LibraryTypes::default()
+        });
+        if report.inferred.len() >= super::library_types::MAX_REPORTED {
+            break;
+        }
+        let ty = format!("struct {}", layout.name);
+        report.inferred.push(super::library_types::TypedName {
+            name: named.name(),
+            kind: "local".to_owned(),
+            c_type: ty.clone(),
+            ty,
+            source: "inferred_from_use".to_owned(),
+            via: Vec::new(),
+            role: format!(
+                "a frame object of {:#x} bytes whose address is let go of; every access inside it is a field at a constant offset",
+                layout.size
+            ),
+        });
     }
     // The readable-declarations layer's `void`, with its evidence: the
     // `void` callees whose tail calls end the function or whose leftover
@@ -6124,7 +6824,9 @@ fn emit_with(
         .structs
         .iter()
         .filter(|structure| {
-            let spelled = format!("struct {} *", structure.name);
+            // A pointer to it (`struct s_1 *v1`), or a frame object of
+            // it (`struct s_1 local_48`, the use-types layer).
+            let spelled = format!("struct {} ", structure.name);
             lines.iter().any(|line| line.text.contains(&spelled))
         })
         .flat_map(|structure| decls.definition(structure))

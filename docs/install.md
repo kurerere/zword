@@ -21,7 +21,7 @@ The executables run locally and share an on-disk store (`.zword` in the current 
 
 ## Prebuilt binaries
 
-The release workflow builds the six target archives below. Use the checksum, provenance, and native qualification receipt for the exact archive you install. Historical package tests do not qualify a later source or downloadable build. [Release readiness](preview-readiness.md) · [Evidence status](../benchmarks/evidence-status.md)
+The release workflow builds the six target archives below. Use the checksum, provenance, and native qualification receipt for the exact archive you install. Historical package tests do not qualify a later source or downloadable build. [Evidence status](../benchmarks/evidence-status.md)
 
 | Target | Archive |
 | --- | --- |
@@ -56,7 +56,7 @@ the workflow branch and select `build_only`.
 - For an existing version tag, enter it as `tag` and leave `source_commit` blank.
 - For an exact commit, enter its full lowercase 40-character SHA as
   `source_commit`. Enter a package label matching its version as `tag`, for
-  example `v0.1.0-private.3b5857d`. This mode needs no Git tag.
+  example `v0.2.0-private.3b5857d`. This mode needs no Git tag.
 
 Both modes use all six native runners. Each `zword-<target>` run artifact
 includes the archive, its `.sha256` file, and the `verification-<target>.json`
@@ -151,7 +151,7 @@ Record `build-info.json` and the hashes of both executables before a comparison.
 Check the build:
 
 ```sh
-zword --version       # zword 0.1.0 (commit <12 hex digits>, <target triple>)
+zword --version       # zword 0.2.0 (commit <12 hex digits>, <target triple>)
 zword-mcp --version
 ```
 
@@ -182,6 +182,10 @@ Two toolchains work:
 
 The build script reserves an 8 MiB main-thread stack for `zword.exe` with either linker.
 
+It also gives `zword.exe` and `zword-mcp.exe` the project icon (`assets/zword.ico`) and a version resource. It compiles them with the toolchain's resource compiler: `rc.exe` from the Windows SDK for MSVC, or `windres` from MinGW-w64 for GNU. Set `RC` or `WINDRES` to choose another one. If none is found, the build prints a warning and the executables are built without the icon. `python assets/make-icon.py` regenerates the icon from `docs/assets/zword-logo.png`.
+
+`scripts/pgo-build.sh` runs under Git Bash. It keeps its training stores in a new folder under `%LOCALAPPDATA%` and removes the folder when it ends, because Zword refuses a store in a folder that other accounts can write to. Set `PGO_STORE_DIR` to use another owner-only folder.
+
 ## Running the tests
 
 ```sh
@@ -195,6 +199,62 @@ The Linux benchmark harness tests require GNU time at `/usr/bin/time`. On a mini
 ## Reporting a preview problem
 
 Include the output of `zword --version` or `zword-mcp --version`, the archive checksum, the command or MCP request, and the status and message it returned. For a wrong or missing result, include the input SHA-256, requested address or member, and the expected bytes or behavior if known. Keep any returned binary, sweep, graph, and decompilation IDs so the same result can be reopened. A minimized shareable input can help reproduce the problem. For a suspected vulnerability, follow the private reporting instructions. [Security policy](../SECURITY.md)
+
+## Windows: when Zword refuses a folder
+
+**Most folders just work.** Zword creates its store (`.zword` in the current folder unless you pass `--store`) with an access list of you, SYSTEM and Administrators only, which inherits nothing from the folder above. That is true on a second drive too, where Windows by default gives `Authenticated Users` modify rights on the drive root and on everything below it. When a folder above the store or above an output can be changed by another account, Zword prints one note on standard error and goes on:
+
+```
+zword: "D:\" can be changed by other accounts (S-1-5-11 (account NT AUTHORITY\Authenticated Users)), so they could rename or replace folders below it. Zword continues: the store folder and the files it creates are private to your account, and a store folder that is later swapped for another is refused. To refuse such locations instead, use --strict-path-trust or ZWORD_STRICT_PATH_TRUST=1.
+```
+
+Nothing needs to be changed. On a PC that only you log on to there is no other account to do that.
+
+**What Zword still refuses in every mode:**
+
+- a store folder that already holds files and whose own access list lets another principal read or change it, and any store folder with an untrusted owner (a store folder that Zword creates is private from the start; an empty one of yours is made private);
+- a junction, symbolic link or other reparse point anywhere in a store or output path;
+- a store or output on a removable or network drive, or on a volume without access lists (FAT, exFAT);
+- a store folder that is not the one Zword recorded for that path. For a store with a parent that others can change, Zword records the folder's volume serial number and file ID in its state folder (`%LOCALAPPDATA%\zword`, or `ZWORD_STATE_DIR`) when it creates the store, and checks them on every run. The message is `... this is not the folder Zword recorded as its store at this path ...`. If you moved, restored or re-created the folder yourself, delete the record file the message names and run again;
+- a program for the debugger (`zword-mcp --enable-debugger`) with a parent folder that another principal can change.
+
+While `zword` or `zword-mcp` runs with such a store, it keeps the store folder open so that Windows refuses to rename or delete it, or a folder above it. Close Zword first if you want to move the store.
+
+**Strict mode, for a computer that other people log on to.** `--strict-path-trust` (for `zword`, `zword-mcp` and `zword-mcp setup`, which writes it into the client entry) or the environment variable `ZWORD_STRICT_PATH_TRUST=1` makes Zword read the owner and the access list of the store or output folder and of every parent up to the drive root, and stop if any principal other than you, SYSTEM, Administrators and TrustedInstaller may replace, delete or create items in one of them. This was the only behaviour before 0.2.0. Without it, another account with rights on a parent can still rename the store away between two runs (Zword then refuses, or starts an empty store), or put another private folder of yours in its place before the store is first used; [SECURITY.md](../SECURITY.md#trust-model-of-the-mcp-server) lists exactly what remains. The setting is read once at start-up; no MCP request can change it. The rest of this section describes refusals in strict mode and refusals of Zword's own folders.
+
+**Stale entries are ignored automatically.** A profile copied from another Windows installation often carries an access list entry for an account of the old installation, shown by `icacls` as a bare SID such as `S-1-5-21-1000000001-1000000002-1000000003-1001`. Zword ignores such an entry and says so once on standard error (`... ignored: no account on this computer has this SID ...`) when all of this holds:
+
+- the SID has the account form `S-1-5-21-<domain>-<id>`;
+- Windows answers that no account has it;
+- the computer is in no Active Directory domain and is neither joined to nor registered with Microsoft Entra ID;
+- the SID's domain part is not this computer's own account domain.
+
+No logon on such a computer can hold that SID, so the entry grants nothing to anyone. Everything else counts as another principal (refused on Zword's own folders, and on parents in strict mode): a SID that resolves to an account or group; logon-session, service, app-container and capability SIDs (`S-1-5-5-*`, `S-1-5-80-*`, `S-1-15-2-*`, `S-1-15-3-*`), which a process can hold without any account; any unresolved SID on a domain- or Entra-joined computer, where it may be a directory account whose controller cannot be reached; and an untrusted owner.
+
+**The refusal names what to do.** It gives the exact folder, the SID with its account name (or "no account on this computer has this SID"), the rights it holds, and three ways forward:
+
+1. Remove the entry, if it is stale or unwanted. For a SID that has an account name: `icacls "<folder>" /remove "*<SID>"`. For a SID with no account, `icacls` reports success and removes nothing (seen on Windows 11 build 26300), so the message gives this line for Windows PowerShell (`powershell.exe`) instead; it changes only the access list:
+
+   ```
+   $f = Get-Item -LiteralPath '<folder>'; $a = $f.GetAccessControl('Access'); $a.PurgeAccessRules([System.Security.Principal.SecurityIdentifier]'<SID>'); $f.SetAccessControl($a)
+   ```
+2. Use a location that passes in strict mode. Create an owner-only folder and keep the store, and Zword's own state, in it:
+
+   ```
+   mkdir "C:\zword-data"
+   icacls "C:\zword-data" /inheritance:r /grant:r "*<your SID>:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+   ```
+
+   Then pass `--store "C:\zword-data\store"` to `zword`, `zword-mcp` and `zword-mcp setup`, and set the environment variable `ZWORD_STATE_DIR=C:\zword-data\state`. Zword keeps a small per-user state folder, by default `%LOCALAPPDATA%\zword`, which is checked the same way as the store. The message fills in your SID; `whoami /user` prints it.
+3. Accept the SID explicitly: `zword-mcp --trust-windows-sid <SID>` (repeatable; `zword-mcp setup --trust-windows-sid <SID>` writes it into the client entry), or the environment variable `ZWORD_TRUST_WINDOWS_SIDS=<SID>[,<SID>...]` for `zword` and `zword-mcp`.
+
+**What the override does.** Each named SID is treated like the four trusted principals, for the owner and for access list entries, in every folder and file Zword checks. Whoever holds that SID can then read, replace or swap the store and output files, so name only a SID you know: a sandbox account you run yourself, or a stale directory account your administrator confirmed. Broad groups (Everyone, Authenticated Users, Users, Guests, Domain Users, all application packages and the like) are refused, because naming one would turn the check off. The value is read once at start-up from the command line and the environment; no MCP request, tool argument or stored record can set or widen it. Zword prints a note on standard error while it is in effect.
+
+`zword-mcp` checks its store location at start-up and prints the note or the full refusal on standard error; `zword-mcp setup` checks it before it configures any client. An MCP client is told only that the check failed and that the operator must fix it.
+
+## Upgrading from 0.1.0
+
+A 0.2.0 build reads a store written by 0.1.0 but rebuilds its cached analyses, because the package version is part of every cached artifact's name.
 
 ## Uninstall
 

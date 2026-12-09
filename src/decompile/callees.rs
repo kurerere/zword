@@ -216,6 +216,9 @@ fn source_digest_before_callee_types(profile: super::profile::ProfileId) -> &'st
 /// them.
 fn source_digest_before_structure(profile: super::profile::ProfileId) -> &'static str {
     let digest = source_digest_before_resources(profile);
+    if super::profile::base_profile_id(profile) == super::profile::PE_I386_IMPORT_THUNKS_PROFILE {
+        return pe32_thunk_digest(digest);
+    }
     if super::profile::base_profile_id(profile) != super::profile::PE_RESOURCE_CALLS_PROFILE {
         return digest;
     }
@@ -231,6 +234,23 @@ fn source_digest_before_structure(profile: super::profile::ProfileId) -> &'stati
     hasher.update(digest.as_bytes());
     hasher.update(b"\0pe-resource-calls/v1");
     // At most one per base digest, of which there are four.
+    let derived: &'static str = Box::leak(format!("sha256:{:x}", hasher.finalize()).into());
+    digests.push((digest, derived));
+    derived
+}
+
+/// Row 84 also names the PE32 i386 import thunks a direct call reaches
+/// (`CalleeSource::pe32_import_thunk`).
+fn pe32_thunk_digest(digest: &'static str) -> &'static str {
+    static DIGESTS: Mutex<Vec<(&'static str, &'static str)>> = Mutex::new(Vec::new());
+    let mut digests = DIGESTS.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((_, derived)) = digests.iter().find(|(base, _)| *base == digest) {
+        return derived;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(digest.as_bytes());
+    hasher.update([0]);
+    hasher.update(b"pe32-import-thunks/v1");
     let derived: &'static str = Box::leak(format!("sha256:{:x}", hasher.finalize()).into());
     digests.push((digest, derived));
     derived
@@ -437,6 +457,14 @@ pub struct CalleeNames {
     /// later read them; earlier rows keep the names they printed.
     guard_dispatch_starts: BTreeSet<u64>,
     guard_dispatch_slots: BTreeSet<u64>,
+    /// PE32 i386 import thunks (`Builder::pe32_thunks`). Only semantic row
+    /// 84 reads them; earlier rows keep the names they printed.
+    pe32_thunks: HashMap<u64, calls::Pe32ImportThunk>,
+    /// Routines of the Microsoft x64 C runtime recognised from their code
+    /// (`Builder::msvc_x64_helpers`). Only the use-types layer reads them
+    /// (`CalleeSource::msvc_x64_helper`); the names every other profile
+    /// prints stay as they were.
+    msvc_x64_helpers: HashMap<u64, calls::MsvcX64Helper>,
     /// Import slots of data objects (ELF `STT_OBJECT` imports): the slot
     /// holds the variable's address, so a call through the pointer the
     /// variable holds is a call through the variable.
@@ -470,6 +498,198 @@ pub struct CalleeNames {
     /// What the image holds at an address, for the names layer
     /// (`CalleeSource::address_name`).
     address_book: super::names::AddressBook,
+    /// Mach-O `__got` slots and the import the loader binds each to
+    /// (`LiteralSource::import_pointer`). Only the use-types layer reads
+    /// them; earlier rows keep the text they printed.
+    import_pointers: HashMap<u64, super::literals::ImportPointer>,
+    /// The image's constant data (`LiteralSource::read_only_value`). Only
+    /// the use-types layer reads it.
+    constant_data: ConstantData,
+}
+
+/// Bytes of constant data kept per image.
+const MAX_CONSTANT_DATA_BYTES: usize = 4 * 1024 * 1024;
+
+/// File bytes no run can find changed: sections of constants in a segment
+/// mapped without write access that no fixup writes into
+/// (`macho_layer_facts`), `(start, bytes)` ascending.
+#[derive(Debug, Default)]
+struct ConstantData {
+    blocks: Vec<(u64, Vec<u8>)>,
+    /// `[start, end)` of every segment of the image, ascending.
+    image: Vec<(u64, u64)>,
+}
+
+impl ConstantData {
+    /// The little-endian value of `bits` at `address`; none when it reads
+    /// as an address of the image (see `LiteralSource::read_only_value`).
+    fn value(&self, address: u64, bits: u16) -> Option<u128> {
+        let bytes = match bits {
+            8 => 1,
+            16 => 2,
+            32 => 4,
+            64 => 8,
+            _ => return None,
+        };
+        let position = self
+            .blocks
+            .partition_point(|(start, _)| *start <= address)
+            .checked_sub(1)?;
+        let (start, block) = &self.blocks[position];
+        let at = usize::try_from(address - start).ok()?;
+        let read = block.get(at..at.checked_add(bytes)?)?;
+        let mut word = [0_u8; 8];
+        word[..bytes].copy_from_slice(read);
+        let value = u64::from_le_bytes(word);
+        let mapped = value >= super::literals::MIN_ADDRESS
+            && self
+                .image
+                .partition_point(|&(start, _)| start <= value)
+                .checked_sub(1)
+                .is_some_and(|index| value < self.image[index].1);
+        (!mapped).then_some(u128::from(value))
+    }
+}
+
+/// The Mach-O facts the use-types layer reads: the `__got` slots dyld
+/// binds to an import, and the image's constant data.
+///
+/// A `__got` entry (a section of non-lazy symbol pointers in `__DATA` or
+/// `__DATA_CONST`) the fixups bind, unauthenticated and with no addend, to
+/// a named import holds that symbol's address once dyld has applied the
+/// fixups, which is before any code of the image runs. A lazy pointer is
+/// not one (it holds its stub helper until the first call), nor is an
+/// authenticated pointer (it holds a signed address).
+///
+/// Constant data is a `__TEXT` section of literals or constants (`__const`,
+/// `__literal4`, `__literal8`, `__literal16`): the segment is mapped
+/// without write access from the file, and no fixup may write into the
+/// section. The fixups must be decoded completely (or the image declare
+/// none), and an encrypted image's file bytes are not what runs.
+fn macho_layer_facts(
+    image: &Image,
+) -> (HashMap<u64, super::literals::ImportPointer>, ConstantData) {
+    use crate::macho_fixups::{FixupStatus, FixupTarget};
+    let mut pointers = HashMap::new();
+    let mut data = ConstantData::default();
+    if image.info.encryption.is_some() {
+        return (pointers, data);
+    }
+    let Some(fixups) = image.macho_fixups() else {
+        return (pointers, data);
+    };
+    if !matches!(fixups.status, FixupStatus::Complete | FixupStatus::Absent) {
+        return (pointers, data);
+    }
+    let range = |section: &crate::macho_fixups::FixupSection| {
+        Some(section.address..section.address.checked_add(section.size)?)
+    };
+    // Section types (`flags & SECTION_TYPE`): regular, 4- and 8-byte
+    // literals, non-lazy symbol pointers and 16-byte literals.
+    const S_REGULAR: u32 = 0;
+    const S_4BYTE_LITERALS: u32 = 3;
+    const S_8BYTE_LITERALS: u32 = 4;
+    const S_NON_LAZY_SYMBOL_POINTERS: u32 = 6;
+    const S_16BYTE_LITERALS: u32 = 0xe;
+    for section in &fixups.sections {
+        if section.name != "__got"
+            || section.flags & 0xff != S_NON_LAZY_SYMBOL_POINTERS
+            || !matches!(section.segment.as_str(), "__DATA_CONST" | "__DATA")
+        {
+            continue;
+        }
+        let Some(range) = range(section) else {
+            continue;
+        };
+        for fixup in fixups.overlapping(range.clone()) {
+            let FixupTarget::Bind { import, addend: 0 } = fixup.target else {
+                continue;
+            };
+            if fixup.width != 8
+                || fixup.auth.is_some()
+                || !range.contains(&fixup.location)
+                || !(fixup.location - range.start).is_multiple_of(8)
+            {
+                continue;
+            }
+            let Some(import) = fixups.import(import).filter(|import| import.addend == 0) else {
+                continue;
+            };
+            let Some(raw) = import.name.as_deref().filter(|raw| !raw.is_empty()) else {
+                continue;
+            };
+            pointers.insert(
+                fixup.location,
+                super::literals::ImportPointer {
+                    name: display_name(raw, "macho"),
+                    raw: raw.to_owned(),
+                    library: import.library.clone(),
+                },
+            );
+        }
+    }
+    let mut kept = 0_usize;
+    for section in &fixups.sections {
+        if section.segment != "__TEXT"
+            || !(section.name == "__const" || section.name.starts_with("__literal"))
+            || !matches!(
+                section.flags & 0xff,
+                S_REGULAR | S_4BYTE_LITERALS | S_8BYTE_LITERALS | S_16BYTE_LITERALS
+            )
+        {
+            continue;
+        }
+        let (Some(range), Ok(size)) = (range(section), usize::try_from(section.size)) else {
+            continue;
+        };
+        // The segment that maps the whole section from the file.
+        let backed = image.info.segments.iter().any(|segment| {
+            segment.readable
+                && !segment.writable
+                && segment.address <= range.start
+                && segment
+                    .address
+                    .checked_add(segment.file_size.min(segment.memory_size))
+                    .is_some_and(|end| range.end <= end)
+        });
+        if !backed
+            || size == 0
+            || kept.saturating_add(size) > MAX_CONSTANT_DATA_BYTES
+            || fixups.overlapping(range.clone()).next().is_some()
+        {
+            continue;
+        }
+        // In the windows the image reads mapped bytes at once.
+        let mut bytes = Vec::with_capacity(size);
+        while bytes.len() < size {
+            let want = (size - bytes.len()).min(crate::image::MAX_MAPPED_BYTE_READ);
+            match image.read_mapped_bytes(range.start + bytes.len() as u64, want) {
+                Ok(read) if read.bytes.len() == want => bytes.extend_from_slice(&read.bytes),
+                _ => break,
+            }
+        }
+        if bytes.len() == size {
+            kept += size;
+            data.blocks.push((range.start, bytes));
+        }
+    }
+    data.blocks.sort_by_key(|block| block.0);
+    if !data.blocks.is_empty() {
+        data.image = image
+            .info
+            .segments
+            .iter()
+            .filter(|segment| segment.memory_size > 0)
+            .filter_map(|segment| {
+                Some((
+                    segment.address,
+                    segment.address.checked_add(segment.memory_size)?,
+                ))
+            })
+            .collect();
+        data.image.sort_unstable();
+    }
+    (pointers, data)
 }
 
 /// Rows of the image's runtime function tables read for
@@ -980,6 +1200,8 @@ impl CalleeNames {
             delay_thunks: Vec::new(),
             guard_dispatch_starts: BTreeSet::new(),
             guard_dispatch_slots: BTreeSet::new(),
+            pe32_thunks: Vec::new(),
+            msvc_x64_helpers: Vec::new(),
         };
         builder.go(image);
         match image.info.format.as_str() {
@@ -996,6 +1218,8 @@ impl CalleeNames {
                     },
                 );
                 builder.pe_thunks(image);
+                builder.pe32_thunks(image);
+                builder.msvc_x64_helpers(image);
                 builder.pe_delay_thunks(image);
                 builder.library_routines(image);
                 builder.pe_vtables(image);
@@ -1048,6 +1272,9 @@ impl CalleeNames {
             _ => Default::default(),
         };
         names.address_book = super::names::AddressBook::build(image, &cf_strings, &data_sections);
+        if image.info.format == "macho" && tables.is_some() {
+            (names.import_pointers, names.constant_data) = macho_layer_facts(image);
+        }
         names.forwarded_entry = names
             .entry_signature
             .filter(|(_, row)| *row == super::library_types::DRIVER_ENTRY_ROW)
@@ -1332,6 +1559,14 @@ impl CalleeSource for CalleeNames {
 
     fn guard_dispatch_slot(&self, slot: u64) -> bool {
         self.guard_dispatch_slots.contains(&slot)
+    }
+
+    fn pe32_import_thunk(&self, address: u64) -> Option<calls::Pe32ImportThunk> {
+        self.pe32_thunks.get(&address).cloned()
+    }
+
+    fn msvc_x64_helper(&self, address: u64) -> Option<calls::MsvcX64Helper> {
+        self.msvc_x64_helpers.get(&address).copied()
     }
 
     fn objc_arc_register(&self, address: u64) -> Option<ObjcArcRegister> {
@@ -1656,6 +1891,14 @@ impl super::literals::LiteralSource for CalleeNames {
             .then(|| self.data.get(&start))
             .flatten()
             .map(|name| (start, name.to_string()))
+    }
+
+    fn import_pointer(&self, slot: u64) -> Option<&super::literals::ImportPointer> {
+        self.import_pointers.get(&slot)
+    }
+
+    fn read_only_value(&self, address: u64, bits: u16) -> Option<u128> {
+        self.constant_data.value(address, bits)
     }
 }
 
@@ -2329,6 +2572,9 @@ struct Builder {
     delay_thunks: Vec<(u64, (u64, u64))>,
     guard_dispatch_starts: BTreeSet<u64>,
     guard_dispatch_slots: BTreeSet<u64>,
+    pe32_thunks: Vec<(u64, calls::Pe32ImportThunk)>,
+    /// Recognised Microsoft x64 run-time routines, by address.
+    msvc_x64_helpers: Vec<(u64, calls::MsvcX64Helper)>,
 }
 
 #[derive(Clone, Copy)]
@@ -2744,6 +2990,138 @@ impl Builder {
             .filter_map(|(merge, descriptor)| descriptor.map(|_| merge))
             .collect();
         self.delay_merges.sort_unstable();
+    }
+
+    /// PE32 i386 import thunks: `jmp dword ptr [slot]` (FF 25 and the
+    /// slot's absolute address) through a slot of the image's 4-byte import
+    /// address table, ordinary or delay-load. They are kept apart from the
+    /// names every profile reads: only semantic row 84 asks for them
+    /// (`CalleeSource::pe32_import_thunk`), so the tables of earlier rows,
+    /// and their warnings, stay as they were.
+    /// Routines of the Microsoft x64 C runtime that a PE x86-64 image holds
+    /// without a name, recognised from code alone:
+    ///
+    /// - the stack probe (`__chkstk`), wherever its whole body stands in an
+    ///   executable segment (`crate::libid::is_msvc_x64_stack_probe`);
+    /// - the stack-cookie language handlers the exception directory
+    ///   declares (`UNWIND_INFO` with a handler), each identified by its
+    ///   code as a handler that hands the establisher frame, the
+    ///   dispatcher context and its cookie record to one routine
+    ///   (`__GSHandlerCheckCommon`) that ends in a jump to the comparison
+    ///   of RCX with a writable global whose mismatch ends the process
+    ///   (`__security_check_cookie`); see `image::pe_eh::handler_kind`.
+    ///
+    /// An address two rules name differently is left out, and so is a
+    /// stack-cookie routine a table already names as a function: the
+    /// table's name stands. The probe is kept under a table's name too
+    /// (ntdll.dll exports its own `__chkstk`): what it is follows from its
+    /// body, whatever it is called. They are kept apart from the names
+    /// every profile reads: only the use-types layer asks for them.
+    fn msvc_x64_helpers(&mut self, image: &Image) {
+        if image.info.architecture != "x86_64" {
+            return;
+        }
+        let mut found: BTreeMap<u64, Option<calls::MsvcX64Helper>> = BTreeMap::new();
+        let mut add = |address: u64, helper: calls::MsvcX64Helper| {
+            found
+                .entry(address)
+                .and_modify(|known| {
+                    if *known != Some(helper) {
+                        *known = None;
+                    }
+                })
+                .or_insert(Some(helper));
+        };
+        for address in crate::libid::msvc_x64_stack_probes(image) {
+            add(address, calls::MsvcX64Helper::StackProbe);
+        }
+        for (address, routine) in image.pe_x64_gs_routines() {
+            let helper = match routine {
+                crate::image::GsRoutine::Handler(name) => {
+                    match calls::MsvcX64Helper::handler_named(name) {
+                        Some(helper) => helper,
+                        None => continue,
+                    }
+                }
+                crate::image::GsRoutine::Common => calls::MsvcX64Helper::GsHandlerCheckCommon,
+                crate::image::GsRoutine::Check => calls::MsvcX64Helper::CookieCheck,
+            };
+            add(address, helper);
+        }
+        // A function a table of the image names keeps that name; the
+        // probe's contract holds under any name.
+        let named: std::collections::HashSet<u64> = self
+            .candidates
+            .iter()
+            .filter(|(_, source, _, _)| !source.inferred())
+            .map(|(address, _, _, _)| *address)
+            .collect();
+        self.msvc_x64_helpers = found
+            .into_iter()
+            .filter_map(|(address, helper)| Some((address, helper?)))
+            .filter(|(address, helper)| {
+                *helper == calls::MsvcX64Helper::StackProbe || !named.contains(address)
+            })
+            .collect();
+    }
+
+    fn pe32_thunks(&mut self, image: &Image) {
+        if image.info.architecture != "i386" {
+            return;
+        }
+        let Ok(Some(imports)) = image.read_pe32_import_index() else {
+            return;
+        };
+        let ranges: Vec<(u64, u64)> = image
+            .info
+            .segments
+            .iter()
+            .filter(|segment| segment.executable)
+            .map(|segment| (segment.address, segment.file_size.min(segment.memory_size)))
+            .collect();
+        let mut scanned = 0_usize;
+        let mut thunks: HashMap<u64, u64> = HashMap::new();
+        for &(start, length) in &ranges {
+            let complete = scan_windows(image, start, length, &mut scanned, |address, bytes| {
+                for at in 0..bytes.len().saturating_sub(5) {
+                    if bytes[at] != 0xff || bytes[at + 1] != 0x25 {
+                        continue;
+                    }
+                    let slot = u64::from(u32::from_le_bytes([
+                        bytes[at + 2],
+                        bytes[at + 3],
+                        bytes[at + 4],
+                        bytes[at + 5],
+                    ]));
+                    if imports.contains_key(&slot) {
+                        thunks.insert(address + at as u64, slot);
+                    }
+                }
+            });
+            if !complete {
+                break;
+            }
+        }
+        let mut thunks: Vec<(u64, u64)> = thunks.into_iter().collect();
+        thunks.sort_unstable();
+        for (thunk, slot) in thunks {
+            let Some(target) = imports.get(&slot) else {
+                continue;
+            };
+            self.pe32_thunks.push((
+                thunk,
+                calls::Pe32ImportThunk {
+                    slot,
+                    library: target.library.text.clone(),
+                    name: target
+                        .name
+                        .as_ref()
+                        .map(|name| name.text.clone())
+                        .filter(|name| !name.is_empty()),
+                    ordinal: target.ordinal,
+                },
+            ));
+        }
     }
 
     /// PE import thunks: `jmp [rip+disp32]` (FF 25), optionally with REX.W
@@ -3518,6 +3896,8 @@ impl Builder {
             delay_thunks: self.delay_thunks.into_iter().collect(),
             guard_dispatch_starts: self.guard_dispatch_starts,
             guard_dispatch_slots: self.guard_dispatch_slots,
+            pe32_thunks: self.pe32_thunks.into_iter().collect(),
+            msvc_x64_helpers: self.msvc_x64_helpers.into_iter().collect(),
             data_slots: self
                 .data_slots
                 .into_iter()
@@ -3535,6 +3915,8 @@ impl Builder {
             resource_index: OnceLock::new(),
             runtime_starts: Vec::new(),
             address_book: super::names::AddressBook::default(),
+            import_pointers: HashMap::new(),
+            constant_data: ConstantData::default(),
         }
     }
 }
@@ -3702,6 +4084,40 @@ fn build_stored(
         names.resources = Some((root.to_path_buf(), binary_id.to_owned()));
     }
     (names, opened)
+}
+
+/// Make `for_binary` answer for `binary_id` in `root` with the names of a
+/// Mach-O AArch64 image whose only call target is an import stub of the
+/// libobjc ARC entry `symbol` at `address`, as a verified stub records it.
+#[cfg(test)]
+pub(crate) fn prime_macho_arc_stub_for_tests(
+    root: &Path,
+    binary_id: &str,
+    address: u64,
+    symbol: &str,
+) {
+    let contract = ObjcArcRegister::from_symbol(symbol).expect("an ARC entry symbol");
+    let mut names = CalleeNames {
+        format: "macho".to_owned(),
+        architecture: "aarch64".to_owned(),
+        ..CalleeNames::default()
+    };
+    names.functions.insert(
+        address,
+        Entry {
+            name: display_name(symbol, "macho").into_boxed_str(),
+            raw: symbol.into(),
+            library: Some("/usr/lib/libobjc.A.dylib".into()),
+            source: NameSource::ImportStub,
+        },
+    );
+    names.objc_arc_registers.insert(address, contract);
+    let slot: Slot = Arc::default();
+    let _ = slot.set(Arc::new(names));
+    let key = format!("{} {binary_id}", root.display());
+    let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
+    cache.retain(|(id, _)| *id != key);
+    cache.push((key, slot));
 }
 
 #[cfg(test)]

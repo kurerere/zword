@@ -38,6 +38,7 @@ use crate::pe_resources::{
 
 use super::calls::{CallTable, CalleeKind, CalleeSource, RecoveredCall};
 use super::hir::{Function, Op, ValueId};
+use super::id_hash::IdMap;
 use super::pipeline::{Output, SsaDocument};
 
 /// Notes added to one function at most.
@@ -184,7 +185,7 @@ fn constant(function: &Function, mut value: ValueId) -> Option<u64> {
 fn result_of<'a>(
     function: &Function,
     table: &'a CallTable,
-    results: &HashMap<ValueId, usize>,
+    results: &IdMap<ValueId, usize>,
     value: ValueId,
 ) -> Option<&'a RecoveredCall> {
     if let Some(&index) = results.get(&value) {
@@ -200,7 +201,7 @@ fn result_of<'a>(
 fn module(
     function: &Function,
     table: &CallTable,
-    results: &HashMap<ValueId, usize>,
+    results: &IdMap<ValueId, usize>,
     image: ImageFacts,
     value: ValueId,
 ) -> Option<Module> {
@@ -224,7 +225,7 @@ fn module(
     let Op::LiveIn(var) = function.value(value).op else {
         return None;
     };
-    if function.var_name(var) != "rcx" {
+    if !function.var_is(var, "rcx") {
         return None;
     }
     let named = table.definition_name.as_deref().or(table
@@ -288,8 +289,8 @@ const FORMAT_MESSAGE_FROM_HMODULE: u64 = 0x800;
 fn call_query(
     function: &Function,
     table: &CallTable,
-    results: &HashMap<ValueId, usize>,
-    found: &HashMap<ValueId, u64>,
+    results: &IdMap<ValueId, usize>,
+    found: &IdMap<ValueId, u64>,
     image: ImageFacts,
     call: &RecoveredCall,
 ) -> Option<u64> {
@@ -383,7 +384,7 @@ pub(crate) fn annotate(output: &mut Output, callees: &dyn CalleeSource) {
     else {
         return;
     };
-    let results: HashMap<ValueId, usize> = table
+    let results: IdMap<ValueId, usize> = table
         .calls
         .iter()
         .enumerate()
@@ -398,7 +399,7 @@ pub(crate) fn annotate(output: &mut Output, callees: &dyn CalleeSource) {
             .get(table.calls[index].instruction as usize)
             .map_or(u64::MAX, |insn| insn.address)
     });
-    let mut found: HashMap<ValueId, u64> = HashMap::new();
+    let mut found: IdMap<ValueId, u64> = IdMap::default();
     let mut notes: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     let mut count = 0;
     for index in order {

@@ -1,7 +1,7 @@
 //! Ghidra's XML export (File > Export Program > XML, the `PROGRAM`
 //! document), read with the bounded reader of [`super::xml`].
 //!
-//! Used: the image base, memory sections, the executable's SHA-256 and MD5
+//! Used: the program name, image base, memory sections, the executable's SHA-256 and MD5
 //! properties, comments, symbols, functions (entry, first range, prototype,
 //! comments), structure and union definitions, data types applied to data,
 //! and typedefs (name and target, for reading prototypes). Counted only:
@@ -66,7 +66,9 @@ struct Structure {
     cut: bool,
 }
 
-pub fn read(input: impl Read, limit: u64, parsed: &mut Parsed) -> Result<()> {
+/// Read the document, returning the program name its root element states
+/// (`PROGRAM NAME="..."`), if any.
+pub fn read_stating(input: impl Read, limit: u64, parsed: &mut Parsed) -> Result<Option<String>> {
     let mut reader = Reader::new(input, limit);
     let mut path: Vec<String> = Vec::new();
     let mut pending = Pending::None;
@@ -75,6 +77,7 @@ pub fn read(input: impl Read, limit: u64, parsed: &mut Parsed) -> Result<()> {
     let mut function_range_seen = false;
     let mut structure: Option<Structure> = None;
     let mut saw_program = false;
+    let mut stated_name: Option<String> = None;
     let result = (|| -> Result<()> {
         while let Some(event) = reader.next()? {
             match event {
@@ -89,6 +92,12 @@ pub fn read(input: impl Read, limit: u64, parsed: &mut Parsed) -> Result<()> {
                         "PROGRAM" if path.is_empty() => {
                             saw_program = true;
                             parsed.stated_base = attr("IMAGE_BASE").and_then(address);
+                            // The program name Ghidra recorded, which the
+                            // import checks against the binary's input name.
+                            stated_name = attr("NAME")
+                                .map(str::trim)
+                                .filter(|name| !name.is_empty())
+                                .map(|name| name.chars().take(256).collect());
                         }
                         _ if !saw_program => {
                             anyhow::bail!("the document element is <{name}>, not <PROGRAM>")
@@ -148,7 +157,11 @@ pub fn read(input: impl Read, limit: u64, parsed: &mut Parsed) -> Result<()> {
                             } else if let (Some(at), Some(symbol)) =
                                 (attr("ADDRESS").and_then(address), attr("NAME"))
                             {
-                                let full = match attr("NAMESPACE") {
+                                // The exporter ends the path with `::`, which
+                                // Ghidra's importer strips.
+                                let space = attr("NAMESPACE")
+                                    .map(|space| space.strip_suffix("::").unwrap_or(space));
+                                let full = match space {
                                     Some(space) if !space.is_empty() && space != "Global" => {
                                         format!("{space}::{symbol}")
                                     }
@@ -414,7 +427,14 @@ pub fn read(input: impl Read, limit: u64, parsed: &mut Parsed) -> Result<()> {
     if reader.notes.texts_cut > 0 {
         parsed.limit("text_too_long");
     }
-    result
+    result?;
+    Ok(stated_name)
+}
+
+/// [`read_stating`] without the stated program name.
+pub fn read(input: impl Read, limit: u64, parsed: &mut Parsed) -> Result<()> {
+    read_stating(input, limit, parsed)?;
+    Ok(())
 }
 
 fn finish_structure(parsed: &mut Parsed, found: Structure) {
@@ -497,7 +517,8 @@ mod tests {
     #[test]
     fn reads_a_program_document() {
         let mut parsed = Parsed::default();
-        read(SAMPLE.as_bytes(), u64::MAX, &mut parsed).unwrap();
+        let stated_name = read_stating(SAMPLE.as_bytes(), u64::MAX, &mut parsed).unwrap();
+        assert_eq!(stated_name.as_deref(), Some("t"));
         assert_eq!(parsed.stated_base, Some(0x100000));
         assert_eq!(
             parsed.stated_sha256.as_deref(),
@@ -543,6 +564,42 @@ mod tests {
         }));
         assert!(parsed.items.iter().any(|item| matches!(item,
             Item::Struct { name, value } if name == "/my/point" && value["members"].as_array().unwrap().len() == 2)));
+    }
+
+    /// Ghidra's exporter ends a namespace path with `::` (its importer
+    /// strips it): the name is joined with one separator.
+    #[test]
+    fn a_namespace_path_ending_in_the_separator_is_joined_once() {
+        let mut parsed = Parsed::default();
+        read(
+            r#"<PROGRAM><SYMBOL_TABLE>
+                <SYMBOL ADDRESS="114e" NAME="MapAnim" NAMESPACE="ns::Handlers::" TYPE="global" SOURCE_TYPE="USER_DEFINED" PRIMARY="y"/>
+                <SYMBOL ADDRESS="1196" NAME="OnKeyDown" NAMESPACE="Input::" TYPE="global" SOURCE_TYPE="USER_DEFINED" PRIMARY="y"/>
+                <SYMBOL ADDRESS="11a0" NAME="plain" NAMESPACE="Global::" TYPE="global" SOURCE_TYPE="USER_DEFINED" PRIMARY="y"/>
+                <SYMBOL ADDRESS="11b0" NAME="origin" NAMESPACE="geo" TYPE="global" SOURCE_TYPE="USER_DEFINED" PRIMARY="y"/>
+            </SYMBOL_TABLE></PROGRAM>"#
+                .as_bytes(),
+            u64::MAX,
+            &mut parsed,
+        )
+        .unwrap();
+        let names: Vec<_> = parsed
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Name { address, name, .. } => Some((address.clone(), name.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (Address::Absolute(0x114e), "ns::Handlers::MapAnim"),
+                (Address::Absolute(0x1196), "Input::OnKeyDown"),
+                (Address::Absolute(0x11a0), "plain"),
+                (Address::Absolute(0x11b0), "geo::origin"),
+            ]
+        );
     }
 
     #[test]

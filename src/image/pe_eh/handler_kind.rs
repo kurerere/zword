@@ -72,6 +72,20 @@ pub(super) struct Identified {
     /// what is assumed.
     pub provenance: String,
     pub witnesses: Vec<ScopeEvidence>,
+    /// The stack-cookie routines a handler identified by its code reaches.
+    pub cookie_routines: Option<CookieRoutines>,
+}
+
+/// The stack-cookie routines of a handler identified by its code, by RVA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CookieRoutines {
+    /// The routine the handler calls with the establisher frame, the
+    /// dispatcher context and the cookie record, and that jumps to
+    /// `check` (`__GSHandlerCheckCommon`). `None`: the handler computes the
+    /// cookie itself.
+    pub helper: Option<u64>,
+    /// The comparison of RCX with the cookie (`__security_check_cookie`).
+    pub check: u64,
 }
 
 pub(super) struct Lookup<'e, 'data> {
@@ -198,6 +212,8 @@ struct Named {
 /// A checked stack-cookie comparison, or the helper in front of one.
 #[derive(Debug, Clone)]
 struct Cookie {
+    /// RVA of the comparison.
+    check: u64,
     witnesses: Vec<ScopeEvidence>,
     /// How a mismatch ends, for the provenance text.
     failure: String,
@@ -924,6 +940,7 @@ impl<'data> Roles<'_, '_, 'data> {
         };
         let Some(failure) = failure else {
             return Ok(Some(Cookie {
+                check: rva,
                 witnesses,
                 failure: "a cookie mismatch ends in int 0x29 on every path".to_owned(),
             }));
@@ -945,6 +962,7 @@ impl<'data> Roles<'_, '_, 'data> {
         witnesses.push(entry);
         witnesses.extend(ending.witnesses);
         Ok(Some(Cookie {
+            check: rva,
             witnesses,
             failure: match (ending.imports, ending.own_exports) {
                 (false, false) => {
@@ -1008,6 +1026,7 @@ impl<'data> Roles<'_, '_, 'data> {
         };
         witnesses.extend(cookie.witnesses);
         Ok(Some(Cookie {
+            check: cookie.check,
             witnesses,
             failure: cookie.failure,
         }))
@@ -1021,6 +1040,7 @@ impl<'data> Roles<'_, '_, 'data> {
                 provenance: format!("named by {}", named.described),
                 name: Some(named.name),
                 witnesses: named.witnesses,
+                cookie_routines: None,
             });
         }
         let base = self.lookup.base;
@@ -1036,6 +1056,7 @@ impl<'data> Roles<'_, '_, 'data> {
         let mut witnesses = body_witnesses(base, &explored, bytes)
             .ok_or("the handler has no addressable original bytes")?;
         let mut cookie: Option<Cookie> = None;
+        let mut helper = None;
         let mut record = None;
         let mut inner: Option<(Target, Named)> = None;
         for path in &explored.paths {
@@ -1082,6 +1103,9 @@ impl<'data> Roles<'_, '_, 'data> {
                         }
                         record = Some(place);
                         helper_seen = true;
+                        if cookie.is_none() {
+                            helper = Some(target);
+                        }
                         cookie.get_or_insert(proof);
                         continue;
                     }
@@ -1153,6 +1177,10 @@ impl<'data> Roles<'_, '_, 'data> {
             }
         }
         let checked = cookie.is_some();
+        let cookie_routines = cookie.as_ref().map(|cookie| CookieRoutines {
+            helper,
+            check: cookie.check,
+        });
         let mut checks = String::new();
         if let Some(cookie) = cookie {
             checks = format!("; {}", cookie.failure);
@@ -1180,6 +1208,7 @@ impl<'data> Roles<'_, '_, 'data> {
                     "identified by its code: every path returns ExceptionContinueSearch or ends in int 0x29 and stores nothing outside its frame{checks}"
                 ),
                 witnesses,
+                cookie_routines,
             });
         };
         // A wrapper must tell where its cookie record is. A routine that only
@@ -1206,6 +1235,7 @@ impl<'data> Roles<'_, '_, 'data> {
             ),
             name: Some(named.name),
             witnesses,
+            cookie_routines,
         })
     }
 }
@@ -1919,6 +1949,51 @@ mod tests {
             let reason = identify_in(&chained(links), DISPATCHER).unwrap_err();
             assert!(reason.ends_with(&refused), "{links} links: {reason}");
         }
+    }
+
+    /// A handler identified by its code says which routines its cookie
+    /// check goes through: the helper it calls with the establisher frame,
+    /// the dispatcher context and its record, and the comparison. A
+    /// handler that is not identified, or is named by an import, names
+    /// none.
+    #[test]
+    fn identified_cookie_handlers_name_their_helper_and_comparison() {
+        let image = load(&import_handlers());
+        let routines = |rva| identify_in(&image, rva).unwrap().cookie_routines;
+        let common = Some(CookieRoutines {
+            helper: Some(COMMON),
+            check: COOKIE_COMPARE,
+        });
+        assert_eq!(routines(COOKIE_HANDLER), common);
+        // The wrappers in front of the FH4, C and FH3 handlers hand their
+        // record to the same helper.
+        assert_eq!(routines(FH4_WRAPPER), common);
+        assert_eq!(routines(C_WRAPPER), common);
+        assert_eq!(routines(FH3_WRAPPER), common);
+        // A handler with its own helper, and one that computes the cookie
+        // itself and has none.
+        assert_eq!(
+            routines(CALL_HELPER_HANDLER),
+            Some(CookieRoutines {
+                helper: Some(CALL_HELPER),
+                check: FAST_FAIL_COMPARE,
+            })
+        );
+        assert_eq!(
+            routines(INLINE_HANDLER),
+            Some(CookieRoutines {
+                helper: None,
+                check: FAST_FAIL_COMPARE,
+            })
+        );
+        // The comparison's global must be writable data: without that the
+        // handler is not identified and nothing is named after it.
+        let mut refused = load(&import_handlers());
+        refused.writable.clear();
+        assert!(identify_in(&refused, COOKIE_HANDLER).is_err());
+        // A helper that is not handed the handler data is no helper.
+        let refused = patched(&import_handlers(), COOKIE_HANDLER + 6, &[0x30]);
+        assert!(identify_in(&refused, COOKIE_HANDLER).is_err());
     }
 
     #[test]

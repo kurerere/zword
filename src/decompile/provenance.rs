@@ -81,6 +81,11 @@ pub struct StoredCall {
     /// return register as it was.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keeps_result: bool,
+    /// The callee is the Microsoft x64 stack probe, recognised from its
+    /// code: the call keeps every register and `carried_register` holds
+    /// the size. With a constant size the text does not print it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stack_probe: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -218,6 +223,7 @@ pub fn build(
                     ArgPlace::Stack { .. } => None,
                 }),
                 keeps_result: call.keeps_result,
+                stack_probe: call.stack_probe,
             }
         })
         .collect();

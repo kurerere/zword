@@ -13,6 +13,7 @@ use base64::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
+use sha2_fast::{Digest as FastDigest, Sha256 as FastSha256};
 
 use crate::analysis::{AnalysisStatus, BoundaryConfidence};
 use crate::batch_pack;
@@ -79,7 +80,7 @@ pub(crate) const fn semantic_profile_for_ir(ir_version: u32) -> ProfileId {
         _ => SEMANTIC_PROFILE,
     }
 }
-const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const ANALYZER_VERSION: &str = identity_version!();
 pub const MAX_DECOMPILATION_PAGE_LINES: usize = 128;
 const MAX_CHUNK_BYTES: usize = 256 * 1024;
 const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
@@ -1312,6 +1313,7 @@ fn repair_cache_hint(
     if is_transient(&error) {
         return Err(error);
     }
+    #[allow(unused_mut)]
     let mut names = vec![index_path.to_owned(), index_path.with_extension("link")];
     #[cfg(windows)]
     names.push(index_path.with_extension("packref"));
@@ -1617,7 +1619,7 @@ fn verify_blobs(storage: &mut BlobStorage, manifest: &Manifest) -> Result<()> {
     let mut scratch = [0u8; 64 * 1024];
     for blob in manifest.hashed_blobs() {
         let mut source = storage.seek_blob(blob, 0)?;
-        let mut hasher = Sha256::new();
+        let mut hasher = FastSha256::new();
         let mut remaining = blob.bytes;
         while remaining > 0 {
             let bytes = remaining.min(scratch.len() as u64) as usize;
@@ -1625,8 +1627,13 @@ fn verify_blobs(storage: &mut BlobStorage, manifest: &Manifest) -> Result<()> {
             hasher.update(&scratch[..bytes]);
             remaining -= bytes as u64;
         }
+        let digest: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         ensure!(
-            format!("{:x}", hasher.finalize()) == blob.sha256,
+            digest == blob.sha256,
             "SHA-256 verification failed for semantic blob {}",
             blob.sha256
         );
@@ -3126,6 +3133,12 @@ fn sync_directory(_directory: &Path) -> Result<()> {
 /// argument reads   count; per function: address delta, mask of the
 ///                  argument registers it reads
 /// ```
+///
+/// Optional sections follow (see `Extension`): the PE32 i386 import thunks
+/// (`CalleeSource::pe32_import_thunk`), written only by a semantic row 84
+/// run that was told of one, and last the recognised Microsoft x64
+/// run-time routines (`CalleeSource::msvc_x64_helper`), written only by a
+/// use-types run that was told of one.
 mod callee_log {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -3133,7 +3146,9 @@ mod callee_log {
 
     use anyhow::{Context, Result, bail, ensure};
 
-    use crate::decompile::calls::{Callee, CalleeSource, ObjcArcRegister, Prototype, Start};
+    use crate::decompile::calls::{
+        Callee, CalleeSource, MsvcX64Helper, ObjcArcRegister, Pe32ImportThunk, Prototype, Start,
+    };
     use crate::decompile::library_types::BodySignature;
     use crate::decompile::return_uses::UnreadResult;
     use crate::ir::CallConvention;
@@ -3215,6 +3230,16 @@ mod callee_log {
         /// by function entry, as JSON. Encoded after the callee signatures,
         /// which are then written even when empty, only when there is one.
         unread_results: BTreeMap<u64, String>,
+        /// `CalleeSource::pe32_import_thunk` answers (semantic row 84), by
+        /// thunk: the slot, the library, then the name and the ordinal, each
+        /// with a presence flag. Encoded after the unread results, which
+        /// are then written even when empty, only when there is one.
+        pe32_thunks: BTreeMap<u64, Pe32ImportThunk>,
+        /// `CalleeSource::msvc_x64_helper` answers (the use-types layer),
+        /// by address, each as its code (`MsvcX64Helper::code`). Encoded
+        /// after the PE32 thunks, which are then written even when empty,
+        /// only when there is one.
+        msvc_x64_helpers: BTreeMap<u64, MsvcX64Helper>,
     }
 
     impl Extension {
@@ -3229,6 +3254,8 @@ mod callee_log {
                 && self.resource_notes.is_empty()
                 && self.body_signatures.is_empty()
                 && self.unread_results.is_empty()
+                && self.pe32_thunks.is_empty()
+                && self.msvc_x64_helpers.is_empty()
         }
 
         fn encode(&self, out: &mut Vec<u8>, entry: u64) {
@@ -3251,7 +3278,9 @@ mod callee_log {
                 push_str(out, name);
                 previous = row;
             }
-            let later = !self.unread_results.is_empty();
+            let helpers = !self.msvc_x64_helpers.is_empty();
+            let thunks = !self.pe32_thunks.is_empty() || helpers;
+            let later = !self.unread_results.is_empty() || thunks;
             if !self.objc_arc_registers.is_empty()
                 || !self.guard_dispatch.is_empty()
                 || !self.resource_notes.is_empty()
@@ -3287,6 +3316,39 @@ mod callee_log {
             }
             if later {
                 push_names(out, &self.unread_results, entry);
+            }
+            if thunks {
+                push_varint(out, self.pe32_thunks.len() as u64);
+                let mut previous = entry;
+                for (&thunk, answer) in &self.pe32_thunks {
+                    push_varint(out, zigzag(thunk.wrapping_sub(previous) as i64));
+                    push_varint(out, zigzag(answer.slot.wrapping_sub(entry) as i64));
+                    push_str(out, &answer.library);
+                    match &answer.name {
+                        Some(name) => {
+                            out.push(1);
+                            push_str(out, name);
+                        }
+                        None => out.push(0),
+                    }
+                    match answer.ordinal {
+                        Some(ordinal) => {
+                            out.push(1);
+                            push_varint(out, u64::from(ordinal));
+                        }
+                        None => out.push(0),
+                    }
+                    previous = thunk;
+                }
+            }
+            if helpers {
+                push_varint(out, self.msvc_x64_helpers.len() as u64);
+                let mut previous = entry;
+                for (&address, &helper) in &self.msvc_x64_helpers {
+                    push_varint(out, zigzag(address.wrapping_sub(previous) as i64));
+                    out.push(helper.code());
+                    previous = address;
+                }
             }
         }
 
@@ -3379,9 +3441,48 @@ mod callee_log {
                         .context("callee answer has an invalid unread result")?;
                     Ok(json)
                 })?;
+                // Empty only when a later section follows: one encoding.
+                ensure!(
+                    !answers.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty unread result section"
+                );
+                answers
+            };
+            let pe32_thunks = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    let slot = entry.wrapping_add(unzigzag(input.varint()?) as u64);
+                    let library = input.string()?;
+                    let name = input.option(Reader::string)?;
+                    let ordinal = input.option(|input| {
+                        u16::try_from(input.varint()?).context("import ordinal is too large")
+                    })?;
+                    Ok(Pe32ImportThunk {
+                        slot,
+                        library,
+                        name,
+                        ordinal,
+                    })
+                })?;
+                // Empty only when the run-time routines follow: one encoding.
+                ensure!(
+                    !answers.is_empty() || !input.0.is_empty(),
+                    "callee answers have an empty PE32 thunk section"
+                );
+                answers
+            };
+            let msvc_x64_helpers = if input.0.is_empty() {
+                BTreeMap::new()
+            } else {
+                let answers = read_keyed(input, entry, |input| {
+                    let code = input.byte()?;
+                    MsvcX64Helper::of_code(code)
+                        .context("callee answer has an unknown run-time routine")
+                })?;
                 ensure!(
                     !answers.is_empty(),
-                    "callee answers have an empty unread result section"
+                    "callee answers have an empty run-time routine section"
                 );
                 answers
             };
@@ -3396,6 +3497,8 @@ mod callee_log {
                 resource_notes,
                 body_signatures,
                 unread_results,
+                pe32_thunks,
+                msvc_x64_helpers,
             };
             ensure!(
                 !extension.is_empty(),
@@ -3765,6 +3868,14 @@ mod callee_log {
             self.extension.guard_dispatch.get(&slot) == Some(&1)
         }
 
+        fn pe32_import_thunk(&self, address: u64) -> Option<Pe32ImportThunk> {
+            self.extension.pe32_thunks.get(&address).cloned()
+        }
+
+        fn msvc_x64_helper(&self, address: u64) -> Option<MsvcX64Helper> {
+            self.extension.msvc_x64_helpers.get(&address).copied()
+        }
+
         /// The recorded answer alone: not derived from the recorded name,
         /// which the source that answered may have overridden.
         fn start(&self, address: u64) -> Option<Start> {
@@ -3876,6 +3987,30 @@ mod callee_log {
                     .extension
                     .guard_dispatch
                     .insert(slot, 1);
+            }
+            answer
+        }
+
+        fn pe32_import_thunk(&self, address: u64) -> Option<Pe32ImportThunk> {
+            let answer = self.inner.pe32_import_thunk(address);
+            if let Some(thunk) = &answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .pe32_thunks
+                    .insert(address, thunk.clone());
+            }
+            answer
+        }
+
+        fn msvc_x64_helper(&self, address: u64) -> Option<MsvcX64Helper> {
+            let answer = self.inner.msvc_x64_helper(address);
+            if let Some(helper) = answer {
+                self.log
+                    .borrow_mut()
+                    .extension
+                    .msvc_x64_helpers
+                    .insert(address, helper);
             }
             answer
         }
@@ -4288,6 +4423,116 @@ mod callee_log_tests {
         // A log a run without guard answers wrote keeps its encoding.
         let recording = Recording::new(&Guards);
         let _ = recording.guard_dispatch_start(0x4000);
+        assert_eq!(
+            recording.into_log().encode(0)?,
+            vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        Ok(())
+    }
+
+    /// The use-types layer's run-time routine answers replay from the log,
+    /// after every earlier optional section; a log without them keeps its
+    /// bytes.
+    #[test]
+    fn msvc_x64_helper_answers_round_trip_and_leave_other_logs_alone() -> Result<()> {
+        use crate::decompile::calls::MsvcX64Helper;
+        struct Helpers;
+        impl CalleeSource for Helpers {
+            fn msvc_x64_helper(&self, address: u64) -> Option<MsvcX64Helper> {
+                match address {
+                    0x1400019f0 => Some(MsvcX64Helper::CookieCheck),
+                    0x140027338 => Some(MsvcX64Helper::GsHandlerCheckCommon),
+                    0x140027440 => Some(MsvcX64Helper::StackProbe),
+                    _ => None,
+                }
+            }
+        }
+        let recording = Recording::new(&Helpers);
+        for address in [0x140027440, 0x1400019f0, 0x140027338] {
+            assert!(recording.msvc_x64_helper(address).is_some());
+        }
+        assert!(recording.msvc_x64_helper(0x140001000).is_none());
+        let log = recording.into_log();
+        let bytes = log.encode(0x140007570)?;
+        let replay = CalleeLog::decode(&bytes, 0x140007570)?;
+        assert_eq!(replay, log);
+        for address in [0x140027440, 0x1400019f0, 0x140027338, 0x140001000] {
+            assert_eq!(
+                replay.msvc_x64_helper(address),
+                Helpers.msvc_x64_helper(address)
+            );
+        }
+        // The last entry ends with the probe's code; a truncated section
+        // and an unknown code are refused.
+        assert_eq!(bytes.last(), Some(&MsvcX64Helper::StackProbe.code()));
+        assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], 0x140007570).is_err());
+        let mut invalid = bytes.clone();
+        *invalid.last_mut().unwrap() = 0x7f;
+        assert!(CalleeLog::decode(&invalid, 0x140007570).is_err());
+        // A log a run without such answers wrote keeps its encoding.
+        let recording = Recording::new(&Helpers);
+        let _ = recording.msvc_x64_helper(0x4000);
+        assert_eq!(
+            recording.into_log().encode(0)?,
+            vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        Ok(())
+    }
+
+    /// Row 84's PE32 import thunk answers replay from the log, after every
+    /// earlier optional section; a log without them keeps its bytes.
+    #[test]
+    fn pe32_thunk_answers_round_trip_and_leave_other_logs_alone() -> Result<()> {
+        use crate::decompile::calls::Pe32ImportThunk;
+        struct Thunks;
+        impl CalleeSource for Thunks {
+            fn pe32_import_thunk(&self, address: u64) -> Option<Pe32ImportThunk> {
+                match address {
+                    0x401040 => Some(Pe32ImportThunk {
+                        slot: 0x402064,
+                        library: "KERNEL32.dll".to_owned(),
+                        name: Some("CloseHandle".to_owned()),
+                        ordinal: None,
+                    }),
+                    0x401050 => Some(Pe32ImportThunk {
+                        slot: 0x402068,
+                        library: "WS2_32.dll".to_owned(),
+                        name: None,
+                        ordinal: Some(115),
+                    }),
+                    _ => None,
+                }
+            }
+        }
+        let recording = Recording::new(&Thunks);
+        assert!(recording.pe32_import_thunk(0x401040).is_some());
+        assert!(recording.pe32_import_thunk(0x401050).is_some());
+        assert!(recording.pe32_import_thunk(0x401000).is_none());
+        let log = recording.into_log();
+        let bytes = log.encode(0x401000)?;
+        let replay = CalleeLog::decode(&bytes, 0x401000)?;
+        assert_eq!(replay, log);
+        assert_eq!(
+            replay.pe32_import_thunk(0x401040),
+            Thunks.pe32_import_thunk(0x401040)
+        );
+        assert_eq!(
+            replay.pe32_import_thunk(0x401050),
+            Thunks.pe32_import_thunk(0x401050)
+        );
+        assert_eq!(replay.pe32_import_thunk(0x401000), None);
+        // A truncated section, and an invalid presence flag, are refused.
+        assert!(CalleeLog::decode(&bytes[..bytes.len() - 1], 0x401000).is_err());
+        // The last entry ends with the ordinal's presence flag (1) and the
+        // ordinal 115 in one byte.
+        assert_eq!(bytes[bytes.len() - 2..], [1, 115]);
+        let mut invalid = bytes.clone();
+        let flag = invalid.len() - 2;
+        invalid[flag] = 2;
+        assert!(CalleeLog::decode(&invalid, 0x401000).is_err());
+        // A log a run without thunk answers wrote keeps its encoding.
+        let recording = Recording::new(&Thunks);
+        let _ = recording.pe32_import_thunk(0x4000);
         assert_eq!(
             recording.into_log().encode(0)?,
             vec![4, 0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -5615,8 +5860,12 @@ mod tests {
         // Blob bytes and offsets do not depend on the package version.
         assert_eq!(blobs, GOLDEN_BLOBS);
         assert_eq!(pack.len(), GOLDEN_PACK_BYTES);
-        let versioned = |text: &str| text.replace("0.1.0", ANALYZER_VERSION);
-        assert_eq!(manifest, versioned(GOLDEN_MANIFEST));
+        // Unit tests derive every stored name under the version the baseline
+        // was recorded with (`identity_version!` in `src/lib.rs`), so the
+        // recorded manifest, cache name, artifact ID and pack digest are
+        // compared as they are under any package version.
+        assert_eq!(ANALYZER_VERSION, crate::RECORDED_UNDER);
+        assert_eq!(manifest, GOLDEN_MANIFEST);
         let directory = function_dir(&root.0, BINARY_ID, ENTRY)?;
         let cache_name = |profile: &SemanticProfile| {
             cache_path(&directory, GRAPH_ID, profile)
@@ -5626,14 +5875,12 @@ mod tests {
         };
         assert_eq!(
             cache_name(profile::legacy_for_ir(IR_SCHEMA_VERSION)),
-            Some(versioned(GOLDEN_CACHE_NAME))
+            Some(GOLDEN_CACHE_NAME.to_owned())
         );
-        if ANALYZER_VERSION == "0.1.0" {
-            // The artifact ID is the SHA-256 of the manifest, which embeds
-            // the package version the baseline was recorded with.
-            assert_eq!(saved.artifact_id, GOLDEN_ARTIFACT);
-            assert_eq!(format!("{:x}", Sha256::digest(&pack)), GOLDEN_PACK_SHA256);
-        }
+        // The artifact ID is the SHA-256 of the manifest, which embeds the
+        // version the baseline was recorded with.
+        assert_eq!(saved.artifact_id, GOLDEN_ARTIFACT);
+        assert_eq!(format!("{:x}", Sha256::digest(&pack)), GOLDEN_PACK_SHA256);
         // The pipeline's entry point writes the same bytes for a legacy run.
         let output = Output {
             profile: profile::legacy_for_ir(IR_SCHEMA_VERSION),
@@ -6009,7 +6256,7 @@ mod tests {
         let new = pipeline::run(&graph, &pipeline::Context::current());
         assert_eq!(
             profile::base_profile_id(new.profile.id),
-            profile::AARCH64_DIT_PROFILE
+            profile::SYSTEM_FLOAT_VALUES_PROFILE
         );
         assert!(new.profile.has_call_site_evidence());
         assert_eq!(new.ir.opaque_count, 0);
@@ -6310,8 +6557,8 @@ mod tests {
         let probe = profile::with_callee_types(output.profile);
         assert!(probe.id > u64::from(u32::MAX));
         assert_eq!(
-            profile::with_return_types(profile::with_names(profile::with_cast_types(
-                profile::with_array_types(probe)
+            profile::with_mba_add(profile::with_use_types(profile::with_return_types(
+                profile::with_names(profile::with_cast_types(profile::with_array_types(probe)))
             ))),
             pipeline::run(&graph, &pipeline::Context::current()).profile
         );
@@ -6580,26 +6827,27 @@ mod tests {
             });
             fs::write(dump, serde_json::to_vec_pretty(&report)?)?;
         }
-        if ANALYZER_VERSION == "0.1.0" {
-            // The artifact ID is the SHA-256 of the manifest, which embeds
-            // the package version the pins were recorded with.
-            let listing = actual
-                .iter()
-                .map(|(name, id)| format!("        (\"{name}\", \"{id}\"),"))
-                .collect::<Vec<_>>()
-                .join("\n");
+        // The artifact ID is the SHA-256 of the manifest, which embeds the
+        // version the pins were recorded with; unit tests derive it under
+        // that version (`identity_version!` in `src/lib.rs`), so the pins
+        // are compared under any package version.
+        assert_eq!(ANALYZER_VERSION, crate::RECORDED_UNDER);
+        let listing = actual
+            .iter()
+            .map(|(name, id)| format!("        (\"{name}\", \"{id}\"),"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            actual.len(),
+            PROFILE_36_PINS.len(),
+            "the artifacts are:\n{listing}"
+        );
+        for ((name, id), (pinned_name, pinned_id)) in actual.iter().zip(PROFILE_36_PINS) {
             assert_eq!(
-                actual.len(),
-                PROFILE_36_PINS.len(),
-                "the artifacts are:\n{listing}"
+                (name.as_str(), id.as_str()),
+                (*pinned_name, *pinned_id),
+                "profile 36 output moved; the artifacts are now:\n{listing}"
             );
-            for ((name, id), (pinned_name, pinned_id)) in actual.iter().zip(PROFILE_36_PINS) {
-                assert_eq!(
-                    (name.as_str(), id.as_str()),
-                    (*pinned_name, *pinned_id),
-                    "profile 36 output moved; the artifacts are now:\n{listing}"
-                );
-            }
         }
         Ok(())
     }

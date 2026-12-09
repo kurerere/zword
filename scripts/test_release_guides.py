@@ -1,8 +1,10 @@
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from release_guides import GUIDES, stage_guides, verify_links
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from release_guides import GUIDES, stage_guides, verify_links  # noqa: E402
 
 
 class ReleaseGuideTests(unittest.TestCase):

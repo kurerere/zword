@@ -1,6 +1,6 @@
 [package]
 name = "zword"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 # The oldest toolchain that builds every target with the locked dependencies
 # (ra_ap_* 0.0.360 declare 1.98); checked with `cargo +1.98.1 check --all-targets`.
@@ -17,7 +17,6 @@ exclude = [
     "benchmarks/headless-concurrency.duplicates.json",
     "benchmarks/headless-concurrency.json",
     "benchmarks/replay/borer-compare/testdata/onecall-replies.json",
-    "docs/preview-readiness.md",
     "tests/prototypes/benchmark_imports.tsv",
 ]
 
@@ -95,6 +94,11 @@ yaxpeax-arm = "0.4"
 # `deflate` would also pull the zopfli compressor, which nothing here calls.
 zip = { version = "9.7", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
+[dev-dependencies]
+# The body trait axum serves, for a test body that is written slowly
+# (src/bin/zword_mcp/security.rs). Already in the tree through axum.
+http-body = "1"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 nix = { version = "0.32", default-features = false, features = ["dir", "resource"] }
 
@@ -102,7 +106,7 @@ nix = { version = "0.32", default-features = false, features = ["dir", "resource
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_NetManagement", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 # Distribution builds: `cargo build --profile dist`. Binaries land in
 # target/dist/. Panics stay `unwind`: sweeps isolate a panicking function and

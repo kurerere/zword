@@ -25,6 +25,7 @@ pub(crate) const RV32_ARCHITECTURE: &str = "riscv32";
 /// ELF `e_machine` value of RISC-V.
 pub(crate) const EM_RISCV: u16 = 243;
 /// `EF_RISCV_RVC`: the image may contain compressed instructions.
+#[allow(dead_code)]
 pub(crate) const EF_RISCV_RVC: u32 = 0x1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -42,6 +43,7 @@ impl Xlen {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) const fn bits(self) -> u16 {
         match self {
             Self::Rv32 => 32,
@@ -196,6 +198,7 @@ impl Instruction {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn operands(&self) -> impl Iterator<Item = &Operand> {
         self.operands
             .iter()
@@ -208,6 +211,7 @@ impl Instruction {
 
     /// Text as `llvm-objdump -M no-aliases` prints it, without the symbol
     /// suffix of a branch target.
+    #[cfg(test)]
     pub(crate) fn canonical_text(&self) -> String {
         let mut text = String::with_capacity(32);
         text.push_str(self.compressed.unwrap_or(self.mnemonic));

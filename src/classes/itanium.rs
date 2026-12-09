@@ -15,6 +15,13 @@
 //!                        typeinfo, slot 0 (the address point), slot 1, ...
 //! ```
 //!
+//! In a PE32 i386 image (MinGW i686) every word above is 4 bytes: the name
+//! is at offset 4, an si base at 8, the vmi flags and count at 8 and 12,
+//! each vmi base entry is `{ typeinfo, i32 offset_flags }`, and the vtable's
+//! offset-to-top and typeinfo words are 4-byte slots. A word of such an
+//! image is read as an address only where the image lets it be one: when
+//! the image has base relocations, only where they list the word.
+//!
 //! Typeinfo objects are found where the image says so: a slot the loader
 //! binds to one of those three vtables (an ELF relocation, a Mach-O bind,
 //! a MinGW pseudo-relocation), a `_ZTI` symbol, or a word equal to one of
@@ -36,10 +43,21 @@ const VMI_CLASS: &str = "_ZTVN10__cxxabiv121__vmi_class_type_infoE";
 /// Largest magnitude of an offset-to-top accepted.
 const MAX_OFFSET_TO_TOP: i64 = 1 << 20;
 
+/// A symbol name without the underscore that 32-bit x86 COFF symbol tables
+/// put before every C name: `__ZTI5Shape` is `_ZTI5Shape`. A mangled
+/// Itanium name starts with `_Z`, so `__Z` can only be that decoration.
+pub(super) fn undecorated(name: &str) -> &str {
+    match name.strip_prefix('_') {
+        Some(rest) if rest.starts_with("_Z") => rest,
+        _ => name,
+    }
+}
+
 /// The typeinfo kind a bound vtable symbol names.
 fn kind_of(name: &str) -> Option<&'static str> {
     let name = name.split('@').next().unwrap_or(name);
     let name = name.strip_prefix("__imp_").unwrap_or(name);
+    let name = undecorated(name);
     match name {
         CLASS => Some("class"),
         SI_CLASS => Some("si_class"),
@@ -72,7 +90,7 @@ fn type_name(raw: &str) -> (String, bool) {
 fn typeinfo_symbol_name(symbol: &str) -> Option<String> {
     let symbol = symbol.split('@').next().unwrap_or(symbol);
     let symbol = symbol.strip_prefix("__imp_").unwrap_or(symbol);
-    let body = symbol.strip_prefix("_ZTI")?;
+    let body = undecorated(symbol).strip_prefix("_ZTI")?;
     demangle::itanium_type(body).or_else(|| Some(body.to_owned()))
 }
 
@@ -124,7 +142,9 @@ pub(super) fn mingw_pseudo_relocations(data: &mut Data, symbols: &Symbols, base:
                     let Some(slot_name) = symbols.imports.get(&import) else {
                         break;
                     };
-                    if flags & 0xff == 64 {
+                    // The row's bit size is a pointer's: 64, or 32 in a
+                    // PE32 image.
+                    if u64::from(flags & 0xff) == 8 * data.word {
                         found.push((slot, slot_name.to_owned()));
                     }
                     row += 12;
@@ -143,8 +163,115 @@ pub(super) fn mingw_pseudo_relocations(data: &mut Data, symbols: &Symbols, base:
     }
 }
 
-/// Typeinfo objects of the image, by address, with their kind.
-fn typeinfos(data: &Data, symbols: &Symbols) -> BTreeMap<u64, &'static str> {
+/// The three typeinfo classes' names as a typeinfo name field spells them
+/// (the bytes after `_ZTS`).
+const CLASS_NAME: &str = "N10__cxxabiv117__class_type_infoE";
+const SI_CLASS_NAME: &str = "N10__cxxabiv120__si_class_type_infoE";
+const VMI_CLASS_NAME: &str = "N10__cxxabiv121__vmi_class_type_infoE";
+
+/// Typeinfo objects of an image that defines the typeinfo classes itself,
+/// by address, with their kind, and whether a bound cut the scan.
+///
+/// A MinGW link against a static C++ runtime (libstdc++ or libc++abi linked
+/// in, common for self-contained executables) has no relocation, import or
+/// symbol that names the typeinfo classes' vtables: the linker wrote their
+/// addresses into the data. The image still states them:
+///
+/// ```text
+/// _ZTIN10__cxxabiv117__class_type_infoE:
+///     vptr, name = "N10__cxxabiv117__class_type_infoE"
+/// _ZTVN10__cxxabiv117__class_type_infoE:
+///     offset_to_top = 0, typeinfo = its _ZTI object, slot 0 (address point)
+/// ```
+///
+/// So a word equal to one of the three names is the name field of that
+/// class's typeinfo object (the object is one word before it); the vtable
+/// whose typeinfo word points at the object, with a zero offset-to-top
+/// before it, is the class's vtable; and a word equal to that vtable's
+/// address point is the first word of a typeinfo object of that kind. Every
+/// step is read from the image's bytes; no name is invented.
+pub(super) fn defined_typeinfos(data: &Data) -> (BTreeMap<u64, &'static str>, bool) {
+    const NAMES: [(&str, &str); 3] = [
+        (CLASS_NAME, "class"),
+        (SI_CLASS_NAME, "si_class"),
+        (VMI_CLASS_NAME, "vmi_class"),
+    ];
+    // Typeinfo objects of the typeinfo classes themselves.
+    let mut truncated = false;
+    let mut objects: BTreeMap<u64, &'static str> = BTreeMap::new();
+    for word in data.words() {
+        if objects.len() >= 64 {
+            truncated = true;
+            break;
+        }
+        let Some(value) = data.pointer(word) else {
+            continue;
+        };
+        let Some(object) = word.checked_sub(data.word) else {
+            continue;
+        };
+        for &(name, kind) in &NAMES {
+            let name = name.as_bytes();
+            if data
+                .bytes(value, name.len() + 1)
+                .is_some_and(|bytes| &bytes[..name.len()] == name && bytes[name.len()] == 0)
+            {
+                objects.insert(object, kind);
+            }
+        }
+    }
+    // The vtables of the typeinfo classes, by address point.
+    let mut kinds: BTreeMap<u64, &'static str> = BTreeMap::new();
+    if objects.is_empty() {
+        return (BTreeMap::new(), truncated);
+    }
+    for word in data.words() {
+        if kinds.len() >= 8 {
+            truncated = true;
+            break;
+        }
+        let Some(value) = data.pointer(word) else {
+            continue;
+        };
+        let Some(&kind) = objects.get(&value) else {
+            continue;
+        };
+        // A vtable's typeinfo word is preceded by its offset-to-top; the
+        // base class fields of other typeinfo objects are not.
+        let Some(previous) = word.checked_sub(data.word) else {
+            continue;
+        };
+        if data.raw_word(previous) != Some(0) {
+            continue;
+        }
+        if let Some(address) = word.checked_add(data.word) {
+            kinds.insert(address, kind);
+        }
+    }
+    let mut found = BTreeMap::new();
+    if kinds.is_empty() {
+        return (found, truncated);
+    }
+    // Typeinfo objects of these kinds: their first word is a kind's vtable
+    // address point.
+    for word in data.words() {
+        if found.len() >= MAX_CLASSES {
+            truncated = true;
+            break;
+        }
+        if let Some(value) = data.pointer(word)
+            && let Some(&kind) = kinds.get(&value)
+        {
+            found.insert(word, kind);
+        }
+    }
+    (found, truncated)
+}
+
+/// Typeinfo objects of the image, by address, with their kind, and whether
+/// a bound cut the scan.
+fn typeinfos(image: &Image, data: &Data, symbols: &Symbols) -> (BTreeMap<u64, &'static str>, bool) {
+    let mut truncated = false;
     let mut found = BTreeMap::new();
     for (&address, name) in &data.bound {
         if let Some(kind) = kind_of(name) {
@@ -166,7 +293,7 @@ fn typeinfos(data: &Data, symbols: &Symbols) -> BTreeMap<u64, &'static str> {
     for (&address, names) in &symbols.data {
         for name in names {
             if let Some(kind) = kind_of(name) {
-                defined.insert(address.wrapping_add(16), kind);
+                defined.insert(address.wrapping_add(2 * data.word), kind);
             }
         }
     }
@@ -181,7 +308,11 @@ fn typeinfos(data: &Data, symbols: &Symbols) -> BTreeMap<u64, &'static str> {
     }
     // `_ZTI` symbols whose first word names a class kind.
     for (&address, names) in &symbols.data {
-        if names.iter().any(|name| name.starts_with("_ZTI")) && !found.contains_key(&address) {
+        if names
+            .iter()
+            .any(|name| undecorated(name).starts_with("_ZTI"))
+            && !found.contains_key(&address)
+        {
             let kind = data
                 .bound(address)
                 .and_then(kind_of)
@@ -191,16 +322,26 @@ fn typeinfos(data: &Data, symbols: &Symbols) -> BTreeMap<u64, &'static str> {
             }
         }
     }
-    found
+    // A MinGW PE image that links the C++ runtime statically states the
+    // typeinfo classes in data alone (see [`defined_typeinfos`]); a bind or
+    // symbol that already gives an address's kind is kept.
+    if image.info.format == "pe" {
+        let (structural, cut) = defined_typeinfos(data);
+        truncated |= cut;
+        for (address, kind) in structural {
+            found.entry(address).or_insert(kind);
+        }
+    }
+    (found, truncated)
 }
 
 /// What a base pointer of a typeinfo names.
-enum BaseRef {
+pub(super) enum BaseRef {
     Local(u64),
     Imported(String),
 }
 
-fn base_ref(data: &Data, at: u64) -> Option<BaseRef> {
+pub(super) fn base_ref(data: &Data, at: u64) -> Option<BaseRef> {
     if data.defined.contains_key(&at) {
         return data.pointer(at).map(BaseRef::Local);
     }
@@ -209,16 +350,25 @@ fn base_ref(data: &Data, at: u64) -> Option<BaseRef> {
             typeinfo_symbol_name(name).unwrap_or_else(|| name.to_owned()),
         ));
     }
-    data.pointer(at).map(BaseRef::Local)
+    // A zero word is not a typeinfo object: the base is unreadable, not a
+    // class named after address zero.
+    data.pointer(at)
+        .filter(|&address| address != 0)
+        .map(BaseRef::Local)
 }
 
 pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut ClassModel) {
-    let found = typeinfos(data, symbols);
+    let (found, truncated) = typeinfos(image, data, symbols);
+    if truncated {
+        model.reason("more typeinfo objects or typeinfo-class vtables than are read");
+    }
     if found.is_empty() {
         return;
     }
     model.abi = Abi::Itanium;
     let arm64 = image.info.architecture == "aarch64";
+    // Bytes of a pointer; the layouts below are in these words.
+    let w = data.word;
     // Classes.
     let mut class_at: HashMap<u64, usize> = HashMap::new();
     let mut extents: Vec<(u64, u64)> = Vec::new();
@@ -238,7 +388,7 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
             );
             continue;
         }
-        let Some(mut name_at) = data.pointer(address + 8) else {
+        let Some(mut name_at) = data.pointer(address + w) else {
             continue;
         };
         if arm64 {
@@ -253,15 +403,15 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
         }
         let (name, demangled) = type_name(&raw);
         let count = if kind == "vmi_class" {
-            data.u32(address + 20).unwrap_or(0) as usize
+            data.u32(address + 2 * w + 4).unwrap_or(0) as usize
         } else {
             0
         };
         base_counts.insert(address, count);
         let size = match kind {
-            "class" => 16,
-            "si_class" => 24,
-            _ => 24 + 16 * count.min(MAX_BASES) as u64,
+            "class" => 2 * w,
+            "si_class" => 3 * w,
+            _ => 2 * w + 8 + 2 * w * count.min(MAX_BASES) as u64,
         };
         extents.push((address, address + size));
         class_at.insert(address, model.classes.len());
@@ -294,7 +444,7 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
     for (&address, &index) in &class_at {
         let kind = model.classes[index].kind;
         match kind {
-            Some("si_class") => match base_ref(data, address + 16).and_then(resolve) {
+            Some("si_class") => match base_ref(data, address + 2 * w).and_then(resolve) {
                 Some((name, class)) => model.classes[index].bases.push(Base {
                     name,
                     class,
@@ -302,7 +452,7 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
                     virtual_base: false,
                     public: true,
                     direct: true,
-                    evidence: address + 16,
+                    evidence: address + 2 * w,
                 }),
                 None => model.classes[index].bases_partial = true,
             },
@@ -312,15 +462,14 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
                     model.classes[index].bases_partial = true;
                 }
                 for base in 0..count.min(MAX_BASES) as u64 {
-                    let entry = address + 24 + 16 * base;
+                    let entry = address + 2 * w + 8 + 2 * w * base;
                     let (Some((name, class)), Some(flags)) = (
                         base_ref(data, entry).and_then(resolve),
-                        data.raw64(entry + 8),
+                        data.signed_word(entry + w),
                     ) else {
                         model.classes[index].bases_partial = true;
                         continue;
                     };
-                    let flags = flags as i64;
                     model.classes[index].bases.push(Base {
                         name,
                         class,
@@ -349,10 +498,10 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
         let Some(&class) = class_at.get(&value) else {
             continue;
         };
-        if inside_typeinfo(word) || word < 8 || data.relocated(word - 8) {
+        if inside_typeinfo(word) || word < w || data.relocated(word - w) {
             continue;
         }
-        let Some(offset_to_top) = data.raw64(word - 8).map(|raw| raw as i64) else {
+        let Some(offset_to_top) = data.signed_word(word - w) else {
             continue;
         };
         if offset_to_top > 0 || offset_to_top <= -MAX_OFFSET_TO_TOP || offset_to_top % 4 != 0 {
@@ -362,8 +511,14 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
     }
     let boundaries: HashSet<u64> = headers
         .iter()
-        .flat_map(|&(word, _, _)| [word - 8, word])
+        .flat_map(|&(word, _, _)| [word - w, word])
         .collect();
+    // The typeinfo words of each class's tables, ascending (the data words
+    // are walked in address order within a block).
+    let mut header_words: HashMap<usize, Vec<u64>> = HashMap::new();
+    for &(word, class, _) in &headers {
+        header_words.entry(class).or_default().push(word);
+    }
     let slot_at = |at: u64| -> Option<SlotTarget> {
         // A typeinfo object (its first word is bound too) ends a table.
         if inside_typeinfo(at) {
@@ -400,7 +555,7 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
             model.reason(format!("more than {MAX_VTABLES} vtables"));
             break;
         }
-        let table = word + 8;
+        let table = word + w;
         let mut slots = Vec::new();
         let mut end = "non_code_word";
         let mut slot = 0u64;
@@ -409,7 +564,7 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
                 end = "slot_bound";
                 break;
             }
-            let at = table + 8 * slot;
+            let at = table + w * slot;
             if boundaries.contains(&at) {
                 end = "next_table";
                 break;
@@ -421,11 +576,11 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
             }
             // Zero words between slots (GCC's destructors of an abstract
             // class) are kept when a slot follows within four words.
-            if data.raw64(at) == Some(0) && !data.relocated(at) {
+            if data.raw_word(at) == Some(0) && !data.relocated(at) {
                 let mut run = 1u64;
                 let mut resumes = false;
                 while run <= 4 {
-                    let next = at + 8 * run;
+                    let next = at + w * run;
                     if boundaries.contains(&next) {
                         break;
                     }
@@ -433,7 +588,7 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
                         resumes = true;
                         break;
                     }
-                    if data.raw64(next) != Some(0) || data.relocated(next) {
+                    if data.raw_word(next) != Some(0) || data.relocated(next) {
                         break;
                     }
                     run += 1;
@@ -446,7 +601,7 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
                     continue;
                 }
             }
-            if data.raw64(at).is_none() {
+            if data.raw_word(at).is_none() {
                 end = "unreadable";
             }
             break;
@@ -457,6 +612,22 @@ pub(super) fn read(image: &Image, data: &Data, symbols: &Symbols, model: &mut Cl
         if image.info.format == "elf"
             && slots.iter().all(|slot| *slot == SlotTarget::Null)
             && !data.relocated(word)
+        {
+            continue;
+        }
+        // In a PE32 image a zero word followed by a typeinfo address is
+        // also how an exception table lists a caught type after a
+        // catch-all (GCC writes those tables as absolute words). A table
+        // without a slot is a class's own only as the head of a group: a
+        // class with virtual bases and no virtual function of its own has
+        // one, and the next table of the same class follows it closely.
+        if w == 4
+            && slots.is_empty()
+            && !header_words.get(&class).is_some_and(|words| {
+                words
+                    .iter()
+                    .any(|&other| other > word && other - word <= 16 * w)
+            })
         {
             continue;
         }
@@ -482,6 +653,11 @@ pub(super) fn symbol_members(symbols: &Symbols, model: &mut ClassModel) {
     let mut seen: std::collections::HashMap<(usize, Member), std::collections::HashSet<u64>> =
         std::collections::HashMap::new();
     for (address, raw) in &symbols.functions {
+        let raw = if model.word() == 4 {
+            undecorated(raw)
+        } else {
+            raw.as_str()
+        };
         let (scope, text, structor) = if raw.starts_with("_Z") {
             let Some(symbol) = demangle::itanium_symbol(raw) else {
                 continue;

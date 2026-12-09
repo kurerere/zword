@@ -46,7 +46,7 @@ use crate::store;
 
 /// Version of the model's content: bump when [`super::build`] or anything
 /// it reads changes what it computes.
-pub const MODEL_VERSION: u32 = 1;
+pub const MODEL_VERSION: u32 = 3;
 /// Version of a function's virtual-call record: bump when
 /// [`super::virtual_calls`] or the rows `present` renders change.
 pub const CALLS_VERSION: u32 = 2;

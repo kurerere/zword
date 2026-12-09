@@ -138,8 +138,30 @@ impl Printer<'_> {
                 .then_some(v)
             }
             Op::Insert { .. } => self.zero_insert(id).map(|(_, v)| v),
+            Op::Extract { lo: 0, .. } => self.cut_of_extension(id),
             _ => None,
         }
+    }
+
+    /// The use-types layer: a cut, printed in place, of an extension
+    /// printed in place back to the width of the value extended
+    /// (`(uint32_t)(uint64_t)v` of a 32-bit `v`) is that value: the value
+    /// extended. None for anything else.
+    pub(super) fn cut_of_extension(&self, id: ValueId) -> Option<ValueId> {
+        if !self.use_types {
+            return None;
+        }
+        let Op::Extract { lo: 0, v } = self.function.value(id).op else {
+            return None;
+        };
+        if self.tree.var(v).is_some() || self.types.and_then(|types| types.buffer(v)).is_some() {
+            return None;
+        }
+        let Op::Ext { v: x, .. } = self.function.value(v).op else {
+            return None;
+        };
+        let bits = self.bits(id);
+        (is_standard(bits) && self.bits(x) == bits).then_some(x)
     }
 
     /// The innermost value of the chain of unsigned extensions printed in
@@ -192,6 +214,11 @@ impl Printer<'_> {
             self.cite(line, link);
             if let Some((into, _)) = self.zero_insert(link) {
                 self.cite(line, into);
+            }
+            if self.cut_of_extension(link).is_some()
+                && let Op::Extract { v, .. } = self.function.value(link).op
+            {
+                self.cite(line, v);
             }
             match self.zext_link(link) {
                 Some(next) => link = next,
@@ -317,5 +344,200 @@ impl Printer<'_> {
         } else {
             self.operand(line, shown, UNARY);
         }
+    }
+
+    /// The use-types layer: a constant printed as the address of a named
+    /// datum, given to a typed pointer, is that address as it is: `&name`,
+    /// without the integer cast a value read needs. False when `id` is no
+    /// such constant.
+    pub(super) fn data_address_pointer(
+        &mut self,
+        line: &mut Line,
+        id: ValueId,
+        operation: bool,
+    ) -> bool {
+        if !self.use_types || (!operation && self.tree.var(id).is_some()) {
+            return false;
+        }
+        let value = self.function.value(id);
+        if !matches!(value.op, Op::Const(_)) {
+            return false;
+        }
+        let Some(shown) = self.calls.constants.get(id) else {
+            return false;
+        };
+        if shown.shape != super::super::literals::Shape::Name {
+            return false;
+        }
+        let Some(bare) =
+            crate::decompile::inferred_types::bare_data_address(&shown.text, value.bits)
+        else {
+            return false;
+        };
+        let bare = bare.to_owned();
+        let comment = shown.comment.clone();
+        let (kind, entity) = super::super::literals::token_of(shown);
+        self.token_with(
+            line,
+            &bare,
+            kind,
+            value.origin,
+            value.basis.weakest(Basis::Assumed),
+            entity,
+            None,
+        );
+        line.text.push_str(&comment);
+        true
+    }
+
+    /// The operand of a negation (`-x`, or `0 - x` with a literal 0).
+    fn negated(&self, id: ValueId) -> Option<ValueId> {
+        match self.function.value(id).op {
+            Op::Neg(x) => Some(x),
+            Op::Bin(BinaryOp::Subtract, zero, x)
+                if zero != x
+                    && self.tree.var(zero).is_none()
+                    && self.calls.constants.get(zero).is_none()
+                    && self.constant(zero) == Some(0) =>
+            {
+                Some(x)
+            }
+            _ => None,
+        }
+    }
+
+    /// The use-types layer: a negation of a negation printed in place
+    /// (`0 - (0 - x)`, `-(-x)`) is `x` modulo 2^N: the inner negation and
+    /// the value negated.
+    pub(super) fn double_negation(&self, id: ValueId) -> Option<(ValueId, ValueId)> {
+        if !self.use_types {
+            return None;
+        }
+        let value = self.function.value(id);
+        if value.class != Class::Int || self.readable_idiom(id) {
+            return None;
+        }
+        let inner = self.negated(id)?;
+        if self.tree.var(inner).is_some() || self.function.value(inner).op.is_leaf() {
+            return None;
+        }
+        let x = self.negated(inner)?;
+        (self.bits(inner) == value.bits && self.bits(x) == value.bits).then_some((inner, x))
+    }
+
+    /// Cite a negation `double_negation` does not print: the operation and
+    /// its literal 0.
+    pub(super) fn cite_negation_on(&mut self, line: &mut Line, id: ValueId) {
+        self.cite(line, id);
+        if let Op::Bin(BinaryOp::Subtract, zero, _) = self.function.value(id).op {
+            self.cite(line, zero);
+        }
+    }
+
+    /// The folds of the use-types layer, printed in place of the
+    /// operation `id`: a double negation as the value negated. False when
+    /// none applies.
+    pub(super) fn folded_operation(&mut self, line: &mut Line, id: ValueId, min: u8) -> bool {
+        let Some((inner, x)) = self.double_negation(id) else {
+            return false;
+        };
+        self.cite_negation_on(line, id);
+        self.cite_negation_on(line, inner);
+        self.operand(line, x, min);
+        true
+    }
+
+    /// The use-types layer: a lane of a constant repeated across a value
+    /// (`__repeat_lane_lane_bits64_128(0)`) is the constant it makes, when
+    /// that fits a literal. False when `id` is no such repetition.
+    pub(super) fn repeated_constant(&mut self, line: &mut Line, id: ValueId) -> bool {
+        if !self.use_types {
+            return false;
+        }
+        let function = self.function;
+        let value = function.value(id);
+        let Op::Intrinsic { name, args } = &value.op else {
+            return false;
+        };
+        let Some(IntrinsicDef::Value {
+            op: crate::decompile::hir::ValueOp::RepeatLane { lane_bits },
+        }) = function.intrinsics.get(*name as usize)
+        else {
+            return false;
+        };
+        let [lane] = args.as_ref() else {
+            return false;
+        };
+        let lane_bits = *lane_bits;
+        if lane_bits == 0
+            || lane_bits > value.bits
+            || value.bits % lane_bits != 0
+            || self.tree.var(*lane).is_some()
+            || self.calls.constants.get(*lane).is_some()
+        {
+            return false;
+        }
+        let Some(constant) = self.constant(*lane) else {
+            return false;
+        };
+        let part = constant & mask(lane_bits);
+        let mut whole = 0u128;
+        for index in 0..value.bits / lane_bits {
+            whole |= part << (index * lane_bits);
+        }
+        if whole > u128::from(u64::MAX) {
+            return false;
+        }
+        self.cite(line, *lane);
+        self.token(
+            line,
+            &literal(whole),
+            TokenKind::Literal,
+            value.origin,
+            value.basis,
+        );
+        true
+    }
+
+    /// The use-types layer: a 64-bit literal (no name, no variable) printed
+    /// with the `ull` suffix, which makes it an unsigned 64-bit number as
+    /// `(uint64_t)` does. False when `id` is none or `bits` is not 64.
+    pub(super) fn unsigned_literal(&mut self, line: &mut Line, id: ValueId, bits: u16) -> bool {
+        if !self.use_types
+            || bits != 64
+            || self.tree.var(id).is_some()
+            || self.calls.constants.get(id).is_some()
+        {
+            return false;
+        }
+        let Some(constant) = self.constant(id) else {
+            return false;
+        };
+        let value = self.function.value(id);
+        let text = format!("{}ull", literal(constant));
+        self.token(line, &text, TokenKind::Literal, value.origin, value.basis);
+        true
+    }
+
+    /// The use-types layer: the count of a shift masked to the width
+    /// (`(n & 0x3f)`) needs only its low bits, so an unsigned extension of
+    /// an integer printed in place is the value extended (cited). Returns
+    /// what to print as the count.
+    pub(super) fn masked_count(&mut self, line: &mut Line, count: ValueId) -> ValueId {
+        if !self.use_types || self.tree.var(count).is_some() {
+            return count;
+        }
+        let Op::Ext { signed: false, v } = self.function.value(count).op else {
+            return count;
+        };
+        let integer = matches!(
+            self.printed_type(v, false),
+            CTy::U(_) | CTy::S(_) | CTy::I(_)
+        );
+        if !is_standard(self.bits(v)) || !integer || self.readable_idiom(count) {
+            return count;
+        }
+        self.cite(line, count);
+        v
     }
 }

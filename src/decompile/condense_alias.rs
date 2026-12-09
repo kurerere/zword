@@ -150,7 +150,7 @@ enum Derivation {
 fn stack_derived(function: &Function, sp: VarId) -> Vec<Derivation> {
     let count = function.values.len();
     let mut state = vec![Derivation::None; count];
-    let mut users: Vec<Vec<ValueId>> = vec![Vec::new(); count];
+    let mut users: super::by_value::ByValue<ValueId> = Default::default();
     let mut work: Vec<ValueId> = Vec::new();
     for (id, value) in function.values.iter().enumerate() {
         let id = id as ValueId;
@@ -165,16 +165,13 @@ fn stack_derived(function: &Function, sp: VarId) -> Vec<Derivation> {
             }
             _ => {}
         }
-        value.op.for_each_operand(|operand| {
-            if let Some(list) = users.get_mut(operand as usize) {
-                list.push(id);
-            }
-        });
+        value.op.for_each_operand(|operand| users.push(operand, id));
     }
+    users.settle();
     let entry_based =
         |id: ValueId| matches!(split(function, id), Some((Base::Entry(var), _)) if var == sp);
     while let Some(id) = work.pop() {
-        for &user in &users[id as usize] {
+        for &user in users.of(id) {
             let value = function.value(user);
             let get = |operand: ValueId| {
                 state
@@ -227,7 +224,8 @@ fn stack_derived(function: &Function, sp: VarId) -> Vec<Derivation> {
 impl Aliasing {
     pub(crate) fn new(function: &Function, convention: Option<CallConvention>) -> Self {
         let mut rmw = vec![false; function.values.len()];
-        // (address, instruction) -> (accesses, has a load, has a store)
+        // (address, instruction) -> (accesses, has a load, has a store).
+        // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
         let mut halves: HashMap<(ValueId, u32), (Vec<ValueId>, bool, bool)> = HashMap::new();
         for block in &function.blocks {
             for &id in &block.body {

@@ -285,13 +285,16 @@ fn export_private_windows(session: &Session<'_>, path: &Path) -> Result<(u64, us
 
 #[cfg(target_os = "macos")]
 fn export_private_macos(session: &Session<'_>, path: &Path) -> Result<(u64, usize, u64)> {
-    macos_path_trust::admit_original_path(path, ObjectKind::ConfidentialFile, true)?;
+    macos_path_trust::admit_original_path(path, ObjectKind::ConfidentialFile, true)
+        .with_context(|| macos_path_trust::refusal("annotation export file", path))?;
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    macos_path_trust::admit_original_path(parent, ObjectKind::ContainerForConfidentialFile, false)?;
-    let held = macos_path_trust::admit_open_path(parent, ObjectKind::ContainerForConfidentialFile)?;
+    macos_path_trust::admit_original_path(parent, ObjectKind::ContainerForConfidentialFile, false)
+        .with_context(|| macos_path_trust::refusal("annotation export directory", parent))?;
+    let held = macos_path_trust::admit_open_path(parent, ObjectKind::ContainerForConfidentialFile)
+        .with_context(|| macos_path_trust::refusal("annotation export directory", parent))?;
     let parent_metadata = held.metadata()?;
     ensure!(
         parent_metadata.uid() == super::annotation_euid() && parent_metadata.mode() & 0o022 == 0,
@@ -300,7 +303,10 @@ fn export_private_macos(session: &Session<'_>, path: &Path) -> Result<(u64, usiz
     match macos_path_trust::admit_open_path(path, ObjectKind::ConfidentialFile) {
         Ok(existing) => super::private_annotation_file(&existing)?,
         Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("admitting existing annotation export"),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| macos_path_trust::refusal("existing annotation export", path));
+        }
     }
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
@@ -331,7 +337,8 @@ fn export_private_macos(session: &Session<'_>, path: &Path) -> Result<(u64, usiz
                 && written.len() == output.2,
             "annotation export staging file changed"
         );
-        macos_path_trust::admit_fd(held.as_raw_fd(), ObjectKind::ContainerForConfidentialFile)?;
+        macos_path_trust::admit_fd(held.as_raw_fd(), ObjectKind::ContainerForConfidentialFile)
+            .with_context(|| macos_path_trust::refusal("annotation export directory", parent))?;
         let current_parent = fs::symlink_metadata(parent)?;
         ensure!(
             current_parent.is_dir()
@@ -341,7 +348,8 @@ fn export_private_macos(session: &Session<'_>, path: &Path) -> Result<(u64, usiz
             "annotation export directory changed before publication"
         );
         fs::rename(&staged, path)?;
-        let published = macos_path_trust::admit_open_path(path, ObjectKind::ConfidentialFile)?;
+        let published = macos_path_trust::admit_open_path(path, ObjectKind::ConfidentialFile)
+            .with_context(|| macos_path_trust::refusal("published annotation export", path))?;
         super::private_annotation_file(&published)?;
         let final_metadata = published.metadata()?;
         ensure!(
@@ -408,9 +416,21 @@ mod private_windows_export_tests {
         let unsafe_dir = parent.join("unsafe-output");
         fs::create_dir(&unsafe_dir)?;
         grant(&unsafe_dir, "M")?;
+        // Strict mode refuses a folder that others can change. The
+        // default writes there, and the file is private all the same.
         let refused = unsafe_dir.join("annotations.json");
-        assert!(export_private_windows(&session, &refused).is_err());
+        assert!(
+            crate::windows_path_trust::with_strict_path_trust(true, || {
+                export_private_windows(&session, &refused)
+            })
+            .is_err()
+        );
         assert!(!refused.exists());
+        let shared = crate::windows_path_trust::with_strict_path_trust(false, || {
+            export_private_windows(&session, &refused)
+        })?;
+        assert_eq!(shared.2, exported.2);
+        windows_profile::verify_private_file(&fs::File::open(&refused)?)?;
         fs::remove_dir_all(parent)?;
         Ok(())
     }

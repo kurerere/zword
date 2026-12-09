@@ -610,3 +610,193 @@ fn a_continuation_without_a_call_keeps_row_73() {
     assert!(!has_continuations(&graph));
     assert!(!profile::graph_has_pe_x64_call(&graph));
 }
+
+/// A continuation whose code branches to an unrelated `if` arm, and, after
+/// a call that does not return in that arm, another continuation's entry.
+/// The first continuation's routine must not absorb the second's code.
+fn two_continuations() -> FunctionGraph {
+    const JOIN: u64 = ENTRY + 0x10;
+    const H: u64 = ENTRY + 0x20;
+    const H_ELSE: u64 = H + 8;
+    const THROW: u64 = ENTRY + 0x30;
+    const CATCH2: u64 = THROW + 5;
+    let entry = Block {
+        start: ENTRY,
+        instructions: vec![
+            record(ENTRY, &[0x48, 0x83, 0xec, 0x28], "next", &[ENTRY + 4]),
+            record(ENTRY + 4, &[0x90], "next", &[ENTRY + 5]),
+            record(ENTRY + 5, &[0xeb, 0x09], "branch", &[JOIN]),
+        ],
+        successors: vec![JOIN],
+    };
+    let join = Block {
+        start: JOIN,
+        instructions: vec![
+            record(JOIN, &[0x48, 0x83, 0xc4, 0x28], "next", &[JOIN + 4]),
+            record(JOIN + 4, &[0xc3], "return", &[]),
+        ],
+        successors: Vec::new(),
+    };
+    let head = Block {
+        start: H,
+        instructions: vec![
+            record(H, &[0x48, 0x3d, 0xf7, 0xff, 0xff, 0xff], "next", &[H + 6]),
+            record(H + 6, &[0x73, 0x08], "conditional_branch", &[THROW, H_ELSE]),
+        ],
+        successors: vec![THROW, H_ELSE],
+    };
+    let otherwise = Block {
+        start: H_ELSE,
+        instructions: vec![record(H_ELSE, &[0xeb, 0xe6], "branch", &[JOIN])],
+        successors: vec![JOIN],
+    };
+    let arm = Block {
+        start: THROW,
+        instructions: vec![record(
+            THROW,
+            &[0xe8, 0xcb, 0x0f, 0x00, 0x00],
+            "call",
+            &[CATCH2],
+        )],
+        successors: vec![CATCH2],
+    };
+    // The second continuation is a block of its own, as the analyzer's
+    // continuation leader split makes it.
+    let catch2 = Block {
+        start: CATCH2,
+        instructions: vec![
+            record(
+                CATCH2,
+                &[0xb8, 0x01, 0x00, 0x00, 0x00],
+                "next",
+                &[CATCH2 + 5],
+            ),
+            record(CATCH2 + 5, &[0xc3], "return", &[]),
+        ],
+        successors: Vec::new(),
+    };
+    FunctionGraph {
+        schema_version: 1,
+        stage: "reachable_disassembly".to_owned(),
+        format: "pe".to_owned(),
+        architecture: "x86_64".to_owned(),
+        arm_mode: None,
+        entry: ENTRY,
+        limits: Limits {
+            max_instructions: 64,
+            max_blocks: 16,
+        },
+        status: AnalysisStatus::Partial,
+        boundary_confidence: BoundaryConfidence::Verified,
+        instruction_count: 11,
+        blocks: vec![entry, join],
+        exception_cleanup: Some(Box::new(ExceptionCleanup {
+            evidence: ExceptionCleanupEvidence {
+                ordinary_block_count: 2,
+                code_end: ENTRY + 0x300,
+                descriptor_file_offset: 0x6000,
+                descriptor_bytes: "001000001810000000400000".to_owned(),
+                lsda_address: None,
+                lsda_file_offset: None,
+                macho_lsda_type_table: None,
+                pe_scope_table: Some(fh4(&[H, CATCH2])),
+                go_recovery: None,
+                call_sites: Vec::new(),
+                status: AnalysisStatus::Partial,
+                call_targets: Vec::new(),
+            },
+            blocks: vec![head, otherwise, arm, catch2],
+        })),
+        call_targets: vec![0x1_4000_2000],
+        warnings: vec![CONTINUATION_ENTRY_WARNING.to_owned()],
+    }
+}
+
+#[test]
+fn a_continuation_ends_where_another_continuation_starts() {
+    const H: u64 = ENTRY + 0x20;
+    const THROW: u64 = ENTRY + 0x30;
+    const CATCH2: u64 = THROW + 5;
+    let graph = two_continuations();
+    let sections = sections(&graph);
+    let [head, catch] = sections.as_slice() else {
+        panic!("two continuations");
+    };
+    assert_eq!((head.address, catch.address), (H, CATCH2));
+    // The first continuation's arm ends at the second continuation: the
+    // call before the catch body gets no fallthrough into it.
+    let first = head.graph.as_ref().unwrap();
+    let arm = first
+        .blocks
+        .iter()
+        .find(|block| block.start == THROW)
+        .expect("the arm");
+    assert_eq!(arm.instructions.len(), 1, "{:?}", arm.instructions);
+    assert_eq!(arm.successors, [CATCH2]);
+    assert!(
+        !first
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|instruction| instruction.address == CATCH2),
+        "the catch body is not part of the first routine"
+    );
+    // The catch continuation still shows its own code.
+    let catch_graph = catch.graph.as_ref().unwrap();
+    assert!(
+        catch_graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|instruction| instruction.address == CATCH2),
+    );
+    assert!(
+        catch_graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|instruction| instruction.address == CATCH2 + 5),
+    );
+    // No instruction is rendered in two routines.
+    let first_addresses: Vec<u64> = first
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .map(|instruction| instruction.address)
+        .collect();
+    for instruction in catch_graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+    {
+        assert!(
+            !first_addresses.contains(&instruction.address),
+            "0x{:x} is in both routines",
+            instruction.address
+        );
+    }
+
+    let now = run(&graph);
+    let text = now.text();
+    let head_name = format!("exception_continuation_{H:x}(");
+    let catch_name = format!("exception_continuation_{CATCH2:x}(");
+    let head_start = text.find(&head_name).unwrap_or_else(|| panic!("{text}"));
+    let catch_start = text.find(&catch_name).unwrap_or_else(|| panic!("{text}"));
+    assert!(head_start < catch_start, "{text}");
+    // The arm's text stops at the call; the catch body is not printed
+    // under the unrelated branch.
+    let head_text = &text[head_start..catch_start];
+    assert!(!head_text.contains("return 1;"), "{head_text}");
+    assert!(text[catch_start..].contains("return 1;"), "{text}");
+    // An edge into another continuation is not free: the function stays
+    // partial and says where the routine goes.
+    assert_eq!(now.status, DecompilationStatus::Partial, "{text}");
+    let reason = format!(
+        "the recovered control flow at exception continuation 0x{H:x} reaches exception continuation 0x{CATCH2:x}; its code is analyzed as a separate routine, and the transfer is not modeled"
+    );
+    assert!(
+        reasons(&now).contains(&reason.as_str()),
+        "{:?}",
+        now.unknowns
+    );
+}

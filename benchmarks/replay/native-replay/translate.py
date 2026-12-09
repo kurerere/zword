@@ -312,6 +312,9 @@ def rewrite_indirect(text, abi=None):
         start, close, target = hit
         args_close = matching(text, close + 1)
         args = [a for a in split_args(text[close + 2:args_close]) if a.strip()]
+        # `(*e)(?)`: zword states that it does not know the arguments, as for
+        # a named call (see `call` in `translate`): none is passed or compared.
+        args = [a for a in args if a.strip() not in ("?", "...")]
         args, outs = split_results(args) if abi is not None else (args, [])
         if outs:
             call = call_with_results(
@@ -358,7 +361,14 @@ def wrapper(function, params, return_type, abi, unit_prelude=""):
     integer_index = 0
     for position, (place, ctype) in enumerate(params):
         floating = ctype.strip() in ("float", "double")
-        if isinstance(place, str):
+        if isinstance(place, str) and re.match(r"(xmm|v)[0-9]+$", place):
+            # A vector register the text names as a parameter (the entry
+            # values of a variadic prologue's register save area): the
+            # harness zeroes every vector register at entry in both runs,
+            # so its value is 0.
+            args.append(f"({ctype})0")
+            continue
+        elif isinstance(place, str):
             index = regs.index(place)
             value = f"zr_entry.gpr[{index}]"
         elif place[0] == "stack":
@@ -407,8 +417,30 @@ def return_bits_line(ctype):
     return f"const int zr_return_bits = 8 * sizeof({ctype});\n"
 
 
-def function_values(body):
-    """`sub_<hex>` used as a value, not called, is that function's address."""
+# The use-types layer declares a slot or a global that holds only functions'
+# addresses `code_ptr_t` (zword.h) and stores a function designator to it
+# without a cast (`g_1400353a0 = sub_140005460;`).
+ZW_CODE_DECL = re.compile(r"^[ \t]*(?:extern )?code_ptr_t ([^;\n]*);[ \t]*$", re.M)
+
+
+def code_pointer_names(text):
+    """The names the text declares `code_ptr_t`."""
+    names = set()
+    for mo in ZW_CODE_DECL.finditer(text):
+        for item in mo.group(1).split(","):
+            name = re.match(r"\s*([A-Za-z_]\w*)", item)
+            if name:
+                names.add(name.group(1))
+    return names
+
+
+def function_values(body, code_names=()):
+    """`sub_<hex>` used as a value, not called, is that function's address:
+    a code pointer where it is stored to one of `code_names`, the names
+    declared `code_ptr_t`, and an integer everywhere else."""
+    for name in sorted(code_names):
+        body = re.sub(rf"(?m)^([ \t]*{re.escape(name)} = )sub_([0-9a-f]+)\b(?=\s*;)",
+                      r"\1((code_ptr_t)0x\2ULL)", body)
     return re.sub(r"\bsub_([0-9a-f]+)\b(?!\s*\()", r"((zr_u64)0x\1ULL)", body)
 
 
@@ -504,7 +536,7 @@ ZW_FAMILIES = [
 ]
 ZW_EFFECT = re.compile(r"__((?:x86|aarch64|arm32)_\w+)$")
 ZW_STOPS = {"__opaque", "__unknown_continuation", "__jump_indirect", "__jump_unrecovered", "__continue_in_parent", "__trap", "__no_fallthrough",
-            "__switch", "__unrecovered_call", "__invalid_exit", "__invalid_statement", "__invalid_intrinsic",
+            "__switch", "__unrecovered_call", "__int2c", "__invalid_exit", "__invalid_statement", "__invalid_intrinsic",
             "__invalid_operand", "__invalid_leaf", "__slot_address"}
 UNCERTAIN = "ZR_UNCERTAIN_ARGUMENT"
 # The return type is any type zword prints: `uint64_t`, `void`, a narrower
@@ -676,6 +708,15 @@ ZW_CONSTANTS = [
      lambda m: f"((zr_u64){m.group(1)}ULL)"),
     (re.compile(r'(?<!&)&[A-Za-z_]\w* /\* (0x[0-9a-f]+) \*/'),
      lambda m: f"((zr_u64){m.group(1)}ULL)"),
+    # The use-types layer: a load of a Mach-O `__got` entry bound to an
+    # import prints as the import's address with the entry's address after
+    # it (`&kCFAllocatorDefault /* 0x3e3e38, import pointer */`). The import
+    # has no address in the image: the replay reads the entry, as the load
+    # the name stands for did.
+    (re.compile(r'\(uint64_t\)&[A-Za-z_]\w* /\* (0x[0-9a-f]+), import pointer \*/'),
+     lambda m: f"((uint64_t)*(zr_u64*){m.group(1)}ULL)"),
+    (re.compile(r'(?<!&)&[A-Za-z_]\w* /\* (0x[0-9a-f]+), import pointer \*/'),
+     lambda m: f"(*(zr_u64*){m.group(1)}ULL)"),
     # The names layer (docs/pseudocode-semantics.md "Names for addresses"):
     # an import thunk by its import's name, a Mach-O constant CFString, and
     # a mapped data address `&g_<hex>` are their addresses.
@@ -692,6 +733,38 @@ ZW_CONSTANTS = [
     (re.compile(r'(?<!&)&g_([0-9a-f]+)\b(?!\s*[\[.])'),
      lambda m: f"((zr_u64)0x{m.group(1)}ULL)"),
 ]
+
+
+# The use-types layer names a global or an array by the data symbol at its
+# address, which the comment after each declared name keeps
+# (`extern uint64_t PyExc_TypeError /* 0xa37200 */;`,
+# `extern uint8_t _Py_ctype_table[] /* 0x78c240 */;`).
+# A line may also declare globals named by their addresses after them
+# (`extern uint64_t PyExc_OverflowError /* 0xa31a60 */, g_73d028;`).
+ZW_SYMBOL_ITEM = r"(?:[A-Za-z_]\w*(?:\[\])? /\* 0x[0-9a-f]+ \*/|g_[0-9a-f]+)"
+ZW_SYMBOL_DECL = re.compile(
+    r"^[ 	]*extern ((?:const |unsigned |signed |struct |union |enum )*[A-Za-z_]\w*(?: \*+|\s))\s*"
+    rf"((?:{ZW_SYMBOL_ITEM}, )*[A-Za-z_]\w*(?:\[\])? /\* 0x[0-9a-f]+ \*/(?:, {ZW_SYMBOL_ITEM})*);[ 	]*$", re.M)
+ZW_SYMBOL_NAME = re.compile(r"([A-Za-z_]\w*)(\[\])? /\* (0x[0-9a-f]+) \*/|\bg_([0-9a-f]+)\b")
+
+
+def zword_symbol_globals(text):
+    """Text without the declarations of globals and arrays named by data
+    symbols, and the macros that make each name the object at its address."""
+    defines = []
+
+    def declared(mo):
+        ty = mo.group(1).strip()
+        for name, array, address, hex_ in ZW_SYMBOL_NAME.findall(mo.group(2)):
+            if hex_:
+                defines.append(f"#define g_{hex_} (*({ty}*)0x{hex_}ULL)")
+            elif array:
+                defines.append(f"#define {name} (({ty}*){address}ULL)")
+            else:
+                defines.append(f"#define {name} (*({ty}*){address}ULL)")
+        return ""
+
+    return ZW_SYMBOL_DECL.sub(declared, text), defines
 
 
 def zword_constants(text):
@@ -725,20 +798,32 @@ def zword_llp64_longs(text):
 
 
 ZW_STRUCT = re.compile(r"^struct (s_[0-9a-f]+_\d+) \{\n(.*?)^\};", re.M | re.S)
-ZW_FIELD = re.compile(r"^\s*(?:uint(?:8|16|32|64)_t |struct s_[0-9a-f]+_\d+ \*)field_([0-9a-f]+);", re.M)
+ZW_FIELD = re.compile(r"^\s*(?:uint(?:8|16|32|64|128)_t |struct s_[0-9a-f]+_\d+ \*)field_([0-9a-f]+)"
+                      r"(?: __attribute__\(\(packed\)\))?;", re.M)
+ZW_TAIL_PAD = re.compile(r"^\s*uint8_t pad_([0-9a-f]+)\[(0x[0-9a-f]+|\d+)\];\s*\Z", re.M)
 
 
 def zword_struct_asserts(body):
     """The structures zword's struct-types layer defines above the function
     (`struct s_<entry>_<n> { uint8_t pad_0[0x10]; uint32_t field_10; };`),
     each followed by static assertions that every field sits at the byte
-    offset its name states: the offset the instructions access."""
+    offset its name states: the offset the instructions access. A field may
+    be declared `__attribute__((packed))` (a frame object whose fields are
+    not at multiples of their width, such as an `os_log` argument buffer).
+    A definition that ends with padding is a frame object's (`struct
+    s_<entry>_<n> local_48;`): its size is asserted too, the bytes of the
+    object whose address the text gives to callees."""
     def asserts(mo):
         name = mo.group(1)
-        return mo.group(0) + "".join(
+        out = mo.group(0) + "".join(
             f"\n_Static_assert(__builtin_offsetof(struct {name}, field_{offset}) == 0x{offset}, "
             f"\"{name}.field_{offset}\");"
             for offset in ZW_FIELD.findall(mo.group(2)))
+        tail = ZW_TAIL_PAD.search(mo.group(2))
+        if tail:
+            size = int(tail.group(1), 16) + int(tail.group(2), 0)
+            out += f"\n_Static_assert(sizeof(struct {name}) == {size:#x}, \"{name} size\");"
+        return out
     return ZW_STRUCT.sub(asserts, body)
 
 
@@ -749,6 +834,8 @@ def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, kee
     notes = []
     aliases = zword_aliases(lines)
     text = "\n".join(l for l in lines if not l.lstrip().startswith("//"))
+    code_names = code_pointer_names(text)
+    text, symbol_globals = zword_symbol_globals(text)
     text, constants = zword_constants(text)
     if constants:
         notes.append("constants printed as strings or data names replayed as their addresses")
@@ -798,7 +885,7 @@ def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, kee
         body = lp
     # A global the text names by its address (`extern uint32_t g_6b094;`, zword's
     # inferred-types layer) is the object at that address.
-    globals_ = []
+    globals_ = list(symbol_globals)
 
     # The array-types layer declares an array at a fixed address
     # (`extern uint64_t g_744c80[];`): its name is a pointer to the address.
@@ -899,7 +986,7 @@ def zword_unit(lines, abi, resolve, exits, jumps_via_rax=lambda name: False, kee
     body = body.replace(UNCERTAIN, "")
     body = unclaimed_results(body, rtype, notes)
     body = rewrite_indirect(body, abi)
-    body = function_values(body)
+    body = function_values(body, code_names)
     body = self_calls(body, function, rtype, notes)
     ids = identifiers(body)
     prelude = []

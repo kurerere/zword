@@ -12,6 +12,7 @@ hexadecimal fields adapt them (see `holdout.score_turn`).
 
 from decimal import Decimal
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -27,8 +28,22 @@ from gate import Client  # noqa: E402
 from model_gate import run_agent  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "real-agent-peer"))
 from bench import byte_witnesses  # noqa: E402
-sys.path.insert(0, str(HERE.parent / "launch-qualification"))
-from score import median_interval, p95  # noqa: E402
+
+
+def median_interval(ratios):
+    """Exact two-sided sign interval with at least 95% coverage under independence."""
+    ordered = sorted(ratios)
+    n = len(ordered)
+    tail = 0
+    for rank in range(n // 2):
+        tail += math.comb(n, rank)
+        if 40 * tail > 2 ** n:
+            return ordered[rank - 1], ordered[n - rank]
+    raise ValueError("too few observations for the median interval")
+
+
+def p95(values):
+    return sorted(values)[(95 * len(values) + 99) // 100 - 1]
 
 
 def write_json(path, value):

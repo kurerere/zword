@@ -47,7 +47,7 @@ A prototype remains text rather than becoming a rendered signature when a type i
 zword decompile ./preview <function-address>
 ```
 
-For the authored `add_one` example, set a prototype in Ghidra before exporting, then inspect `types.signature` in the Zword answer. Its `decl` states the imported prototype; `source`, `from`, and `origin` identify the exchange format and file digest. `header_rewritten` tells you whether the inferred parameter count allowed the displayed header to use it. If counts disagree, the signature remains listed and the stored pseudocode is left alone.
+For the authored `add_one` example, set a prototype in Ghidra before exporting, then inspect `types.signature` in the Zword answer. Its `decl` states the imported prototype; `source`, `from`, and `origin` identify the exchange format and file digest. `header_rewritten` is `false` when the displayed header does not use it. If the counts disagree in an unnamed function, the header shows the declared types and names of the parameters both have, keeps the inferred types of parameters only the code has, leaves out parameters only the prototype has, and `header_partial` says which; the answer is then `partial`. A function the binary names keeps its header when the counts disagree.
 
 Imported names and comments retain `name_source` or `comment_source: "imported"` with their origin. An annotation typed in Zword is marked separately. Bytes, symbols, and other source metadata remain observed; recovered function boundaries and pseudocode remain inferred. Zword does not establish whether a person typed a Ghidra declaration or its analysis generated it. Use `--no-types` or `--no-annotations` to view text without those overlays.
 

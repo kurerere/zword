@@ -277,3 +277,107 @@ fn a_tail_one_jump_reaches_moves_to_the_jump() {
     );
     assert!(!used[5]);
 }
+
+fn if_else(block: u32, value: u32, negate: bool, then_: Vec<Node>, else_: Vec<Node>) -> Node {
+    Node::If {
+        block,
+        cond: Cond { value, negate },
+        then_,
+        else_,
+    }
+}
+
+/// The copy of block 6's tail: a test, a call and the exit.
+fn short_tail() -> Vec<Node> {
+    vec![
+        Node::Label(6 | COPY_MARK),
+        branch(6, 30, vec![effect(31)]),
+        effect(32),
+        Node::Exit { block: 7 },
+    ]
+}
+
+#[test]
+fn a_diamond_whose_arms_end_alike_rejoins_without_a_jump() {
+    // if (c) { X; T } else { Z; T } is if (c) { X } else { Z } T.
+    let mut then_ = vec![effect(1)];
+    then_.extend(short_tail());
+    let mut else_ = vec![effect(2)];
+    else_.extend(short_tail());
+    let mut nodes = vec![if_else(0, 10, false, then_, else_)];
+    assert_eq!(hoist_tails(&mut nodes, &[false; 8]), 1);
+    let mut expected = vec![if_else(0, 10, false, vec![effect(1)], vec![effect(2)])];
+    expected.extend(short_tail());
+    assert_eq!(nodes, expected);
+}
+
+#[test]
+fn guards_whose_arms_end_with_the_rest_become_an_else_if_chain() {
+    // if (a) { A; T } if (!b) { T } B; T  (sub_1801209a0) is
+    // if (a) { A } else if (b) { B } T.
+    let mut first = vec![effect(1)];
+    first.extend(short_tail());
+    let mut nodes = vec![
+        effect(0),
+        branch(0, 10, first),
+        if_else(1, 11, true, short_tail(), Vec::new()),
+        effect(2),
+    ];
+    nodes.extend(short_tail());
+    assert_eq!(hoist_tails(&mut nodes, &[false; 8]), 2);
+    let mut expected = vec![
+        effect(0),
+        if_else(
+            0,
+            10,
+            false,
+            vec![effect(1)],
+            vec![if_else(1, 11, false, vec![effect(2)], Vec::new())],
+        ),
+    ];
+    expected.extend(short_tail());
+    assert_eq!(nodes, expected);
+}
+
+#[test]
+fn tails_stay_where_moving_them_would_change_what_runs() {
+    // The rest falls through: after the `if` it would also run after X.
+    let open = vec![effect(5), effect(6)];
+    let mut arm = vec![effect(1)];
+    arm.extend(open.clone());
+    let mut nodes = vec![branch(0, 10, arm), effect(2)];
+    nodes.extend(open);
+    let before = nodes.clone();
+    assert_eq!(hoist_tails(&mut nodes, &[false; 8]), 0);
+    assert_eq!(nodes, before);
+    // The copy that would go holds a label a jump names.
+    let mut named = vec![effect(1), Node::Label(6)];
+    named.extend(short_tail()[1..].iter().cloned());
+    let mut nodes = vec![branch(0, 10, named), effect(2)];
+    nodes.extend(short_tail());
+    let mut used = [false; 8];
+    used[6] = true;
+    let before = nodes.clone();
+    assert_eq!(hoist_tails(&mut nodes, &used), 0);
+    assert_eq!(nodes, before);
+    // A lone exit reads as well as the guard clause it is.
+    let mut nodes = vec![
+        branch(0, 10, vec![effect(1), Node::Exit { block: 7 }]),
+        effect(2),
+        Node::Exit { block: 7 },
+    ];
+    let before = nodes.clone();
+    assert_eq!(hoist_tails(&mut nodes, &[false; 8]), 0);
+    assert_eq!(nodes, before);
+    // Different code at the end of each arm.
+    let mut nodes = vec![if_else(
+        0,
+        10,
+        false,
+        vec![effect(1), Node::Exit { block: 7 }],
+        vec![effect(2), Node::Exit { block: 8 }],
+    )];
+    let before = nodes.clone();
+    assert_eq!(hoist_tails(&mut nodes, &[false; 8]), 0);
+    assert_eq!(nodes, before);
+}

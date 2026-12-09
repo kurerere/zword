@@ -20,7 +20,7 @@ use super::calls::{
 };
 use super::confidence::Confidence;
 use super::emit::{printed_operands, terminator_operands};
-use super::hir::{Function, Op, RetLoc, Terminator, ValueId, VarId};
+use super::hir::{Function, IntrinsicDef, Op, RetLoc, Terminator, ValueId, VarId};
 
 pub const SUMMARY_SCHEMA_VERSION: u32 = 1;
 /// Most stack parameters one summary lists.
@@ -87,12 +87,151 @@ pub struct FunctionSummary {
     pub tail_call_count: u32,
 }
 
+impl FunctionSummary {
+    /// Whether the listed parameters include both a general-purpose
+    /// register and a floating-point register of the System V AMD64 or
+    /// AAPCS64 conventions. The body shows each class in its own order but
+    /// not how the two orders interleave, so a flat parameter list states
+    /// an order between them the body does not establish.
+    pub(crate) fn mixed_parameter_classes(&self) -> bool {
+        let Some(float) = self
+            .convention
+            .and_then(super::xmm_results::FloatConvention::of)
+            .filter(|float| *float != super::xmm_results::FloatConvention::MicrosoftX64)
+        else {
+            return false;
+        };
+        let mut integer = false;
+        let mut floating = false;
+        for param in &self.params {
+            if matches!(param.place, ParamPlace::Stack { .. }) {
+                continue;
+            }
+            if float.argument_registers().contains(&param.name.as_str()) {
+                floating = true;
+            } else {
+                integer = true;
+            }
+        }
+        integer && floating
+    }
+}
+
 fn register(function: &Function, root: &str) -> Option<VarId> {
     function
         .vars
         .iter()
         .position(|var| matches!(&var.variable, Variable::Register { root: name } if name == root))
         .map(|index| index as VarId)
+}
+
+/// The register root a value reads from, when it reads a whole register.
+fn read_register_root(value: &crate::ir::Value) -> Option<&str> {
+    let crate::ir::Value::Read { location } = value else {
+        return None;
+    };
+    match location.as_ref() {
+        crate::ir::Location::Register { slice } => Some(slice.root.as_str()),
+        _ => None,
+    }
+}
+
+/// Whether `op` reads the entry value `reading` only as the lane-preserving
+/// destination of a scalar conversion of `root`: the conversion writes the
+/// register and the old value fills only lanes its result does not use.
+/// Such a read does not make the register an argument; the old value of an
+/// argument register a function never takes an argument from is its
+/// caller's scratch.
+fn lane_preserving_use(function: &Function, reading: ValueId, op: &Op, root: &str) -> bool {
+    let Op::Intrinsic { name, args } = op else {
+        return false;
+    };
+    let Some(IntrinsicDef::Effect { effect, reads, .. }) = function.intrinsics.get(*name as usize)
+    else {
+        return false;
+    };
+    let Some(position) = args.iter().position(|&arg| arg == reading) else {
+        return false;
+    };
+    let Some(var) = reads
+        .get(position)
+        .and_then(|&var| function.vars.get(usize::from(var)))
+    else {
+        return false;
+    };
+    if !matches!(&var.variable, Variable::Register { root: name } if name == root) {
+        return false;
+    }
+    match effect.as_ref() {
+        crate::ir::Effect::X86Float {
+            op,
+            register: slice,
+            source,
+            ..
+        } => {
+            // A conversion whose source is the same register reads its
+            // value: `cvtss2sd xmm0, xmm0` takes the low lane of xmm0.
+            slice.root == root
+                && read_register_root(source) != Some(root)
+                && matches!(
+                    op,
+                    crate::ir::X86FloatOp::FromSigned
+                        | crate::ir::X86FloatOp::Widen
+                        | crate::ir::X86FloatOp::Narrow
+                        | crate::ir::X86FloatOp::SquareRoot
+                )
+        }
+        crate::ir::Effect::Aarch64Float {
+            op,
+            operands,
+            destination,
+            merge_from,
+            ..
+        } => {
+            destination.as_ref().is_some_and(|slice| slice.root == root)
+                && merge_from.as_ref().is_some_and(|slice| slice.root == root)
+                && !operands
+                    .iter()
+                    .any(|value| read_register_root(value) == Some(root))
+                && matches!(
+                    op,
+                    crate::ir::Aarch64FloatOp::Abs
+                        | crate::ir::Aarch64FloatOp::Negate
+                        | crate::ir::Aarch64FloatOp::SquareRoot
+                        | crate::ir::Aarch64FloatOp::Convert
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Whether every use of `live` is a lane-preserving conversion of `root`
+/// and none is a terminator's value. [`live`] is the value of the
+/// register's entry.
+fn only_lane_preserved(function: &Function, live: ValueId, root: &str) -> bool {
+    let mut seen = false;
+    let mut lane = true;
+    for block in &function.blocks {
+        if block.body.contains(&live) {
+            return false;
+        }
+        block.term.for_each_operand(|operand| {
+            if operand == live {
+                lane = false;
+            }
+        });
+    }
+    for value in &function.values {
+        value.op.for_each_operand(|operand| {
+            if operand == live {
+                seen = true;
+                if !lane_preserving_use(function, live, &value.op, root) {
+                    lane = false;
+                }
+            }
+        });
+    }
+    seen && lane
 }
 
 /// Mark every value the function really reads: everything reached from
@@ -156,15 +295,22 @@ fn real_uses(function: &Function, calls: &CallTable) -> Vec<bool> {
 
 /// Summarise a simplified function under the convention of its image.
 ///
-/// With `float_parameters` (semantic row 74) a Microsoft x64 function's
-/// parameter at a position is its XMM register when the body reads that
-/// register's entry value and not the integer register's: the convention
-/// passes the argument of a position in one of the two.
+/// With `float_parameters` (semantic rows 74 and 83) the parameters the
+/// body reads from floating-point argument registers are listed too. Row
+/// 74's convention passes the argument of a position in one of two
+/// registers, but the System V AMD64 and AAPCS64 conventions of row 83
+/// number their floating-point registers by value class, not by argument
+/// position: for them the integer and floating-point registers the body
+/// reads are listed as two ordered classes, and no C parameter order is
+/// claimed between them. A floating-point position listed before a later
+/// one the body reads is its floating-point register with `Low`
+/// confidence, never the integer register of the same position.
 pub fn summarize(
     function: &Function,
     calls: &CallTable,
     convention: Option<CallConvention>,
     float_parameters: bool,
+    printed_stack_reads: bool,
 ) -> FunctionSummary {
     let used = real_uses(function, calls);
     let live_in = |var: VarId| {
@@ -183,45 +329,11 @@ pub fn summarize(
                 Some((var, live_in(var).is_some_and(|value| used[value])))
             })
             .collect();
-        let count = read
+        let integer_count = read
             .iter()
             .rposition(|entry| entry.is_some_and(|(_, used)| used))
             .map_or(0, |last| last + 1);
-        // The XMM register of each position whose entry value the body
-        // reads while it does not read the integer register's.
-        let floats: Vec<Option<VarId>> =
-            if float_parameters && convention == CallConvention::MicrosoftX64 {
-                super::ssa_build::MICROSOFT_X64_FLOAT_ARGUMENTS
-                    .iter()
-                    .enumerate()
-                    .map(|(index, root)| {
-                        let var = register(function, root)?;
-                        let integer = read
-                            .get(index)
-                            .copied()
-                            .flatten()
-                            .is_some_and(|(_, used)| used);
-                        (!integer && live_in(var).is_some_and(|value| used[value])).then_some(var)
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        let count = count.max(
-            floats
-                .iter()
-                .rposition(Option::is_some)
-                .map_or(0, |last| last + 1),
-        );
-        for (index, root) in registers.iter().enumerate().take(count) {
-            if let Some(var) = floats.get(index).copied().flatten() {
-                params.push(Param {
-                    place: ParamPlace::Register(var),
-                    name: function.var_name(var),
-                    confidence: Confidence::Medium,
-                });
-                continue;
-            }
+        let push_integer = |params: &mut Vec<Param>, index: usize| {
             let (var, confidence) = match read[index] {
                 Some((var, true)) => (Some(var), Confidence::Medium),
                 Some((var, false)) => (Some(var), Confidence::Low),
@@ -231,9 +343,112 @@ pub fn summarize(
                 // A register the body never mentions has no variable; the
                 // gap is still a parameter position.
                 place: ParamPlace::Register(var.unwrap_or(VarId::MAX)),
-                name: (*root).to_owned(),
+                name: registers[index].to_owned(),
                 confidence,
             });
+        };
+        let float = float_parameters
+            .then(|| super::xmm_results::FloatConvention::of(convention))
+            .flatten();
+        let float_var = |root: &str, skip_lane_only: bool| {
+            let var = register(function, root)?;
+            let live = live_in(var)?;
+            if !used[live]
+                || (skip_lane_only && only_lane_preserved(function, live as ValueId, root))
+            {
+                return None;
+            }
+            Some(var)
+        };
+        // Register positions already listed, by class: the Microsoft x64
+        // branch lists one position at a time (its floating-point
+        // parameters replace the integer ones), the class branch lists the
+        // integer class first.
+        let integer_listed;
+        if float == Some(super::xmm_results::FloatConvention::MicrosoftX64) {
+            // Microsoft x64 passes the argument at position N in the Nth
+            // integer register or in the Nth XMM register: one register per
+            // position, so the floating-point value replaces the integer
+            // one at its own position.
+            let float = float.expect("the Microsoft x64 branch");
+            let floats: Vec<Option<VarId>> = float
+                .argument_registers()
+                .iter()
+                .enumerate()
+                .map(|(index, root)| {
+                    let integer = read
+                        .get(index)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|(_, used)| used);
+                    (!integer).then(|| float_var(root, false)).flatten()
+                })
+                .collect();
+            let float_count = floats
+                .iter()
+                .rposition(Option::is_some)
+                .map_or(0, |last| last + 1);
+            let count = integer_count.max(float_count);
+            for index in 0..count {
+                if let Some(var) = floats.get(index).copied().flatten() {
+                    params.push(Param {
+                        place: ParamPlace::Register(var),
+                        name: function.var_name(var),
+                        confidence: Confidence::Medium,
+                    });
+                    continue;
+                }
+                push_integer(&mut params, index);
+            }
+            integer_listed = count;
+        } else {
+            for index in 0..integer_count {
+                push_integer(&mut params, index);
+            }
+            integer_listed = integer_count;
+            if let Some(float) = float {
+                // System V AMD64 and AAPCS64 number their floating-point
+                // argument registers by value class: the integer and
+                // floating-point registers the body reads are two ordered
+                // classes, and the merge of the orders (the C parameter
+                // order) is not recoverable. Every read floating-point
+                // position is listed, up to the last one; a gap before it is
+                // its floating-point register, never the integer register of
+                // the same position, which the body gives no reason to
+                // prefer. A register whose entry value only a scalar
+                // conversion's lane-preserving destination read uses is no
+                // floating-point input (`only_lane_preserved`).
+                let floats: Vec<Option<VarId>> = float
+                    .argument_registers()
+                    .iter()
+                    .map(|root| float_var(root, true))
+                    .collect();
+                let float_count = floats
+                    .iter()
+                    .rposition(Option::is_some)
+                    .map_or(0, |last| last + 1);
+                for (index, root) in float
+                    .argument_registers()
+                    .iter()
+                    .enumerate()
+                    .take(float_count)
+                {
+                    match floats[index] {
+                        Some(var) => params.push(Param {
+                            place: ParamPlace::Register(var),
+                            name: function.var_name(var),
+                            confidence: Confidence::Medium,
+                        }),
+                        None => params.push(Param {
+                            place: ParamPlace::Register(
+                                register(function, root).unwrap_or(VarId::MAX),
+                            ),
+                            name: (*root).to_owned(),
+                            confidence: Confidence::Low,
+                        }),
+                    }
+                }
+            }
         }
         // Stack parameters: slots above the incoming base that the body
         // loads and never stores. They follow a full set of register
@@ -252,10 +467,16 @@ pub fn summarize(
                     && (relative / word) < MAX_STACK_PARAMETERS as i64)
                     .then_some((relative / word) as usize)
             };
-            for value in &function.values {
+            for (id, value) in function.values.iter().enumerate() {
                 match &value.op {
                     Op::Load { addr, .. } => {
-                        if let Some(index) = slot(*addr) {
+                        // The use-types layer (`printed_stack_reads`): a
+                        // load whose value nothing printed reads, such as
+                        // an epilogue's restore of a register its caller
+                        // saved, reads no argument.
+                        if let Some(index) = slot(*addr)
+                            && (!printed_stack_reads || used[id])
+                        {
                             loaded[index] = true;
                         }
                     }
@@ -271,7 +492,7 @@ pub fn summarize(
                 .rposition(|index| loaded[index] && !stored[index])
                 .map_or(0, |last| last + 1);
             if stack > 0 {
-                for (index, root) in registers.iter().enumerate().skip(params.len()) {
+                for (index, root) in registers.iter().enumerate().skip(integer_listed) {
                     params.push(Param {
                         place: ParamPlace::Register(read[index].map_or(VarId::MAX, |(var, _)| var)),
                         name: (*root).to_owned(),
@@ -388,6 +609,14 @@ pub fn summarize(
 /// function that leaves the register alone on one path does not return a
 /// value a caller could use.
 pub fn returned_value(function: &Function, var: VarId, value: ValueId) -> bool {
+    // Only an unknown, an entry value and a join need the walk below; any
+    // other value is one the function produced.
+    if !matches!(
+        function.value(value).op,
+        Op::Unknown { .. } | Op::LiveIn(_) | Op::Phi { .. }
+    ) {
+        return true;
+    }
     let mut seen: Vec<ValueId> = Vec::new();
     let mut work = vec![(value, 0u8)];
     while let Some((id, depth)) = work.pop() {

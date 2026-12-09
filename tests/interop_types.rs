@@ -17,8 +17,15 @@ use serde_json::Value;
 mod fixtures;
 
 fn run(store: &Path, args: &[&str]) -> Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_zword"))
-        .args(args)
+    let mut command = Command::new(env!("CARGO_BIN_EXE_zword"));
+    command.args(args);
+    // The fixture carries DWARF, which a decompile loads by default. These
+    // tests are about prototypes from an export; where they want the DWARF
+    // they load it with types-load.
+    if args.first() == Some(&"decompile") {
+        command.arg("--no-debug-info");
+    }
+    let output = command
         .arg("--store")
         .arg(store)
         .output()
@@ -479,4 +486,227 @@ fn a_binary_without_imports_gets_no_import_fields() {
         ],
         "{typed:#}"
     );
+}
+
+/// A struct type applied to a variable the readable-text layer declares
+/// `uint32_t *` reaches the subscript accesses and the declaration; a type
+/// the pseudocode cannot show is stored but reported partial, not applied.
+#[test]
+fn an_applied_struct_type_reaches_a_pointer_variable() {
+    let scratch = fixtures::Scratch::new("interop-types-pointer");
+    let store = scratch.0.join("store");
+    // call sub_2000; mov ecx, [rax+0x38]; mov edx, [rax+0x38]; add ecx,
+    // edx; mov eax, ecx; ret. The loaded pointer is read twice through
+    // `uint32_t *`, which the inferred-types layer prints `v1[0xe]`.
+    let code = [
+        0xe8_u8, 0xfb, 0x0f, 0x00, 0x00, 0x8b, 0x48, 0x38, 0x8b, 0x50, 0x38, 0x01, 0xd1, 0x89,
+        0xc8, 0xc3,
+    ];
+    let image = fixtures::write(&scratch.0, &fixtures::elf64_code(&code));
+    let image = image.to_str().unwrap();
+    let plain = run(&store, &["decompile", image, "0x1000"]);
+    let id = plain["binary_id"].as_str().unwrap().to_owned();
+    let text = plain["pseudocode"].as_str().unwrap();
+    assert!(
+        text.contains("uint32_t *v1 = (uint32_t *)sub_2000(?)"),
+        "{text}"
+    );
+    assert!(text.contains("v1[0xe] + v1[0xe]"), "{text}");
+
+    let defined = run(
+        &store,
+        &[
+            "types-define",
+            &id,
+            "--c",
+            "struct account { unsigned char pad[0x38]; unsigned balance; unsigned other; };",
+        ],
+    );
+    assert_eq!(defined["status"], "applied", "{defined}");
+    let applied = run(
+        &store,
+        &[
+            "types-apply",
+            &id,
+            "--address",
+            "0x1000",
+            "--variable",
+            "v1",
+            "--type",
+            "struct account *",
+        ],
+    );
+    assert_eq!(applied["status"], "applied", "{applied}");
+    let typed = run(&store, &["decompile", &id, "0x1000"]);
+    let text = typed["pseudocode"].as_str().unwrap();
+    assert!(
+        text.contains("struct account *v1 = (struct account *)sub_2000(?)"),
+        "{text}"
+    );
+    assert!(text.contains("return v1->balance + v1->balance;"), "{text}");
+    let shown = &typed["types"];
+    assert_eq!(shown["applied"], true, "{typed:#}");
+    assert_eq!(
+        shown["variables_used"],
+        serde_json::json!(["v1"]),
+        "{typed:#}"
+    );
+    assert!(
+        shown["substitutions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["kind"] == "field" && row["shown"] == "v1->balance"),
+        "{typed:#}"
+    );
+
+    // A type the pseudocode cannot show is stored, but not reported
+    // applied: nothing decompile prints changes.
+    let unmatched = run(
+        &store,
+        &[
+            "types-apply",
+            &id,
+            "--address",
+            "0x1000",
+            "--variable",
+            "rsp-0x20",
+            "--type",
+            "struct account *",
+        ],
+    );
+    assert_eq!(unmatched["status"], "partial", "{unmatched}");
+    assert_eq!(unmatched["stored"], true, "{unmatched}");
+    assert!(
+        unmatched["message"]
+            .as_str()
+            .unwrap()
+            .contains("no access through the stack slot"),
+        "{unmatched}"
+    );
+}
+
+/// A global type is checked too: an address no instruction references is
+/// stored but reported partial, naming that cause.
+#[test]
+fn a_global_type_no_function_references_is_reported_partial() {
+    let scratch = fixtures::Scratch::new("interop-types-global");
+    let store = scratch.0.join("store");
+    let image = fixtures::write(&scratch.0, &fixtures::elf64_code(&[0xc3]));
+    let image = image.to_str().unwrap();
+    let plain = run(&store, &["decompile", image, "0x1000"]);
+    let id = plain["binary_id"].as_str().unwrap().to_owned();
+    let defined = run(
+        &store,
+        &[
+            "types-define",
+            &id,
+            "--c",
+            "struct account { unsigned balance; };",
+        ],
+    );
+    assert_eq!(defined["status"], "applied", "{defined}");
+    let applied = run(
+        &store,
+        &[
+            "types-apply",
+            &id,
+            "--address",
+            "0x7000",
+            "--global",
+            "--type",
+            "struct account",
+        ],
+    );
+    assert_eq!(applied["status"], "partial", "{applied}");
+    assert_eq!(applied["stored"], true, "{applied}");
+    let message = applied["message"].as_str().unwrap();
+    assert!(
+        message.contains("no decompiled function is known to show it")
+            || message.contains("reference check failed"),
+        "{applied}"
+    );
+}
+
+/// Ghidra keeps one name at several addresses (C++ overloads) and ends a
+/// namespace path with `::`: every address keeps a name, the lowest address
+/// the name itself and the others a suffix the reply lists.
+#[test]
+fn overloaded_names_in_one_namespace_are_all_kept() {
+    let scratch = fixtures::Scratch::new("interop-overloads");
+    let store = scratch.0.join("store");
+    let elf = fixture(&scratch.0.join("in"));
+    let elf = elf.to_str().unwrap();
+    let plain = run(&store, &["decompile", elf, "process"]);
+    let id = plain["binary_id"].as_str().unwrap().to_owned();
+    let main = run(&store, &["decompile", &id, "main"])["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let number = |text: &str| u64::from_str_radix(text.trim_start_matches("0x"), 16).unwrap();
+    let (low, high) = if number(&main) < 0x1175 {
+        (main.clone(), "0x1175".to_owned())
+    } else {
+        ("0x1175".to_owned(), main.clone())
+    };
+    // The higher address comes first in the file: address order decides.
+    let symbol = |at: &str| {
+        format!(
+            r#"<SYMBOL ADDRESS="{}" NAME="MapAnim" NAMESPACE="ns::Handlers::" TYPE="global" SOURCE_TYPE="USER_DEFINED" PRIMARY="y"/>"#,
+            at.trim_start_matches("0x")
+        )
+    };
+    let xml = write(
+        &scratch.0.join("export.xml"),
+        &format!(
+            r#"<?xml version="1.0" standalone="yes"?>
+<PROGRAM NAME="c_gcc_dwarf4_O0.elf">
+  <PROPERTIES><PROPERTY NAME="Program Information.Executable SHA256" TYPE="string" VALUE="{id}"/></PROPERTIES>
+  <SYMBOL_TABLE>
+    {}
+    {}
+  </SYMBOL_TABLE>
+</PROGRAM>"#,
+            symbol(&high),
+            symbol(&low)
+        ),
+    );
+    let imported = run(&store, &["interop-import", &id, &xml]);
+    assert_eq!(imported["status"], "applied", "{imported:#}");
+    assert_eq!(imported["written"]["function_name"], 2, "{imported:#}");
+    assert!(
+        imported["skipped"].get("name_taken").is_none(),
+        "{imported:#}"
+    );
+    let renamed = &imported["renamed_duplicates"];
+    assert_eq!(renamed["count"], 1, "{imported:#}");
+    assert_eq!(
+        renamed["entries"][0],
+        serde_json::json!({
+            "address": high,
+            "name": "ns::Handlers::MapAnim",
+            "stored_as": "ns::Handlers::MapAnim_2",
+        }),
+        "{imported:#}"
+    );
+    assert_eq!(
+        entry(&store, &id, "function_name", &low)["value"],
+        "ns::Handlers::MapAnim"
+    );
+    assert_eq!(
+        entry(&store, &id, "function_name", &high)["value"],
+        "ns::Handlers::MapAnim_2"
+    );
+    let shown = run(&store, &["decompile", &id, &high]);
+    assert!(
+        shown["pseudocode"]
+            .as_str()
+            .unwrap()
+            .contains("ns::Handlers::MapAnim_2"),
+        "{shown:#}"
+    );
+    // Importing the file again changes nothing and reports the same name.
+    let again = run(&store, &["interop-import", &id, &xml]);
+    assert_eq!(again["status"], "unchanged", "{again:#}");
+    assert_eq!(again["renamed_duplicates"], *renamed, "{again:#}");
 }

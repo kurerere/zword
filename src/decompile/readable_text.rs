@@ -131,6 +131,10 @@ pub struct Readable {
     /// Returned values two declarations type differently.
     pub return_conflict: Option<TypeConflict>,
     pub buffers: Vec<StackBuffer>,
+    /// The use-types layer: frame addresses given to a prototype's
+    /// structure pointer parameter, by entry offset, with the bytes of
+    /// the structure (`library_types::stack_aggregates`).
+    pub aggregates: Vec<(i64, u64)>,
 }
 
 /// The value whose low `from` bits an exact sign-extension idiom of `id`

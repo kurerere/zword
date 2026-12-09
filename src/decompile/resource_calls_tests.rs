@@ -428,7 +428,7 @@ fn text(graph: &FunctionGraph, callees: &dyn CalleeSource) -> (profile::ProfileI
 fn text_before(graph: &FunctionGraph, callees: &dyn CalleeSource) -> (profile::ProfileId, String) {
     let current = profile::current();
     let before = profile::profile(
-        current.id - profile::PE_RESOURCE_CALLS_PROFILE + profile::X86_GUARD_DISPATCH_PROFILE,
+        current.id - profile::base_profile_id(current.id) + profile::X86_GUARD_DISPATCH_PROFILE,
     )
     .expect("the twin of row 81, the dispatcher before row 82");
     let output = pipeline::run_with(graph, &pipeline::Context::for_profile(before), callees);

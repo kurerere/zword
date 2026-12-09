@@ -259,6 +259,229 @@ fn bodies(image: &Image, starts: &BTreeMap<u64, Option<u64>>, mut visit: impl Fn
     visit(&out);
 }
 
+/// The first three instructions of the Microsoft x64 stack probe (`sub
+/// rsp, 10h; mov [rsp], r10; mov [rsp+8], r11`), as the assembler encodes
+/// them: where the search for a probe looks at all. The body is then
+/// decoded and checked whole ([`is_msvc_x64_stack_probe`]).
+const STACK_PROBE_START: [u8; 13] = [
+    0x48, 0x83, 0xec, 0x10, 0x4c, 0x89, 0x14, 0x24, 0x4c, 0x89, 0x5c, 0x24, 0x08,
+];
+/// Bytes of a probe body read for the check: the routine is 78 bytes long.
+const MAX_STACK_PROBE_BYTES: usize = 128;
+/// Probes named in one image. The C runtime has one; an image linked from
+/// several static runtimes may hold a copy of each.
+const MAX_STACK_PROBES: usize = 64;
+
+/// Whether the code at the start of `bytes` is the stack probe of the
+/// Microsoft x64 C runtime, `__chkstk` (`_alloca_probe` is the same
+/// routine), instruction for instruction as `chkstk.asm` gives it:
+///
+/// ```text
+///       sub   rsp, 10h
+///       mov   [rsp], r10
+///       mov   [rsp+8], r11
+///       xor   r11, r11
+///       lea   r10, [rsp+18h]      ; the caller's stack pointer
+///       sub   r10, rax            ; less the size
+///       cmovb r10, r11            ; or 0 when that wraps
+///       mov   r11, gs:[10h]       ; the stack limit of the thread
+///       cmp   r10, r11
+///       jae   done                ; the new frame is already committed
+///       and   r10w, 0F000h
+/// next: lea   r11, [r11-1000h]
+///       mov   byte ptr [r11], 0   ; touch the next page down
+///       cmp   r10, r11
+///       jne   next
+/// done: mov   r10, [rsp]
+///       mov   r11, [rsp+8]
+///       add   rsp, 10h
+///       ret
+/// ```
+///
+/// The system libraries carry a second form that touches each page by a
+/// read and loops while the new stack pointer is below the page: `test
+/// [r11], r11b` in place of the store and `jb next` in place of `jne next`
+/// (ntdll.dll). It is accepted as that pair only.
+///
+/// Every instruction, operand and branch target is compared; one that
+/// differs makes the routine something else. What the accepted body does
+/// is read off the listing: it writes R10, R11 and the flags, and restores
+/// R10 and R11 from the two slots it saved them in; RAX and every other
+/// register are only read; the stack pointer is lowered by 16 and raised
+/// by 16; the stores are to its own two slots and, in the first form, one
+/// zero byte to each page below the thread's stack limit down to the page
+/// of the new stack pointer, all of it below the caller's stack pointer.
+pub fn is_msvc_x64_stack_probe(address: u64, bytes: &[u8]) -> bool {
+    use iced_x86::{MemorySize, Mnemonic};
+    if !bytes.starts_with(&STACK_PROBE_START) {
+        return false;
+    }
+    let mut decoder = Decoder::with_ip(64, bytes, address, DecoderOptions::NONE);
+    let mut body = [Instruction::default(); 19];
+    for slot in &mut body {
+        if !decoder.can_decode() {
+            return false;
+        }
+        *slot = decoder.decode();
+        if slot.is_invalid() {
+            return false;
+        }
+    }
+    let is = |at: usize, mnemonic: Mnemonic, operands: u32| {
+        body[at].mnemonic() == mnemonic
+            && body[at].op_count() == operands
+            && !body[at].has_lock_prefix()
+            && !body[at].has_rep_prefix()
+            && !body[at].has_repne_prefix()
+    };
+    let register = |at: usize, operand: u32, register: Register| {
+        body[at].op_kind(operand) == OpKind::Register && body[at].op_register(operand) == register
+    };
+    // A memory operand `segment:[base + displacement]` with no index.
+    let memory = |at: usize, operand: u32, base: Register, displacement: i64, segment: Register| {
+        body[at].op_kind(operand) == OpKind::Memory
+            && body[at].memory_base() == base
+            && body[at].memory_index() == Register::None
+            && body[at].memory_displacement64() == displacement as u64
+            && body[at].segment_prefix() == segment
+    };
+    let immediate = |at: usize, value: u64| {
+        matches!(
+            body[at].op_kind(1),
+            OpKind::Immediate8
+                | OpKind::Immediate16
+                | OpKind::Immediate32
+                | OpKind::Immediate8to16
+                | OpKind::Immediate8to32
+                | OpKind::Immediate8to64
+                | OpKind::Immediate32to64
+        ) && body[at].immediate(1) == value
+    };
+    let branch = |at: usize, to: usize| {
+        body[at].op_kind(0) == OpKind::NearBranch64
+            && body[at].near_branch_target() == body[to].ip()
+    };
+    let none = Register::None;
+    is(0, Mnemonic::Sub, 2)
+        && register(0, 0, Register::RSP)
+        && immediate(0, 0x10)
+        && is(1, Mnemonic::Mov, 2)
+        && memory(1, 0, Register::RSP, 0, none)
+        && register(1, 1, Register::R10)
+        && is(2, Mnemonic::Mov, 2)
+        && memory(2, 0, Register::RSP, 8, none)
+        && register(2, 1, Register::R11)
+        && is(3, Mnemonic::Xor, 2)
+        && register(3, 0, Register::R11)
+        && register(3, 1, Register::R11)
+        && is(4, Mnemonic::Lea, 2)
+        && register(4, 0, Register::R10)
+        && memory(4, 1, Register::RSP, 0x18, none)
+        && is(5, Mnemonic::Sub, 2)
+        && register(5, 0, Register::R10)
+        && register(5, 1, Register::RAX)
+        && is(6, Mnemonic::Cmovb, 2)
+        && register(6, 0, Register::R10)
+        && register(6, 1, Register::R11)
+        && is(7, Mnemonic::Mov, 2)
+        && register(7, 0, Register::R11)
+        && memory(7, 1, none, 0x10, Register::GS)
+        && body[7].memory_size() == MemorySize::UInt64
+        && is(8, Mnemonic::Cmp, 2)
+        && register(8, 0, Register::R10)
+        && register(8, 1, Register::R11)
+        && is(9, Mnemonic::Jae, 1)
+        && branch(9, 15)
+        && is(10, Mnemonic::And, 2)
+        && register(10, 0, Register::R10W)
+        && immediate(10, 0xf000)
+        && is(11, Mnemonic::Lea, 2)
+        && register(11, 0, Register::R11)
+        && memory(11, 1, Register::R11, -0x1000, none)
+        && memory(12, 0, Register::R11, 0, none)
+        && body[12].memory_size() == MemorySize::UInt8
+        && ((is(12, Mnemonic::Mov, 2) && immediate(12, 0) && is(14, Mnemonic::Jne, 1))
+            || (is(12, Mnemonic::Test, 2)
+                && register(12, 1, Register::R11L)
+                && is(14, Mnemonic::Jb, 1)))
+        && is(13, Mnemonic::Cmp, 2)
+        && register(13, 0, Register::R10)
+        && register(13, 1, Register::R11)
+        && branch(14, 11)
+        && is(15, Mnemonic::Mov, 2)
+        && register(15, 0, Register::R10)
+        && memory(15, 1, Register::RSP, 0, none)
+        && body[15].memory_size() == MemorySize::UInt64
+        && is(16, Mnemonic::Mov, 2)
+        && register(16, 0, Register::R11)
+        && memory(16, 1, Register::RSP, 8, none)
+        && body[16].memory_size() == MemorySize::UInt64
+        && is(17, Mnemonic::Add, 2)
+        && register(17, 0, Register::RSP)
+        && immediate(17, 0x10)
+        && is(18, Mnemonic::Ret, 0)
+}
+
+/// The addresses in the executable segments of a PE x86-64 image where the
+/// Microsoft x64 stack probe stands ([`is_msvc_x64_stack_probe`]),
+/// ascending. The segments are searched for the probe's first bytes, so a
+/// probe no table lists as a function (the runtime declares it as a leaf)
+/// is found too; each place is then checked whole.
+pub fn msvc_x64_stack_probes(image: &Image) -> Vec<u64> {
+    let mut found = Vec::new();
+    if image.info.architecture != "x86_64" || image.info.format != "pe" {
+        return found;
+    }
+    for segment in image
+        .info
+        .segments
+        .iter()
+        .filter(|segment| segment.executable)
+    {
+        let length = segment.file_size.min(segment.memory_size);
+        let end = segment.address.saturating_add(length);
+        let mut base = segment.address;
+        while base < end {
+            let read = usize::try_from(end - base).unwrap_or(WINDOW).min(WINDOW);
+            let Ok(bytes) = image.read_code(base, read) else {
+                break;
+            };
+            let last = base + read as u64 >= end;
+            // A start so close to the window's end that the body may run
+            // past it is looked at from the next window.
+            let cut = if last {
+                bytes.len()
+            } else {
+                bytes.len().saturating_sub(MAX_STACK_PROBE_BYTES)
+            };
+            let mut at = 0;
+            while at < cut {
+                let Some(skip) = bytes[at..cut].iter().position(|&byte| byte == 0x48) else {
+                    break;
+                };
+                at += skip;
+                let rest = &bytes[at..];
+                if rest.starts_with(&STACK_PROBE_START) {
+                    let address = base + at as u64;
+                    let body = &rest[..rest.len().min(MAX_STACK_PROBE_BYTES)];
+                    if is_msvc_x64_stack_probe(address, body) {
+                        found.push(address);
+                        if found.len() >= MAX_STACK_PROBES {
+                            return found;
+                        }
+                    }
+                }
+                at += 1;
+            }
+            if last || cut == 0 {
+                break;
+            }
+            base += cut as u64;
+        }
+    }
+    found
+}
+
 /// One body, read alone.
 fn body_at(image: &Image, start: u64) -> Option<Body> {
     let bytes = image.read_code(start, MAX_BODY_BYTES).ok()?;

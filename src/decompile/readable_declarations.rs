@@ -21,9 +21,8 @@
 //! Every type the layer prints is inferred and listed in the reply's
 //! `library_types` metadata with its evidence.
 
-use std::collections::HashMap;
-
 use super::hir::{Function, Op, RetLoc, Terminator, ValueId};
+use super::id_hash::IdMap;
 use super::library_types::{VoidCallee, VoidExits};
 use super::summary::{FunctionSummary, Returns};
 
@@ -42,7 +41,7 @@ pub(crate) fn forget_void_results(
     if results.is_empty() {
         return Vec::new();
     }
-    let mut users: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    let mut users: IdMap<ValueId, Vec<ValueId>> = IdMap::default();
     for block in &function.blocks {
         for &id in block.phis.iter().chain(&block.body) {
             function.value(id).op.for_each_operand(|operand| {

@@ -9,23 +9,29 @@
 //! or PE Authenticode signature is reported invalid, not removed or redone;
 //! ELF needs nothing for in-place byte patches.
 
-use std::io::{Read as _, Write as _};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(unix, windows))]
+use std::io::Read as _;
+use std::io::Write as _;
+#[cfg(unix)]
 use std::io::{Seek as _, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(unix, windows))]
+use std::path::PathBuf;
 
 #[cfg(target_os = "macos")]
 use nix::libc;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(unix)]
 use std::ffi::CString;
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg(any(unix, windows))]
 use std::fs::{File, OpenOptions};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(any(unix, windows))]
+use anyhow::ensure;
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -167,6 +173,14 @@ fn publish_pathname_with_mode(
     let result = (|| -> Result<Option<String>> {
         let mut file = open_pathname_staging(staging)?;
         created = true;
+        // Nothing of the patched program is written to a staged file that
+        // an access-control entry opens to another user.
+        #[cfg(target_os = "macos")]
+        crate::macos_path_trust::admit_fd(
+            file.as_raw_fd(),
+            crate::macos_path_trust::ObjectKind::ConfidentialFile,
+        )
+        .with_context(|| crate::macos_path_trust::refusal("staged patch output", staging))?;
         file.write_all(bytes)?;
         file.sync_all()?;
         #[cfg(windows)]
@@ -224,12 +238,98 @@ fn publish_pathname_with_mode(
         }
         #[cfg(not(any(unix, windows)))]
         let _ = set_mode;
-        Ok(None)
+        // The Windows branch above always returns.
+        #[allow(unreachable_code)]
+        {
+            Ok(None)
+        }
     })();
     if result.is_err() && created {
         let _ = std::fs::remove_file(staging);
     }
     result
+}
+
+/// What a macOS refusal of a patch output directory says: the path, and
+/// what kind of directory is accepted. The reason follows it.
+#[cfg(target_os = "macos")]
+fn patch_directory_refusal(path: &Path) -> String {
+    format!(
+        "{}; name a directory you own (without `..`) on a local APFS volume whose access-control list lets no other user change or read it",
+        crate::macos_path_trust::refusal("patch output directory", path)
+    )
+}
+
+/// The directory the command line's `patch-write` publishes into on macOS,
+/// admitted by the path trust check and held open until the copy is
+/// published.
+///
+/// The MCP writer admits its directory through [`ConfinedOutput`]. Without
+/// the same admission here a directory whose access-control list lets
+/// another user add or delete entries was accepted: its POSIX mode can be
+/// 0700 all the while, and that user could then swap the staged or the
+/// published copy. Refused: an owner other than this user or root, a
+/// directory writable by group or other without the sticky bit (here or
+/// above), an access-control entry that grants a change or an inherited
+/// read, and a file system that is not local APFS with ownership enforced.
+#[cfg(target_os = "macos")]
+struct PathnameOutputDirectory {
+    held: File,
+    path: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl PathnameOutputDirectory {
+    /// `requested` is the directory as the caller named it and `canonical`
+    /// what it resolves to: a link on the way must not lead out of the
+    /// directories this user controls, and the place it leads to is
+    /// checked by its own path as well.
+    fn admit(requested: &Path, canonical: &Path) -> Result<Self> {
+        let kind = crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile;
+        for path in [requested, canonical] {
+            crate::macos_path_trust::admit_original_path(path, kind, false)
+                .with_context(|| patch_directory_refusal(path))?;
+        }
+        let held = crate::macos_path_trust::admit_open_path(canonical, kind)
+            .with_context(|| patch_directory_refusal(canonical))?;
+        let directory = Self {
+            held,
+            path: canonical.to_owned(),
+        };
+        directory.verify()?;
+        Ok(directory)
+    }
+
+    /// The held directory is still admitted and its path still names it.
+    fn verify(&self) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        crate::macos_path_trust::admit_fd(
+            self.held.as_raw_fd(),
+            crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
+        )
+        .with_context(|| patch_directory_refusal(&self.path))?;
+        let opened = self.held.metadata()?;
+        let uid = unsafe { libc::geteuid() };
+        ensure!(
+            opened.is_dir()
+                && (opened.uid() == uid || opened.uid() == 0)
+                && (opened.mode() & 0o022 == 0 || opened.mode() & 0o1000 != 0),
+            "patch output directory {} has an untrusted owner or is writable by other users without sticky protection; name a directory you own",
+            self.path.display()
+        );
+        let named = std::fs::symlink_metadata(&self.path)
+            .with_context(|| format!("inspecting {}", self.path.display()))?;
+        ensure!(
+            named.is_dir()
+                && !named.file_type().is_symlink()
+                && named.dev() == opened.dev()
+                && named.ino() == opened.ino(),
+            "patch output directory {} changed before publication",
+            self.path.display()
+        );
+        Ok(())
+    }
 }
 
 /// Whether an existing output holds the original input, without holding
@@ -282,14 +382,14 @@ fn refused(binary_id: &str, reason: &str, message: String) -> Value {
 
 /// Keep the admitted output directory open from the server's pinned import
 /// root until publication. No pathname is reopened for create or rename.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(unix)]
 struct ConfinedOutput {
     parent: File,
     name: CString,
     path: PathBuf,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(unix)]
 impl ConfinedOutput {
     #[cfg(test)]
     fn new(import_root: &Path, anchor: &ImportRootAnchor, out: &Path) -> Result<Self> {
@@ -340,7 +440,13 @@ impl ConfinedOutput {
             crate::macos_path_trust::admit_fd(
                 directory.as_raw_fd(),
                 crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
-            )?;
+            )
+            .with_context(|| {
+                format!(
+                    "a directory on the way to patch output {} failed the macOS path trust check",
+                    out.display()
+                )
+            })?;
             Ok(())
         };
 
@@ -354,7 +460,8 @@ impl ConfinedOutput {
             parent_path,
             crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
             false,
-        )?;
+        )
+        .with_context(|| crate::macos_path_trust::refusal("patch output directory", parent_path))?;
         let relative = parent_path
             .strip_prefix(import_root)
             .context("patch output is outside the import root")?;
@@ -460,7 +567,13 @@ impl ConfinedOutput {
         crate::macos_path_trust::admit_fd(
             self.parent.as_raw_fd(),
             crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
-        )?;
+        )
+        .with_context(|| {
+            format!(
+                "the directory of patch output {} failed the macOS path trust check",
+                self.path.display()
+            )
+        })?;
         let staged = CString::new(format!(
             ".{}.zword-{}.tmp",
             self.name.to_string_lossy(),
@@ -500,7 +613,13 @@ impl ConfinedOutput {
             crate::macos_path_trust::admit_fd(
                 file.as_raw_fd(),
                 crate::macos_path_trust::ObjectKind::ConfidentialFile,
-            )?;
+            )
+            .with_context(|| {
+                format!(
+                    "the staged copy of patch output {} failed the macOS path trust check",
+                    self.path.display()
+                )
+            })?;
             file.write_all(bytes)?;
             file.sync_all()?;
             ensure!(
@@ -511,7 +630,7 @@ impl ConfinedOutput {
             // Always create-if-absent, even when overwrite was requested.
             // renameat could replace an original inserted after existing().
             // There is no atomic rename conditioned on the target's inode.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(zword_linux, zword_android))]
             let linked = {
                 let empty = CString::new("")?;
                 let mut result = unsafe {
@@ -541,7 +660,11 @@ impl ConfinedOutput {
                 }
                 result
             };
-            #[cfg(target_os = "macos")]
+            // POSIX linkat by name (macOS, the BSDs and other Unix systems,
+            // which have no descriptor link): a staged name swapped before
+            // this call is reported as a failure by the identity check
+            // below, never as the verified bytes.
+            #[cfg(not(any(zword_linux, zword_android)))]
             let linked = unsafe {
                 libc::linkat(
                     self.parent.as_raw_fd(),
@@ -1302,7 +1425,7 @@ mod windows_confined {
 
 enum OutputMode {
     Pathname,
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(unix)]
     Confined(ConfinedOutput),
     #[cfg(windows)]
     ConfinedWindows(windows_confined::ConfinedOutput),
@@ -1333,7 +1456,7 @@ pub fn write_confined(
     overwrite: bool,
     full: bool,
 ) -> Result<Value> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(unix)]
     {
         let confined = ConfinedOutput::new_outside(import_root, anchor, Some(session.root), out)?;
         write_inner(
@@ -1362,7 +1485,7 @@ pub fn write_confined(
             OutputMode::ConfinedWindows(confined),
         )
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (session, name, out, import_root, anchor, overwrite, full);
         bail!("MCP patch_write is unsupported on this platform without a handle-relative writer")
@@ -1411,8 +1534,10 @@ fn write_inner(
     } else {
         (parent, None)
     };
+    #[cfg(target_os = "macos")]
+    let requested_parent = parent.clone();
     let parent = match &mode {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(unix)]
         OutputMode::Confined(_) => parent,
         #[cfg(windows)]
         OutputMode::ConfinedWindows(_) => parent,
@@ -1426,6 +1551,13 @@ fn write_inner(
             windows_profile::OutputDirectoryPin::new(&parent)
                 .context("patch output directory is not owner-controlled")?,
         )
+    } else {
+        None
+    };
+    // Before anything in the directory is read or created.
+    #[cfg(target_os = "macos")]
+    let pathname_directory = if matches!(&mode, OutputMode::Pathname) {
+        Some(PathnameOutputDirectory::admit(&requested_parent, &parent)?)
     } else {
         None
     };
@@ -1443,10 +1575,10 @@ fn write_inner(
         ));
     }
     // The mode of the file being replaced, kept by confined publication
-    // (macOS and Linux only).
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    // (macOS, Linux and Android only).
+    #[cfg(unix)]
     let mut existing_mode: Option<u32> = None;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(unix)]
     let confined_existing = match &mode {
         OutputMode::Confined(target) => Some(target.existing()),
         OutputMode::Pathname => None,
@@ -1456,7 +1588,7 @@ fn write_inner(
         OutputMode::ConfinedWindows(target) => Some(target.existing()),
         OutputMode::Pathname => None,
     };
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(unix)]
     let existing = match confined_existing {
         Some(result) => match result? {
             Some(mut file) => {
@@ -1497,11 +1629,11 @@ fn write_inner(
         },
         None => None,
     };
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(unix)]
     let pathname_mode = matches!(mode, OutputMode::Pathname);
     #[cfg(windows)]
     let pathname_mode = matches!(mode, OutputMode::Pathname);
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    #[cfg(not(any(unix, windows)))]
     let pathname_mode = true;
     if pathname_mode {
         match std::fs::symlink_metadata(&out) {
@@ -1584,7 +1716,7 @@ fn write_inner(
             }
         }
     }
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[cfg(any(unix, windows))]
     if let Some(is_original) = existing {
         if is_original {
             return Ok(refused(
@@ -1681,8 +1813,11 @@ fn write_inner(
     }
     // Stage beside the output, sync, rename into place. MCP publication uses
     // the held parent descriptor for every filesystem operation.
+    #[cfg(not(any(unix, windows)))]
+    let output_digest = digest(&applied.bytes);
+    #[cfg(any(unix, windows))]
     let mut output_digest = digest(&applied.bytes);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(unix)]
     if let OutputMode::Confined(target) = &mode {
         let Some(written) = target.publish(&applied.bytes, existing_mode)? else {
             return Ok(refused(
@@ -1728,6 +1863,11 @@ fn write_inner(
                 .context("patch output directory is not pinned")?
                 .verify()?;
         }
+        #[cfg(target_os = "macos")]
+        pathname_directory
+            .as_ref()
+            .context("patch output directory is not held")?
+            .verify()?;
         let publication = publish_pathname(&staging, &out, &applied.bytes);
         #[cfg(windows)]
         if let Err(error) = &publication
@@ -1810,10 +1950,19 @@ mod windows_pathname_acl_tests {
                 grant.status.success(),
                 "icacls could not create the ACL fixture"
             );
+            // Strict mode refuses the parent; the default notes it and
+            // relies on the private staged and published files.
             ensure!(
-                windows_profile::preflight_output_directory(&shared).is_err(),
-                "a shared-writable patch output parent passed preflight"
+                crate::windows_path_trust::with_strict_path_trust(true, || {
+                    windows_profile::preflight_output_directory(&shared)
+                })
+                .is_err(),
+                "a shared-writable patch output parent passed strict preflight"
             );
+            let (_, shared_pin) = crate::windows_path_trust::with_strict_path_trust(false, || {
+                windows_profile::preflight_output_directory(&shared)
+            })?;
+            shared_pin.verify()?;
             Ok(())
         })();
         std::fs::remove_dir_all(&root)?;
@@ -1875,7 +2024,7 @@ mod windows_pathname_acl_tests {
     }
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(test, unix))]
 mod confined_tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2082,17 +2231,216 @@ mod confined_tests {
             std::fs::write(&staged, b"attacker bytes")?;
             Ok(())
         });
-        #[cfg(target_os = "linux")]
+        #[cfg(any(zword_linux, zword_android))]
         {
             assert_eq!(result?, Some(digest(b"verified patch")));
             assert_eq!(std::fs::read(&out)?, b"verified patch");
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(not(any(zword_linux, zword_android)))]
         {
             assert!(result.is_err(), "swapped stage must not report written");
             assert_eq!(std::fs::read(&out)?, b"attacker bytes");
         }
         assert_eq!(std::fs::read(&original)?, b"original source");
+        Ok(())
+    }
+}
+
+/// The command line's pathname writer refuses on macOS what the MCP writer
+/// refuses: the release boundary test found it publishing into a directory
+/// whose access-control list let another user add and delete entries.
+#[cfg(all(test, target_os = "macos"))]
+mod pathname_trust_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "zword-patch-pathname-trust-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+
+        fn directory(&self, name: &str, mode: u32) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn add_acl(path: &Path, rule: &str) {
+        let output = std::process::Command::new("chmod")
+            .arg("+a")
+            .arg(format!("_www {rule}"))
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn is_empty(path: &Path) -> bool {
+        std::fs::read_dir(path).unwrap().next().is_none()
+    }
+
+    #[test]
+    fn private_directory_is_admitted_and_published_into() -> Result<()> {
+        let scratch = Scratch::new();
+        let private = scratch.directory("private", 0o700);
+        let directory = PathnameOutputDirectory::admit(&private, &private)?;
+        directory.verify()?;
+        let out = private.join("patched.bin");
+        assert!(publish_pathname(&private.join(".patched.bin.tmp"), &out, b"patched")?.is_none());
+        directory.verify()?;
+        assert_eq!(std::fs::read(&out)?, b"patched");
+        assert_eq!(mode(&out), 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn named_acl_directory_is_refused_as_the_mcp_writer_refuses_it() -> Result<()> {
+        let scratch = Scratch::new();
+        let named = scratch.directory("named-acl", 0o700);
+        add_acl(&named, "allow add_file,delete_child");
+        // The POSIX mode says nothing about the entry.
+        assert_eq!(mode(&named), 0o700);
+
+        let error = PathnameOutputDirectory::admit(&named, &named)
+            .err()
+            .expect("a directory another user may add to and delete from was admitted");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("patch output directory")
+                && message.contains(&named.display().to_string())
+                && message.contains("ACL grants mutation rights"),
+            "{message}"
+        );
+
+        // The same directory through the MCP writer.
+        let confined = ImportRootAnchor::new(&named)
+            .and_then(|anchor| ConfinedOutput::new(&named, &anchor, &named.join("patched.bin")));
+        assert!(confined.is_err());
+        assert!(is_empty(&named));
+        Ok(())
+    }
+
+    #[test]
+    fn link_into_a_named_acl_directory_is_refused() -> Result<()> {
+        let scratch = Scratch::new();
+        let named = scratch.directory("named-acl", 0o700);
+        add_acl(&named, "allow add_file,delete_child");
+        let link = scratch.0.join("link");
+        std::os::unix::fs::symlink(&named, &link)?;
+        assert!(PathnameOutputDirectory::admit(&link, &link.canonicalize()?).is_err());
+        assert!(is_empty(&named));
+        Ok(())
+    }
+
+    #[test]
+    fn directory_below_a_named_acl_directory_is_refused() -> Result<()> {
+        let scratch = Scratch::new();
+        let named = scratch.directory("named-acl", 0o700);
+        let child = named.join("child");
+        std::fs::create_dir(&child)?;
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700))?;
+        PathnameOutputDirectory::admit(&child, &child)?;
+        add_acl(&named, "allow add_file,delete_child");
+        assert!(PathnameOutputDirectory::admit(&child, &child).is_err());
+        assert!(is_empty(&child));
+        Ok(())
+    }
+
+    #[test]
+    fn entry_added_after_admission_is_refused_before_publication() -> Result<()> {
+        let scratch = Scratch::new();
+        let late = scratch.directory("late", 0o700);
+        let directory = PathnameOutputDirectory::admit(&late, &late)?;
+        add_acl(&late, "allow add_file,delete_child");
+        let message = format!(
+            "{:#}",
+            directory.verify().err().expect("late entry accepted")
+        );
+        assert!(message.contains("ACL grants mutation rights"), "{message}");
+        assert!(is_empty(&late));
+        Ok(())
+    }
+
+    #[test]
+    fn replaced_directory_is_refused_before_publication() -> Result<()> {
+        let scratch = Scratch::new();
+        let first = scratch.directory("first", 0o700);
+        let directory = PathnameOutputDirectory::admit(&first, &first)?;
+        std::fs::rename(&first, scratch.0.join("moved"))?;
+        scratch.directory("first", 0o700);
+        let message = format!("{:#}", directory.verify().err().expect("swap accepted"));
+        assert!(message.contains("changed before publication"), "{message}");
+        Ok(())
+    }
+
+    #[test]
+    fn shared_writable_directory_needs_the_sticky_bit() -> Result<()> {
+        let scratch = Scratch::new();
+        let shared = scratch.directory("shared", 0o777);
+        let message = format!(
+            "{:#}",
+            PathnameOutputDirectory::admit(&shared, &shared)
+                .err()
+                .expect("a directory any user may write was admitted")
+        );
+        assert!(message.contains("writable by other users"), "{message}");
+        let sticky = scratch.directory("sticky", 0o1777);
+        PathnameOutputDirectory::admit(&sticky, &sticky)?;
+        Ok(())
+    }
+
+    #[test]
+    fn staged_copy_readable_through_an_entry_is_not_written() -> Result<()> {
+        let scratch = Scratch::new();
+        let private = scratch.directory("private", 0o700);
+        let staging = private.join(".patched.bin.tmp");
+        let out = private.join("patched.bin");
+        // A deny entry changes nothing; it only shows the control works.
+        add_acl(&private, "deny delete");
+        PathnameOutputDirectory::admit(&private, &private)?;
+        assert!(publish_pathname(&staging, &out, b"patched")?.is_none());
+        std::fs::remove_file(&out)?;
+
+        // An inherited read entry reaches the staged file: the directory
+        // is refused, and so is the file if the directory check is skipped.
+        add_acl(&private, "allow read,file_inherit");
+        assert!(PathnameOutputDirectory::admit(&private, &private).is_err());
+        let message = format!(
+            "{:#}",
+            publish_pathname(&staging, &out, b"patched")
+                .err()
+                .expect("a staged copy another user may read was written")
+        );
+        assert!(message.contains("staged patch output"), "{message}");
+        assert!(!staging.exists() && !out.exists());
         Ok(())
     }
 }

@@ -2193,7 +2193,8 @@ pub(crate) fn persist_generated<T>(
     let output_guard = crate::macos_path_trust::admit_open_path(
         &output_dir,
         crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
-    )?;
+    )
+    .with_context(|| generated_refusal("generated output directory", &output_dir))?;
     #[cfg(windows)]
     let output_pin =
         crate::windows_path_trust::windows_profile::OutputDirectoryPin::new(&output_dir)
@@ -2205,7 +2206,8 @@ pub(crate) fn persist_generated<T>(
     let temporary_guard = crate::macos_path_trust::admit_open_path(
         &temporary_dir,
         crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
-    )?;
+    )
+    .with_context(|| generated_refusal("generated output temporary directory", &temporary_dir))?;
     #[cfg(windows)]
     let temporary_pin =
         crate::windows_path_trust::windows_profile::OutputDirectoryPin::new(&temporary_dir)
@@ -2237,7 +2239,8 @@ pub(crate) fn persist_generated<T>(
         ) {
             drop(file);
             let _ = fs::remove_file(&temporary);
-            return Err(error.into());
+            return Err(error)
+                .with_context(|| generated_refusal("generated output staging file", &temporary));
         }
     }
     if let Err(error) = file.lock() {
@@ -2291,7 +2294,10 @@ pub(crate) fn persist_generated<T>(
                 crate::macos_path_trust::admit_fd(
                     guard.as_raw_fd(),
                     crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
-                )?;
+                )
+                .with_context(|| {
+                    generated_refusal("generated output directory (before publication)", path)
+                })?;
             }
         }
         #[cfg(unix)]
@@ -2330,20 +2336,32 @@ pub(crate) fn persist_generated<T>(
     Ok((final_path, size, sha256, generated))
 }
 
+/// What a macOS refusal of a generated output path says: which object and
+/// path, and what kind of directory is accepted. The reason follows it.
+#[cfg(target_os = "macos")]
+fn generated_refusal(role: &str, path: &Path) -> String {
+    format!(
+        "{}; choose a directory you own on a local APFS volume whose access-control list lets no other user change or read it",
+        crate::macos_path_trust::refusal(role, path)
+    )
+}
+
 fn prepare_generated_directory(path: &Path) -> Result<PathBuf> {
     #[cfg(target_os = "macos")]
     crate::macos_path_trust::admit_original_path(
         path,
         crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
         true,
-    )?;
-    crate::store::private_directory_builder(true).create(path)?;
+    )
+    .with_context(|| generated_refusal("generated output directory", path))?;
+    crate::store::create_private_directory_all(path)?;
     #[cfg(target_os = "macos")]
     crate::macos_path_trust::admit_original_path(
         path,
         crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
         false,
-    )?;
+    )
+    .with_context(|| generated_refusal("generated output directory", path))?;
     let resolved = fs::canonicalize(path)?;
     #[cfg(unix)]
     validate_generated_directory(&resolved)?;
@@ -2352,7 +2370,7 @@ fn prepare_generated_directory(path: &Path) -> Result<PathBuf> {
 
 fn prepare_generated_temporary_directory(output_dir: &Path) -> Result<PathBuf> {
     let path = output_dir.join(GENERATED_TEMP_DIRECTORY);
-    match crate::store::private_directory_builder(false).create(&path) {
+    match crate::store::create_private_directory(&path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
@@ -2374,7 +2392,8 @@ fn prepare_generated_temporary_directory(output_dir: &Path) -> Result<PathBuf> {
     let _ = crate::macos_path_trust::admit_open_path(
         &path,
         crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
-    )?;
+    )
+    .with_context(|| generated_refusal("generated output temporary directory", &path))?;
     Ok(path)
 }
 
@@ -2589,7 +2608,20 @@ fn validate_generated_directory(path: &Path) -> Result<()> {
         let _ = crate::macos_path_trust::admit_open_path(
             &current,
             crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
-        )?;
+        )
+        .with_context(|| {
+            if current == path {
+                generated_refusal("generated output directory", path)
+            } else {
+                generated_refusal(
+                    &format!(
+                        "generated output directory {} has an ancestor that is not trusted:",
+                        path.display()
+                    ),
+                    &current,
+                )
+            }
+        })?;
         if let Some(parent) = &parent {
             ensure!(
                 parent.mode() & 0o022 == 0 || parent.mode() & 0o1000 != 0,
@@ -2613,7 +2645,8 @@ fn verify_published_inode(file: &File, path: &Path, size: u64, digest: &str) -> 
         crate::macos_path_trust::admit_fd(
             file.as_raw_fd(),
             crate::macos_path_trust::ObjectKind::ConfidentialFile,
-        )?;
+        )
+        .with_context(|| generated_refusal("published generated output file", path))?;
     }
     let opened = file.metadata()?;
     let published = fs::symlink_metadata(path)?;
@@ -2681,7 +2714,8 @@ fn verify_materialized(path: &Path, size: u64, digest: &str) -> Result<()> {
     let mut file = crate::macos_path_trust::admit_open_path(
         path,
         crate::macos_path_trust::ObjectKind::ConfidentialFile,
-    )?;
+    )
+    .with_context(|| generated_refusal("existing generated output file", path))?;
     #[cfg(not(target_os = "macos"))]
     let mut file = File::open(path)?;
     #[cfg(windows)]
@@ -2903,7 +2937,9 @@ mod tests {
         })
         .err()
         .context("non-sticky shared ancestor was accepted")?;
-        assert!(rejected.to_string().contains("writable"));
+        // The reason follows the name of the refused directory, as the
+        // command line prints it.
+        assert!(format!("{rejected:#}").contains("writable"), "{rejected:#}");
         assert_eq!(fs::read_dir(&private_child)?.count(), 0);
 
         fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o1777))?;
@@ -2948,7 +2984,7 @@ mod tests {
             })
             .err()
             .context("alias in non-sticky writable parent was accepted")?;
-            assert!(refused.to_string().contains("writable"));
+            assert!(format!("{refused:#}").contains("writable"), "{refused:#}");
             assert_eq!(fs::read_dir(&safe)?.count(), 0);
             assert_eq!(fs::read_dir(&evil)?.count(), 0);
 
@@ -3184,9 +3220,47 @@ mod tests {
         Ok(())
     }
 
+    /// In the default mode an output directory that others can change is
+    /// used: what Zword writes there is private, and a directory it makes
+    /// there is private from the start.
+    #[cfg(windows)]
+    #[test]
+    fn generated_windows_default_mode_writes_private_files_in_a_shared_output() -> Result<()> {
+        use crate::windows_path_trust::{windows_profile, with_strict_path_trust};
+
+        let shared = private_windows_generated_root("generated-shared-default")?;
+        grant_windows_everyone(&shared, "M")?;
+        with_strict_path_trust(false, || -> Result<()> {
+            let (path, _, _, ()) = persist_generated(&shared, 64, |writer| {
+                writer.write_all(b"stays private")?;
+                Ok(())
+            })?;
+            assert_eq!(fs::read(&path)?, b"stays private");
+            windows_profile::verify_private_file(&File::open(&path)?)?;
+            let made = shared.join("made");
+            persist_generated(&made, 64, |writer| {
+                writer.write_all(b"stays private")?;
+                Ok(())
+            })?;
+            windows_profile::verify_confidential_directory(&made)
+        })?;
+        fs::remove_dir_all(&shared)?;
+        Ok(())
+    }
+
+    /// Strict mode, which was the only mode when this test was written:
+    /// an output directory or a parent that others can change is refused.
     #[cfg(windows)]
     #[test]
     fn generated_windows_rejects_shared_output_and_public_digest() -> Result<()> {
+        crate::windows_path_trust::with_strict_path_trust(
+            true,
+            strict_generated_windows_rejects_shared_output_and_public_digest,
+        )
+    }
+
+    #[cfg(windows)]
+    fn strict_generated_windows_rejects_shared_output_and_public_digest() -> Result<()> {
         let shared = private_windows_generated_root("generated-shared")?;
         grant_windows_everyone(&shared, "M")?;
         let error = persist_generated(&shared, 64, |writer| {
@@ -3251,8 +3325,12 @@ mod tests {
         })
         .err()
         .context("public existing digest was accepted")?;
+        // The refusal names the check, the principal and what it could do.
+        let refusal = error.to_string();
         assert!(
-            error.to_string().contains("replacement rights"),
+            refusal.contains(crate::windows_path_trust::principal::REFUSAL_MARKER)
+                && refusal.contains("S-1-1-0")
+                && refusal.contains("replace or swap"),
             "{error:#}"
         );
         assert_eq!(fs::read(&path)?, b"existing bytes");

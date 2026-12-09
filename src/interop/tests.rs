@@ -22,6 +22,26 @@ fn elf_store(name: &str) -> (fixtures::Scratch, String) {
     (scratch, binary_id)
 }
 
+/// The ELF fixture imported through a local path, so the store's path cache
+/// records the file name the input had.
+fn named_elf_store(name: &str, file_name: &str) -> (fixtures::Scratch, String) {
+    let scratch = fixtures::Scratch::new(name);
+    let path = scratch.0.join(file_name);
+    std::fs::write(&path, fixtures::elf64()).unwrap();
+    let target = crate::onecall::import_path(&scratch.0, &path, 1 << 20).unwrap();
+    (scratch, target.binary_id)
+}
+
+/// The PE fixture (base 0x140000000) imported through a local path, which
+/// also writes its PE resource link record.
+fn named_pe_store(name: &str, file_name: &str) -> (fixtures::Scratch, String) {
+    let scratch = fixtures::Scratch::new(name);
+    let path = scratch.0.join(file_name);
+    std::fs::write(&path, fixtures::pe64()).unwrap();
+    let target = crate::onecall::import_path(&scratch.0, &path, 1 << 20).unwrap();
+    (scratch, target.binary_id)
+}
+
 fn with_session<T>(root: &Path, binary_id: &str, run: impl FnOnce(&Session<'_>) -> T) -> T {
     let open = || {
         let snapshot = store::open_snapshot(root, binary_id)?;
@@ -222,6 +242,264 @@ fn a_file_of_another_binary_is_refused_unless_allowed() {
 }
 
 #[test]
+fn a_ghidra_export_of_another_program_is_refused_by_its_program_name() {
+    let (scratch, binary_id) = named_elf_store("interop-program-name", "vmcrack.exe");
+    let root = &scratch.0;
+    // No hash, no sections, and no name at an address the image's tables
+    // know: the program name is the only statement of which binary the
+    // file describes.
+    let xml = r#"<?xml version="1.0" standalone="yes"?>
+<PROGRAM NAME="keygenme.exe" IMAGE_BASE="400000">
+  <SYMBOL_TABLE><SYMBOL ADDRESS="400120" NAME="serial_check" NAMESPACE="" TYPE="global" SOURCE_TYPE="USER_DEFINED" PRIMARY="y"/></SYMBOL_TABLE>
+</PROGRAM>"#;
+    let refused = import_text(root, &binary_id, xml, &ImportOptions::default());
+    assert_eq!(refused["status"], "rejected", "{refused:#}");
+    assert_eq!(refused["reason"], "wrong_binary");
+    assert_eq!(refused["verification"]["verdict"], "wrong_binary");
+    assert_eq!(refused["verification"]["recorded_sha256"], "absent");
+    assert_eq!(
+        refused["verification"]["program_name"]["stated"],
+        "keygenme.exe"
+    );
+    assert_eq!(
+        refused["verification"]["program_name"]["input"],
+        "vmcrack.exe"
+    );
+    assert_eq!(refused["verification"]["program_name"]["match"], false);
+    assert_eq!(refused["verification"]["program_name"]["checked"], true);
+    assert_eq!(refused["verification"]["program_name"]["complete"], true);
+    let reason = refused["verification"]["reasons"][0].as_str().unwrap();
+    assert!(
+        reason.contains("keygenme.exe") && reason.contains("vmcrack.exe"),
+        "{refused:#}"
+    );
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("keygenme.exe"), "{message}");
+    assert!(message.contains("vmcrack.exe"), "{message}");
+    assert_eq!(annotations::revision(root, &binary_id).unwrap(), 0);
+    // The escape hatch imports the file as it does any wrong_binary.
+    let allowed = import_text(
+        root,
+        &binary_id,
+        xml,
+        &ImportOptions {
+            allow_other_binary: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(allowed["status"], "applied", "{allowed:#}");
+    let set = annotations::load(root, &binary_id).unwrap();
+    let imported = set
+        .get(FUNCTION_NAME, "0x400120")
+        .or_else(|| set.get(GLOBAL_NAME, "0x400120"))
+        .unwrap();
+    assert_eq!(imported.value, "serial_check");
+}
+
+#[test]
+fn a_matching_program_name_stays_unverified_and_a_matching_hash_stays_same_binary() {
+    let (scratch, binary_id) = named_elf_store("interop-program-match", "preview.exe");
+    let root = &scratch.0;
+    let xml = |name: &str, properties: &str| {
+        format!(
+            r#"<?xml version="1.0" standalone="yes"?>
+<PROGRAM NAME="{name}" IMAGE_BASE="400000">
+  {properties}
+  <SYMBOL_TABLE><SYMBOL ADDRESS="400120" NAME="renamed_entry" NAMESPACE="" TYPE="global" SOURCE_TYPE="USER_DEFINED" PRIMARY="y"/></SYMBOL_TABLE>
+</PROGRAM>"#
+        )
+    };
+    // The program name agrees: no stronger verdict than today's.
+    let matching = import_text(
+        root,
+        &binary_id,
+        &xml("preview.exe", ""),
+        &ImportOptions::default(),
+    );
+    assert_eq!(matching["status"], "applied", "{matching:#}");
+    assert_eq!(
+        matching["verification"]["verdict"], "unverified",
+        "{matching:#}"
+    );
+    assert_eq!(
+        matching["verification"]["program_name"]["stated"],
+        "preview.exe"
+    );
+    assert_eq!(
+        matching["verification"]["program_name"]["input"],
+        "preview.exe"
+    );
+    assert_eq!(matching["verification"]["program_name"]["match"], true);
+    // A matching hash is positive evidence: same_binary, whatever the
+    // stated program name says.
+    let (hashed_scratch, hashed_id) = named_elf_store("interop-program-hash", "preview.exe");
+    let properties = format!(
+        r#"<PROPERTIES><PROPERTY NAME="Program Information.Executable SHA256" TYPE="string" VALUE="{hashed_id}"/></PROPERTIES>"#
+    );
+    let hashed = import_text(
+        &hashed_scratch.0,
+        &hashed_id,
+        &xml("keygenme.exe", &properties),
+        &ImportOptions::default(),
+    );
+    assert_eq!(hashed["status"], "applied", "{hashed:#}");
+    assert_eq!(hashed["verification"]["recorded_sha256"], "match");
+    assert_eq!(
+        hashed["verification"]["verdict"], "same_binary",
+        "{hashed:#}"
+    );
+    // The hash already decided the file: the name is reported, not checked.
+    assert_eq!(
+        hashed["verification"]["program_name"]["stated"],
+        "keygenme.exe"
+    );
+    assert_eq!(hashed["verification"]["program_name"]["match"], Value::Null);
+    assert_eq!(hashed["verification"]["program_name"]["checked"], false);
+    assert_eq!(
+        hashed["verification"]["program_name"]["complete"],
+        Value::Null
+    );
+}
+
+#[test]
+fn one_disagreeing_observed_name_does_not_block_the_program_name_check() {
+    let (scratch, binary_id) = named_elf_store("interop-program-compared", "vmcrack.exe");
+    let root = &scratch.0;
+    // 0x400100 is `main` in the image's tables; one compared name is not
+    // enough to decide the file either way, so the mismatching program
+    // name decides it.
+    let xml = r#"<?xml version="1.0" standalone="yes"?>
+<PROGRAM NAME="keygenme.exe" IMAGE_BASE="400000">
+  <SYMBOL_TABLE><SYMBOL ADDRESS="400100" NAME="serial_check" NAMESPACE="" TYPE="global" SOURCE_TYPE="USER_DEFINED" PRIMARY="y"/></SYMBOL_TABLE>
+</PROGRAM>"#;
+    let refused = import_text(root, &binary_id, xml, &ImportOptions::default());
+    assert_eq!(refused["status"], "rejected", "{refused:#}");
+    assert_eq!(refused["reason"], "wrong_binary");
+    assert_eq!(refused["verification"]["observed_names"]["compared"], 1);
+    assert_eq!(refused["verification"]["observed_names"]["agree"], 0);
+    assert_eq!(
+        refused["verification"]["program_name"]["input"],
+        "vmcrack.exe"
+    );
+    assert_eq!(refused["verification"]["program_name"]["match"], false);
+}
+
+#[test]
+fn any_recorded_name_of_the_same_bytes_matches_the_program_name() {
+    let (scratch, binary_id) = named_elf_store("interop-program-copy", "vmcrack.exe");
+    let root = &scratch.0;
+    // The same bytes imported again under another local name are the same
+    // binary: either recorded name is evidence of it.
+    std::fs::write(root.join("copy.bin"), fixtures::elf64()).unwrap();
+    let target = crate::onecall::import_path(root, &root.join("copy.bin"), 1 << 20).unwrap();
+    assert_eq!(target.binary_id, binary_id);
+    let xml = r#"<?xml version="1.0" standalone="yes"?>
+<PROGRAM NAME="vmcrack.exe" IMAGE_BASE="400000">
+  <SYMBOL_TABLE><SYMBOL ADDRESS="400120" NAME="renamed_entry" NAMESPACE="" TYPE="global" SOURCE_TYPE="USER_DEFINED" PRIMARY="y"/></SYMBOL_TABLE>
+</PROGRAM>"#;
+    let reply = import_text(root, &binary_id, xml, &ImportOptions::default());
+    assert_eq!(reply["status"], "applied", "{reply:#}");
+    assert_eq!(reply["verification"]["verdict"], "unverified", "{reply:#}");
+    assert_eq!(reply["verification"]["program_name"]["match"], true);
+    // The reply names the recorded name the file's name matched, not the
+    // newest copy.
+    assert_eq!(
+        reply["verification"]["program_name"]["input"],
+        "vmcrack.exe"
+    );
+}
+
+#[test]
+fn enough_agreeing_names_keep_same_binary_whatever_the_program_name() {
+    let (scratch, binary_id) = named_elf_store("interop-program-agree", "vmcrack.exe");
+    let root = &scratch.0;
+    // Eight names at an address the image calls `main` decide same_binary;
+    // one name elsewhere gives the import something to write.
+    let mut symbols = String::new();
+    for _ in 0..8 {
+        symbols.push_str(r#"<SYMBOL ADDRESS="400100" NAME="main" NAMESPACE="" TYPE="global" SOURCE_TYPE="USER_DEFINED" PRIMARY="y"/>"#);
+    }
+    symbols.push_str(r#"<SYMBOL ADDRESS="400120" NAME="renamed_entry" NAMESPACE="" TYPE="global" SOURCE_TYPE="USER_DEFINED" PRIMARY="y"/>"#);
+    let xml = format!(
+        r#"<?xml version="1.0" standalone="yes"?>
+<PROGRAM NAME="keygenme.exe" IMAGE_BASE="400000">
+  <SYMBOL_TABLE>{symbols}</SYMBOL_TABLE>
+</PROGRAM>"#
+    );
+    let reply = import_text(root, &binary_id, &xml, &ImportOptions::default());
+    assert_eq!(reply["status"], "applied", "{reply:#}");
+    assert_eq!(reply["verification"]["observed_names"]["compared"], 8);
+    assert_eq!(reply["verification"]["observed_names"]["agree"], 8);
+    assert_eq!(reply["verification"]["verdict"], "same_binary", "{reply:#}");
+    assert_eq!(reply["verification"]["program_name"]["checked"], false);
+    assert_eq!(reply["verification"]["program_name"]["match"], Value::Null);
+}
+
+#[test]
+fn an_export_without_a_program_name_keeps_its_verdict() {
+    let (scratch, binary_id) = named_elf_store("interop-program-absent", "vmcrack.exe");
+    let root = &scratch.0;
+    let xml = r#"<?xml version="1.0" standalone="yes"?>
+<PROGRAM IMAGE_BASE="400000">
+  <SYMBOL_TABLE><SYMBOL ADDRESS="400120" NAME="renamed_entry" NAMESPACE="" TYPE="global" SOURCE_TYPE="USER_DEFINED" PRIMARY="y"/></SYMBOL_TABLE>
+</PROGRAM>"#;
+    let reply = import_text(root, &binary_id, xml, &ImportOptions::default());
+    assert_eq!(reply["status"], "applied", "{reply:#}");
+    assert_eq!(reply["verification"]["verdict"], "unverified", "{reply:#}");
+    assert_eq!(reply["verification"]["program_name"]["stated"], Value::Null);
+    assert_eq!(reply["verification"]["program_name"]["input"], Value::Null);
+    assert_eq!(reply["verification"]["program_name"]["match"], Value::Null);
+    assert_eq!(reply["verification"]["program_name"]["checked"], false);
+    assert_eq!(reply["verification"]["program_name"]["note"], Value::Null);
+}
+
+#[test]
+fn a_program_name_is_not_checked_when_the_input_name_is_unknown() {
+    // The fixture was imported by content, not through a path: the store
+    // records no input file name, so there is nothing to compare with.
+    let (scratch, binary_id) = elf_store("interop-program-unknown");
+    let root = &scratch.0;
+    let xml = r#"<?xml version="1.0" standalone="yes"?>
+<PROGRAM NAME="keygenme.exe" IMAGE_BASE="400000">
+  <SYMBOL_TABLE><SYMBOL ADDRESS="400120" NAME="renamed_entry" NAMESPACE="" TYPE="global" SOURCE_TYPE="USER_DEFINED" PRIMARY="y"/></SYMBOL_TABLE>
+</PROGRAM>"#;
+    let reply = import_text(root, &binary_id, xml, &ImportOptions::default());
+    assert_eq!(reply["status"], "applied", "{reply:#}");
+    assert_eq!(reply["verification"]["verdict"], "unverified", "{reply:#}");
+    assert_eq!(
+        reply["verification"]["program_name"]["stated"],
+        "keygenme.exe"
+    );
+    assert_eq!(reply["verification"]["program_name"]["input"], Value::Null);
+    assert_eq!(reply["verification"]["program_name"]["match"], Value::Null);
+    // The check ran and every record was read: no recorded name exists.
+    assert_eq!(reply["verification"]["program_name"]["checked"], true);
+    assert_eq!(reply["verification"]["program_name"]["complete"], true);
+}
+
+#[test]
+fn the_pe_resource_record_names_the_input_when_the_path_cache_is_gone() {
+    let (scratch, binary_id) = named_pe_store("interop-program-pe", "vmcrack.exe");
+    let root = &scratch.0;
+    // The image's first import from a path kept its name in the PE
+    // resource link record; drop the path cache so only that record can
+    // answer.
+    std::fs::remove_dir_all(root.join("path-cache")).unwrap();
+    let xml = r#"<?xml version="1.0" standalone="yes"?>
+<PROGRAM NAME="keygenme.exe" IMAGE_BASE="140000000">
+  <SYMBOL_TABLE><SYMBOL ADDRESS="140002000" NAME="serial_check" NAMESPACE="" TYPE="global" SOURCE_TYPE="USER_DEFINED" PRIMARY="y"/></SYMBOL_TABLE>
+</PROGRAM>"#;
+    let refused = import_text(root, &binary_id, xml, &ImportOptions::default());
+    assert_eq!(refused["status"], "rejected", "{refused:#}");
+    assert_eq!(refused["reason"], "wrong_binary");
+    assert_eq!(
+        refused["verification"]["program_name"]["input"],
+        "vmcrack.exe"
+    );
+    assert_eq!(refused["verification"]["program_name"]["match"], false);
+}
+
+#[test]
 fn names_are_compared_with_the_images_own_names() {
     let observed = vec![("_main", None), ("?f@@YAXXZ", Some("void f(void)"))];
     assert!(names_agree("main", &observed));
@@ -238,6 +516,22 @@ fn names_are_compared_with_the_images_own_names() {
         "undefined __fastcall FUN_140001008(undefined8 param_1)"
     ));
     assert!(!is_generated_prototype("int parse(char *text)"));
+    assert_eq!(
+        program_names_match("vmcrack.exe", "VMCRACK.dll"),
+        Some(true)
+    );
+    assert_eq!(program_names_match("preview", "preview.bin"), Some(true));
+    assert_eq!(
+        program_names_match("keygenme.EXE", "vmcrack.exe"),
+        Some(false)
+    );
+    assert_eq!(
+        program_names_match("/tmp/keygenme.exe", "keygenme"),
+        Some(true)
+    );
+    assert_eq!(program_names_match("CAFÉ.EXE", "café.exe"), Some(true));
+    assert_eq!(program_names_match("Кейген.exe", "кейген.bin"), Some(true));
+    assert_eq!(program_names_match("", "preview"), None);
     let (text, cleaned, cut) = clean_comment("a\r\nb\u{1}c");
     assert_eq!((text.as_str(), cleaned, cut), ("a\nb c", true, false));
     let (text, _, cut) = clean_comment(&"é".repeat(3000));
@@ -260,9 +554,21 @@ fn existing_annotations_are_kept_unless_overwrite() {
     .unwrap();
     let text = "0000000000400100 T theirs\n0000000000600200 D taken_name\n";
     let kept = import_text(root, &binary_id, text, &ImportOptions::default());
-    assert_eq!(kept["status"], "unchanged", "{kept:#}");
+    // The name another address has is kept with a suffix, not skipped.
+    assert_eq!(kept["status"], "applied", "{kept:#}");
     assert_eq!(kept["skipped"]["conflict"], 1);
-    assert_eq!(kept["skipped"]["name_taken"], 1);
+    assert!(kept["skipped"].get("name_taken").is_none(), "{kept:#}");
+    assert_eq!(kept["renamed_duplicates"]["count"], 1, "{kept:#}");
+    assert_eq!(
+        kept["renamed_duplicates"]["entries"][0],
+        json!({"address": "0x600200", "name": "taken_name", "stored_as": "taken_name_2"})
+    );
+    let set = annotations::load(root, &binary_id).unwrap();
+    assert_eq!(set.get(FUNCTION_NAME, "0x400100").unwrap().value, "mine");
+    assert_eq!(
+        set.get(GLOBAL_NAME, "0x600200").unwrap().value,
+        "taken_name_2"
+    );
     let overwritten = import_text(
         root,
         &binary_id,

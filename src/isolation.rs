@@ -14,7 +14,7 @@
 //! - [`worker`]: the worker side.
 //! - [`os_limits`]: Job Objects on Windows, resource limits on Unix.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(zword_linux, zword_android))]
 mod cgroup;
 pub mod os_limits;
 pub mod pool;

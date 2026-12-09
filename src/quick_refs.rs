@@ -2964,6 +2964,153 @@ pub(crate) mod tests {
         ));
     }
 
+    /// A tester reported that `callees` listed 8 of 10 direct calls to a
+    /// callee, and that the two it did not list were the calls in the blocks
+    /// the function's first two conditional branches jump to. The listing is
+    /// bounded per row (`call_site_count` carries the total), but every
+    /// direct call in the function's extent must be indexed, including the
+    /// ones in blocks reached only through an early branch.
+    ///
+    /// The image is the fallback shape the report describes: a real entry at
+    /// 0x1000 followed by the frame prologue at 0x100a, which discovery takes
+    /// for another start, so the real entry keeps only its first ten bytes.
+    /// Eight calls sit on the main path and two in the blocks the early
+    /// conditional branches jump to, at the end of the function.
+    #[test]
+    fn calls_in_blocks_reached_by_an_early_branch_are_indexed() {
+        use crate::discovery::{
+            CandidateConfidence, CandidateEvidence, Discovery, DiscoveryStatus, FunctionCandidate,
+        };
+
+        const ENTRY: u64 = 0x1000;
+        const PROLOGUE: u64 = 0x100a;
+        const HELPER: u64 = 0x1080;
+        const CALLS: [u64; 10] = [
+            0x1018, 0x1025, 0x102a, 0x102f, 0x1034, 0x1039, 0x103e, 0x1043, 0x1060, 0x1070,
+        ];
+
+        let mut code = vec![0x90_u8; 0x100];
+        let put = |code: &mut [u8], address: u64, bytes: &[u8]| {
+            let at = (address - ENTRY) as usize;
+            code[at..at + bytes.len()].copy_from_slice(bytes);
+        };
+        let displacement = |source: u64, target: u64, size: u64| {
+            i32::try_from(target as i64 - (source as i64 + size as i64)).unwrap()
+        };
+        let call = |code: &mut [u8], address: u64| {
+            put(code, address, &[0xe8]);
+            put(
+                code,
+                address + 1,
+                &displacement(address, HELPER, 5).to_le_bytes(),
+            );
+        };
+        // `jne rel32`, the early conditional branch shape of the report.
+        let branch = |code: &mut [u8], address: u64, target: u64| {
+            put(code, address, &[0x0f, 0x85]);
+            put(
+                code,
+                address + 2,
+                &displacement(address, target, 6).to_le_bytes(),
+            );
+        };
+
+        // cmp rsp, [r14+0x10]; jbe 0x104d (the stack-growth path).
+        put(&mut code, ENTRY, &[0x49, 0x3b, 0x66, 0x10, 0x0f, 0x86]);
+        put(
+            &mut code,
+            ENTRY + 6,
+            &displacement(ENTRY + 4, 0x104d, 6).to_le_bytes(),
+        );
+        // push rbp; mov rbp, rsp at the prologue discovery starts a function at.
+        put(&mut code, PROLOGUE, &[0x55, 0x48, 0x89, 0xe5]);
+        put(&mut code, 0x100e, &[0x31, 0xc0]); // xor eax, eax
+        put(&mut code, 0x1010, &[0x85, 0xc0]); // test eax, eax
+        branch(&mut code, 0x1012, 0x1060);
+        call(&mut code, 0x1018);
+        put(&mut code, 0x101d, &[0x85, 0xdb]); // test ebx, ebx
+        branch(&mut code, 0x101f, 0x1070);
+        for address in [0x1025, 0x102a, 0x102f, 0x1034, 0x1039, 0x103e, 0x1043] {
+            call(&mut code, address);
+        }
+        put(&mut code, 0x1048, &[0xc3]); // ret
+        put(&mut code, 0x104d, &[0x31, 0xc0, 0xc3]); // the jbe target
+        // The two blocks the early conditional branches jump to, at the end.
+        call(&mut code, 0x1060);
+        put(&mut code, 0x1065, &[0xc3]);
+        call(&mut code, 0x1070);
+        put(&mut code, 0x1075, &[0xc3]);
+        put(&mut code, HELPER, &[0x31, 0xc0, 0xc3]); // xor eax, eax; ret
+
+        let scratch = fixtures::Scratch::new("qrefs-early-branch");
+        let root = scratch.0.clone();
+        let binary_id = import_fixture(&root, &fixtures::elf64_code(&code));
+        let snapshot = open_snapshot(&root, &binary_id).unwrap();
+        let image = ImageSource::resolve_in_store(&root, &snapshot)
+            .unwrap()
+            .open()
+            .unwrap();
+        let candidate = |address, evidence| FunctionCandidate {
+            address,
+            arm_mode: None,
+            code_architecture: None,
+            name: None,
+            confidence: CandidateConfidence::Inferred,
+            evidence: vec![evidence],
+            extent: None,
+        };
+        let discovery = Discovery {
+            status: DiscoveryStatus::Partial,
+            scope: None,
+            limits: function_index::DISCOVERY_LIMITS,
+            candidates: vec![
+                candidate(ENTRY, CandidateEvidence::DirectCall { source: 0x2000 }),
+                candidate(PROLOGUE, CandidateEvidence::ProloguePattern),
+            ],
+            unexplored_ranges: Vec::new(),
+            inferred_macho_data: Vec::new(),
+            limits_reached: Vec::new(),
+            decoded_instructions: 0,
+            decoded_bytes: 0,
+            scanned_bytes: 0,
+            warnings: Vec::new(),
+        };
+        let index =
+            function_index::build_from_discovery(&root, &binary_id, &snapshot, &image, discovery)
+                .unwrap();
+        let entry = index.at_entry(ENTRY).unwrap();
+        assert_eq!(entry.end, PROLOGUE);
+        assert_eq!(entry.extent_kind(), function_index::ExtentKind::NextStart);
+        let body = index.at_entry(PROLOGUE).unwrap();
+        assert_eq!(body.end, ENTRY + 0x100);
+
+        let refs = match build(&root, &binary_id, &snapshot, &image, &index, None, &|_| {}).unwrap()
+        {
+            BuildOutcome::Ready(refs) => refs,
+            BuildOutcome::Preparing { .. } => panic!("no deadline was given"),
+        };
+        let from_body = refs.references_from(body.ordinal as u32);
+        let called: Vec<u64> = from_body
+            .iter()
+            .filter(|row| row.kind == RefKind::Call && row.target == HELPER)
+            .map(|row| row.source)
+            .collect();
+        assert_eq!(called, CALLS);
+        // The branches into the late blocks are control flow of the function,
+        // not call edges of it.
+        assert!(
+            !from_body.iter().any(|row| {
+                row.kind == RefKind::ConditionalBranch && matches!(row.target, 0x1060 | 0x1070)
+            }),
+            "{from_body:?}"
+        );
+        // The other end of the edge: a query for the callee lists every site.
+        let (total, rows) = refs.references_to(HELPER, HELPER + 1, 0, 32);
+        assert_eq!(total, CALLS.len());
+        assert_eq!(rows.len(), CALLS.len());
+        assert_eq!(refs.header.coverage.calls, CALLS.len());
+    }
+
     #[test]
     fn a_passed_deadline_saves_state_and_later_calls_finish_with_the_same_index() {
         // 600 `call` instructions to 600 one-byte functions: three batches.

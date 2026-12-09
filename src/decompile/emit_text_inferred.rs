@@ -75,6 +75,9 @@ pub(super) enum Low {
     Trunc(ValueId),
     /// The operation itself, its operands at the low bits, with no cast.
     Op,
+    /// The use-types layer: a double negation, the value negated
+    /// (`Printer::double_negation`).
+    Negated(ValueId, ValueId),
 }
 
 /// How an operand of an unsigned comparison is printed.
@@ -174,7 +177,7 @@ impl Printer<'_> {
     }
 
     /// Whether the readable-text layer prints `id` as one of its idioms.
-    fn readable_idiom(&self, id: ValueId) -> bool {
+    pub(super) fn readable_idiom(&self, id: ValueId) -> bool {
         if !self.readable_text {
             return false;
         }
@@ -252,6 +255,12 @@ impl Printer<'_> {
                     CTy::Other
                 } else if let Some(Decl::Uint(width)) = self.decls.param(var) {
                     promoted(width)
+                } else if let Some(Decl::Int32) = self.decls.param(var) {
+                    // The use-types layer: a parameter read as a signed
+                    // number.
+                    CTy::I(32)
+                } else if let Some(Decl::Int64) = self.decls.param(var) {
+                    CTy::I(64)
                 } else if let Some(Decl::Pointer(_) | Decl::Struct(_)) = self.decls.param(var) {
                     CTy::Other
                 } else {
@@ -266,6 +275,11 @@ impl Printer<'_> {
                     promoted(bits)
                 }
             }
+            // The use-types layer: a double negation prints as the value
+            // negated, of that value's type.
+            Op::Bin(..) | Op::Neg(_) if self.double_negation(id).is_some() => self
+                .double_negation(id)
+                .map_or(CTy::Other, |(_, x)| self.printed_type(x, false)),
             Op::Bin(..) if self.infix_binary(id) => promoted(bits),
             Op::Cmp { pred, a, .. } => {
                 let width = self.bits(a);
@@ -297,6 +311,40 @@ impl Printer<'_> {
                     CTy::Other
                 }
             }
+            // The use-types layer: a bit field printed `(uintN_t)(v >> lo)`
+            // is of that unsigned type.
+            Op::Extract { lo, v } if self.use_types && lo > 0 && is_standard(bits) => {
+                let from = self.bits(v);
+                if (is_standard(from) || from == 128) && from >= 32 {
+                    promoted(bits)
+                } else {
+                    CTy::Other
+                }
+            }
+            // The use-types layer: an arithmetic right shift by a constant
+            // printed `(uintN_t)((intN_t)a >> c)` is of that unsigned type.
+            Op::Bin(
+                op @ (BinaryOp::ShiftArithmeticRight | BinaryOp::X86ShiftArithmeticRight),
+                _,
+                b,
+            ) if self.use_types && self.readable_structure && matches!(bits, 32 | 64) => {
+                let count = self.constant(b).map(|count| {
+                    if op == BinaryOp::X86ShiftArithmeticRight {
+                        count & u128::from(bits - 1)
+                    } else {
+                        count
+                    }
+                });
+                if count.is_some_and(|count| count < u128::from(bits)) {
+                    promoted(bits)
+                } else {
+                    CTy::Other
+                }
+            }
+            // The use-types layer: a global declared `int32_t`.
+            Op::Load { .. } if self.use_types && self.named_slot_load(id) == Some(Decl::Int32) => {
+                CTy::I(32)
+            }
             Op::Load { addr, .. } => {
                 let field = self
                     .types
@@ -313,6 +361,16 @@ impl Printer<'_> {
             }
             _ => CTy::Other,
         }
+    }
+
+    /// The use-types layer: whether `id` is a cut printed in place whose
+    /// low `bits` bits print, without a cast, as a signed integer of
+    /// exactly that width (`CTy::I`): a parameter declared `int32_t`.
+    pub(super) fn signed_cut(&self, id: ValueId, bits: u16) -> bool {
+        self.use_types
+            && self.tree.var(id).is_none()
+            && matches!(self.function.value(id).op, Op::Extract { lo: 0, .. })
+            && matches!(self.low(id, bits, false), (Low::Trunc(_), CTy::I(width)) if width == bits)
     }
 
     /// Whether `id` is printed in place (no variable, not a leaf) or is
@@ -366,6 +424,14 @@ impl Printer<'_> {
             && (self.decls.taken_slot(id).is_some() || self.decls.step(id).is_some())
         {
             return plain;
+        }
+        if let Some((inner, x)) = self.double_negation(id) {
+            let (_, ty) = self.low(x, m, false);
+            return if ty == CTy::Other {
+                plain
+            } else {
+                (Low::Negated(inner, x), ty)
+            };
         }
         match value.op {
             Op::Ext { signed: false, v } => {
@@ -532,6 +598,11 @@ impl Printer<'_> {
                 self.print_low(line, v, m, min, false);
             }
             Low::Op => self.low_operation(line, id, m, min),
+            Low::Negated(inner, x) => {
+                self.cite_negation_on(line, id);
+                self.cite_negation_on(line, inner);
+                self.print_low(line, x, m, min, false);
+            }
         }
     }
 

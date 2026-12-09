@@ -1,23 +1,27 @@
 // FFI: Windows Job Objects (CreateJobObjectW, SetInformationJobObject,
 // AssignProcessToJobObject, QueryInformationJobObject), SetErrorMode and
-// GlobalMemoryStatusEx; Linux setrlimit, prctl(PR_SET_PDEATHSIG) and sysconf.
-// These are the operating-system limits that contain an analysis worker
-// process; none of them is reachable from file contents.
+// GlobalMemoryStatusEx; POSIX setrlimit, getrlimit, getppid and sysconf;
+// Linux prctl and FreeBSD procctl. These are the operating-system limits
+// that contain an analysis worker process; none of them is reachable from
+// file contents.
 #![allow(unsafe_code)]
 //! Operating-system limits for analysis worker processes.
 //!
 //! The parent attaches a worker to a Windows Job Object right after it
-//! starts and before it sends the first request. On Linux and macOS the
-//! worker lowers its own resource limits (soft and hard) before it reads
-//! its first request, so analysis code can never raise them again.
+//! starts and before it sends the first request. On every Unix the worker
+//! lowers its own resource limits (soft and hard) before it reads its
+//! first request, so analysis code can never raise them again: the POSIX
+//! baseline everywhere, Linux-only hardening on top on Linux and Android.
 
 use std::time::Duration;
 
 /// The limits of one worker process.
 #[derive(Clone, Debug)]
 pub struct Limits {
-    /// Committed (Windows), private writable (Linux `RLIMIT_DATA`), or
-    /// sampled physical footprint (macOS) memory.
+    /// Committed (Windows), private writable (Linux `RLIMIT_DATA`), data
+    /// and anonymous (OpenBSD `RLIMIT_DATA`), address space less headroom
+    /// (FreeBSD and NetBSD `RLIMIT_AS`), or sampled physical footprint
+    /// (macOS) memory.
     pub memory_bytes: u64,
     /// Cumulative CPU time of the process, or none.
     pub cpu: Option<Duration>,
@@ -37,6 +41,50 @@ pub fn physical_memory() -> Option<u64> {
 /// Returns notes on what was applied or could not be.
 pub fn apply_in_worker(limits: &Limits) -> Vec<String> {
     imp::apply_in_worker(limits)
+}
+
+/// Whether a process with this id exists, as kill with signal 0 reports
+/// it (POSIX; a zombie still counts). `None` when the system cannot say.
+pub fn process_exists(pid: u32) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        let pid = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0)?;
+        // SAFETY: signal 0 only checks that the process exists and may be
+        // signalled; nothing is delivered and there are no pointers.
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            return Some(true);
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EPERM) => Some(true),
+            Some(libc::ESRCH) => Some(false),
+            _ => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// The soft limit on open file descriptors (`RLIMIT_NOFILE`), when the
+/// platform has one and reports it. `RLIM_INFINITY` reads as `u64::MAX`.
+#[cfg(unix)]
+pub fn open_file_limit() -> Option<u64> {
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    // SAFETY: getrlimit writes one rlimit through the pointer, which names
+    // a live local of that type.
+    let result = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) };
+    if result != 0 {
+        return None;
+    }
+    // SAFETY: getrlimit succeeded and filled the value.
+    let limit = unsafe { limit.assume_init() };
+    Some(if limit.rlim_cur == libc::RLIM_INFINITY {
+        u64::MAX
+    } else {
+        limit.rlim_cur as u64
+    })
 }
 
 /// How often the parent samples a macOS worker's physical footprint while
@@ -380,82 +428,183 @@ mod imp {
     }
 }
 
-#[cfg(target_os = "linux")]
+// Every Unix but macOS: the POSIX baseline (setrlimit through the libc
+// crate's own per-target signature and RLIMIT_* constants, so no resource
+// type is named here) with the Linux-only hardening (prctl) on top where
+// it exists. Nothing here is required: a limit the system refuses is
+// reported in the notes and the worker still starts.
+#[cfg(all(unix, not(target_os = "macos")))]
 mod imp {
     use super::Limits;
 
-    fn set(resource: libc::__rlimit_resource_t, name: &str, value: u64, notes: &mut Vec<String>) {
-        let limit = libc::rlimit {
-            rlim_cur: value as libc::rlim_t,
-            rlim_max: value as libc::rlim_t,
-        };
-        // SAFETY: `limit` is a valid rlimit that lives across the call.
-        let result = unsafe { libc::setrlimit(resource, &raw const limit) };
-        if result == 0 {
-            notes.push(format!("{name}={value}"));
-        } else {
-            notes.push(format!(
-                "{name} not applied: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
+    /// Address space beyond the memory limit and the thread-stack headroom
+    /// where `RLIMIT_AS` is the memory bound (FreeBSD, NetBSD): the
+    /// executable and its libraries, and what the allocator reserves but
+    /// has not committed.
+    #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+    const ADDRESS_SPACE_HEADROOM: u64 = 1024 * 1024 * 1024;
+
+    /// Set one limit, soft and hard, and note the outcome. A macro rather
+    /// than a function so that the resource keeps the type the libc crate
+    /// gives `RLIMIT_*` on this target (glibc's `__rlimit_resource_t`, a
+    /// `c_int` elsewhere) without naming it.
+    macro_rules! set_limit {
+        ($notes:expr, $resource:ident, $soft:expr, $hard:expr) => {{
+            let (soft, hard): (u64, u64) = ($soft, $hard);
+            let limit = libc::rlimit {
+                rlim_cur: soft as libc::rlim_t,
+                rlim_max: hard as libc::rlim_t,
+            };
+            // SAFETY: `limit` is a valid rlimit that lives across the call.
+            let result = unsafe { libc::setrlimit(libc::$resource, &raw const limit) };
+            $notes.push(if result == 0 {
+                format!("{}={soft}", stringify!($resource))
+            } else {
+                format!(
+                    "{} not applied: {}",
+                    stringify!($resource),
+                    std::io::Error::last_os_error()
+                )
+            });
+        }};
     }
 
     pub(super) fn apply_in_worker(limits: &Limits) -> Vec<String> {
         let mut notes = Vec::new();
-        // Die with the parent: no orphaned analysis keeps running.
-        // SAFETY: PR_SET_PDEATHSIG takes a signal number; no pointers.
-        let death = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) };
-        if death != 0 {
-            notes.push("parent-death signal not set".to_owned());
-        }
-        // No core dump: a pipe core_pattern (WSL, systemd-coredump) ignores
-        // RLIMIT_CORE=0 and would spend seconds writing a dying worker's
-        // memory before the parent learns that it died.
-        // SAFETY: PR_SET_DUMPABLE takes an integer flag; no pointers.
-        let dumpable = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) };
-        notes.push(if dumpable == 0 {
-            "not dumpable".to_owned()
-        } else {
-            "dumpable flag not cleared".to_owned()
-        });
-        set(
-            libc::RLIMIT_DATA,
-            "RLIMIT_DATA",
-            limits
-                .memory_bytes
-                .saturating_add(limits.data_headroom_bytes),
-            &mut notes,
-        );
-        set(
-            libc::RLIMIT_STACK,
-            "RLIMIT_STACK",
-            limits.stack_bytes,
-            &mut notes,
-        );
-        set(libc::RLIMIT_CORE, "RLIMIT_CORE", 0, &mut notes);
-        if let Some(cpu) = limits.cpu {
-            // The soft limit sends SIGXCPU; the hard limit a minute later SIGKILL.
-            let soft = cpu.as_secs().max(1);
-            let limit = libc::rlimit {
-                rlim_cur: soft as libc::rlim_t,
-                rlim_max: soft.saturating_add(60) as libc::rlim_t,
-            };
-            // SAFETY: `limit` is a valid rlimit that lives across the call.
-            let result = unsafe { libc::setrlimit(libc::RLIMIT_CPU, &raw const limit) };
-            notes.push(if result == 0 {
-                format!("RLIMIT_CPU={soft}")
+        die_with_parent(&mut notes);
+        // No core dump: RLIMIT_CORE=0 everywhere (POSIX). On Linux a pipe
+        // core_pattern (WSL, systemd-coredump) ignores RLIMIT_CORE=0 and
+        // would spend seconds writing a dying worker's memory before the
+        // parent learns that it died, so the worker also clears its
+        // dumpable flag there. The BSDs honour RLIMIT_CORE=0.
+        #[cfg(any(zword_linux, zword_android))]
+        {
+            // SAFETY: PR_SET_DUMPABLE takes an integer flag; no pointers.
+            let dumpable = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) };
+            notes.push(if dumpable == 0 {
+                "not dumpable".to_owned()
             } else {
-                format!(
-                    "RLIMIT_CPU not applied: {}",
-                    std::io::Error::last_os_error()
-                )
+                "dumpable flag not cleared".to_owned()
             });
+        }
+        set_limit!(notes, RLIMIT_CORE, 0, 0);
+        // Memory. RLIMIT_DATA bounds what each system counts as data:
+        // - Linux and Android (4.7 and later): every private writable
+        //   mapping, so malloc's mmap arenas and reserved thread stacks
+        //   count (hence the stack headroom); this is the memory limit,
+        //   with a cgroup v2 limit on top when the server can delegate one.
+        // - OpenBSD: the data segment and anonymous mappings, which is
+        //   where its malloc allocates; also the memory limit.
+        // - FreeBSD and NetBSD: only the brk data segment. Their malloc
+        //   (jemalloc) allocates with mmap, which RLIMIT_DATA does not
+        //   bound, so RLIMIT_AS (the whole address space) is the limit
+        //   there, with headroom for the image and allocator reservations.
+        //   It is set in addition to RLIMIT_DATA, never instead of it.
+        let data = limits
+            .memory_bytes
+            .saturating_add(limits.data_headroom_bytes);
+        set_limit!(notes, RLIMIT_DATA, data, data);
+        #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+        {
+            let space = data.saturating_add(ADDRESS_SPACE_HEADROOM);
+            set_limit!(notes, RLIMIT_AS, space, space);
+        }
+        // The kernel decides what RLIMIT_DATA counts, so a Linux build that
+        // takes the generic paths (zword_generic_unix) is known here too.
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "openbsd",
+            target_os = "freebsd",
+            target_os = "netbsd"
+        )))]
+        notes.push(
+            "memory: RLIMIT_DATA only; whether this system counts mmap allocations against it is unknown"
+                .to_owned(),
+        );
+        set_limit!(notes, RLIMIT_STACK, limits.stack_bytes, limits.stack_bytes);
+        if let Some(cpu) = limits.cpu {
+            // The soft limit sends SIGXCPU; the hard limit a minute later
+            // SIGKILL (POSIX; the same on every Unix).
+            let soft = cpu.as_secs().max(1);
+            set_limit!(notes, RLIMIT_CPU, soft, soft.saturating_add(60));
         }
         notes
     }
 
+    /// The worker must not outlive the server: an orphaned analysis would
+    /// keep running unseen. Linux and Android ask the kernel for SIGKILL
+    /// when the parent dies (PR_SET_PDEATHSIG), FreeBSD likewise through
+    /// procctl(PROC_PDEATHSIG_CTL). Other systems have no such call; there
+    /// a watchdog thread polls getppid() (POSIX) and kills the worker once
+    /// it has been reparented. FreeBSD also runs the watchdog, in case
+    /// procctl is refused.
+    fn die_with_parent(notes: &mut Vec<String>) {
+        #[cfg(any(zword_linux, zword_android))]
+        {
+            // SAFETY: PR_SET_PDEATHSIG takes a signal number; no pointers.
+            let death =
+                unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) };
+            notes.push(if death == 0 {
+                "parent-death signal SIGKILL".to_owned()
+            } else {
+                "parent-death signal not set".to_owned()
+            });
+        }
+        #[cfg(target_os = "freebsd")]
+        {
+            let mut signal: libc::c_int = libc::SIGKILL;
+            // SAFETY: getpid has no arguments and cannot fail.
+            let pid = unsafe { libc::getpid() };
+            // SAFETY: PROC_PDEATHSIG_CTL reads one c_int signal number from
+            // the pointer, which names a live local; the id is this process.
+            let result = unsafe {
+                libc::procctl(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    libc::PROC_PDEATHSIG_CTL,
+                    (&raw mut signal).cast(),
+                )
+            };
+            notes.push(if result == 0 {
+                "parent-death signal SIGKILL (procctl)".to_owned()
+            } else {
+                format!(
+                    "parent-death signal not set: {}",
+                    std::io::Error::last_os_error()
+                )
+            });
+        }
+        #[cfg(not(any(zword_linux, zword_android)))]
+        {
+            // SAFETY: getppid has no arguments and cannot fail.
+            let parent = unsafe { libc::getppid() };
+            let watch = std::thread::Builder::new()
+                .name("zword-parent-watch".to_owned())
+                .stack_size(64 * 1024)
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        // SAFETY: as above.
+                        if unsafe { libc::getppid() } != parent {
+                            // SAFETY: _exit takes a status and ends the
+                            // process without running destructors, as the
+                            // kernel's parent-death SIGKILL would.
+                            unsafe { libc::_exit(137) };
+                        }
+                    }
+                });
+            notes.push(match watch {
+                Ok(_) => "parent-death watch: getppid polled every 500 ms".to_owned(),
+                Err(error) => format!("parent-death watch not started: {error}"),
+            });
+        }
+    }
+
     pub(super) fn physical_memory() -> Option<u64> {
+        // _SC_PHYS_PAGES is not in POSIX but every Unix the libc crate
+        // supports here defines it; a system that does not report it
+        // returns -1 and the default applies.
         // SAFETY: sysconf takes a name constant and has no pointer arguments.
         let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
         // SAFETY: as above.
@@ -564,7 +713,7 @@ mod imp {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(windows, unix)))]
 mod imp {
     use super::Limits;
 

@@ -712,3 +712,106 @@ fn literals_of_a_stored_sweep() {
         pass_time.as_secs_f64()
     );
 }
+
+/// The text under the dispatcher before the use-types layer and with it.
+fn use_types_texts(graph: &FunctionGraph, image: &Image) -> (String, String) {
+    let before = pipeline::run_with(
+        graph,
+        &Context::for_profile(profile::before_use_types()),
+        image,
+    );
+    let after = run(graph, image);
+    assert!(after.profile.has_use_types());
+    assert!(!before.profile.has_use_types());
+    assert_eq!(after.decompilation.status, before.decompilation.status);
+    (text(&before), text(&after))
+}
+
+/// G3 (use-types layer): a data symbol read and written at one width is
+/// the global its name declares, `extern uint32_t counter;`, with the
+/// address kept in a comment: each access is the object, no cast.
+#[test]
+fn a_data_symbol_accessed_at_one_width_is_a_named_global() {
+    let image = Image {
+        sections: Vec::new(),
+        wide: false,
+        data: vec![(0x5000, 4, "counter")],
+        functions: Vec::new(),
+    };
+    let graph = graph(
+        "elf",
+        "x86_64",
+        0x1000,
+        &[
+            ("8b05fa3f0000", "next"), // mov eax, [rip+0x3ffa] -> 0x5000
+            ("83c001", "next"),       // add eax, 1
+            ("8905f13f0000", "next"), // mov [rip+0x3ff1], eax -> 0x5000
+            ("c3", "return"),
+        ],
+    );
+    let (before, after) = use_types_texts(&graph, &image);
+    assert!(before.contains("*(uint32_t*)&counter"), "{before}");
+    assert!(
+        after.contains("extern uint32_t counter /* 0x5000 */;"),
+        "{after}"
+    );
+    assert!(!after.contains("&counter"), "{after}");
+    assert!(after.contains("counter = "), "{after}");
+}
+
+/// G3: a symbol accessed once keeps its literal form: a declaration would
+/// cost a line for the one cast it saves.
+#[test]
+fn a_data_symbol_accessed_once_keeps_its_literal() {
+    let image = Image {
+        sections: Vec::new(),
+        wide: false,
+        data: vec![(0x5000, 4, "counter")],
+        functions: Vec::new(),
+    };
+    let graph = graph(
+        "elf",
+        "x86_64",
+        0x1000,
+        &[
+            ("8b05fa3f0000", "next"), // mov eax, [rip+0x3ffa] -> 0x5000
+            ("c3", "return"),
+        ],
+    );
+    let (_, after) = use_types_texts(&graph, &image);
+    assert!(after.contains("*(uint32_t*)&counter"), "{after}");
+    assert!(!after.contains("extern"), "{after}");
+}
+
+/// G4 (use-types layer): a byte table a data symbol names, indexed by a
+/// scaled byte, is a byte array of that name: `table[i * 4]` is the byte at
+/// `&table + i * 4`, as before.
+#[test]
+fn a_byte_table_a_symbol_names_is_indexed() {
+    let image = Image {
+        sections: Vec::new(),
+        wide: false,
+        data: vec![(0x6000, 0x400, "_Py_ctype_table")],
+        functions: Vec::new(),
+    };
+    let graph = graph(
+        "elf",
+        "x86_64",
+        0x1000,
+        &[
+            ("400fb6c7", "next"),       // movzx eax, dil
+            ("488d15f54f0000", "next"), // lea rdx, [rip+0x4ff5] -> 0x6000
+            ("0fb60482", "next"),       // movzx eax, byte [rdx+rax*4]
+            ("83e008", "next"),         // and eax, 8
+            ("c3", "return"),
+        ],
+    );
+    let (before, after) = use_types_texts(&graph, &image);
+    assert!(before.contains("(uint64_t)&_Py_ctype_table"), "{before}");
+    assert!(
+        after.contains("extern uint8_t _Py_ctype_table[] /* 0x6000 */;"),
+        "{after}"
+    );
+    assert!(after.contains("_Py_ctype_table["), "{after}");
+    assert!(!after.contains("&_Py_ctype_table"), "{after}");
+}

@@ -49,6 +49,8 @@
 //! to the stack pointer. A call, any other memory effect and either half of
 //! a read-modify-write instruction still stop it.
 
+use std::collections::HashSet;
+
 use super::calls::CallTable;
 use super::condense_alias::Aliasing;
 use super::emit::{Kind, VarInfo, printed_operands, terminator_operands, writes_memory};
@@ -83,7 +85,8 @@ pub(crate) fn rematerialize(
     let count = function.values.len();
     // Each store's address with each instruction it cites: a load that
     // shares both is the read half of a read-modify-write instruction.
-    let mut stored: std::collections::HashSet<(ValueId, u32)> = std::collections::HashSet::new();
+    // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
+    let mut stored: HashSet<(ValueId, u32)> = HashSet::new();
     for block in &function.blocks {
         budget.spend(1 + block.body.len() as u64)?;
         for &id in &block.body {

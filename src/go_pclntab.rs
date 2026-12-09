@@ -12,6 +12,10 @@ pub(crate) const MAX_TABLE_BYTES: usize = 16 * 1024 * 1024;
 const HEADER_PREFIX_BYTES: usize = 8;
 const ROW_BYTES: usize = 8;
 const MAX_NAME_BYTES: usize = 512;
+/// Total copied name bytes one table may allocate. Real Go binaries name
+/// every function in a few MiB; a crafted table can otherwise duplicate one
+/// 512-byte name once per row.
+const MAX_TOTAL_NAME_BYTES: usize = 16 * 1024 * 1024;
 const FUNC_ARGS_OFFSET: usize = 8;
 const FUNC_DEFER_RETURN_OFFSET: usize = 12;
 
@@ -194,6 +198,7 @@ pub(crate) fn parse(bytes: &[u8], text: Range<u64>, limit: usize) -> Result<GoTa
     let count = total.min(limit);
     let mut entries = Vec::with_capacity(count);
     let mut invalid_names = false;
+    let mut name_bytes = 0usize;
     let mut record_end = terminal + 4;
     for index in 0..total {
         let row = index * ROW_BYTES;
@@ -229,6 +234,19 @@ pub(crate) fn parse(bytes: &[u8], text: Range<u64>, limit: usize) -> Result<GoTa
         if entries.len() < count {
             let name = read_name(names, u32_at(fixed, 4));
             invalid_names |= name.is_none();
+            // A crafted table can point every row at one long name; without
+            // a total budget the entry list would copy it once per row.
+            // Names past the budget are left unset and reported invalid,
+            // while every function row stays available.
+            let name = name.and_then(|name| {
+                let next = name_bytes.checked_add(name.len())?;
+                if next > MAX_TOTAL_NAME_BYTES {
+                    invalid_names = true;
+                    return None;
+                }
+                name_bytes = next;
+                Some(name.to_owned())
+            });
             let record_offset = functab + record;
             let func_id_at = fixed_bytes - 4;
             let flag_at = fixed_bytes - 3;
@@ -245,7 +263,7 @@ pub(crate) fn parse(bytes: &[u8], text: Range<u64>, limit: usize) -> Result<GoTa
                 address: base + u64::from(pc),
                 end: base + u64::from(next_pc),
                 table_offset: (functab + row) as u64,
-                name: name.map(str::to_owned),
+                name,
                 func_id: fixed[func_id_at],
                 func_id_offset: (record_offset + func_id_at) as u64,
                 flag: fixed[flag_at],
@@ -601,6 +619,68 @@ mod tests {
                     .is_none()
             );
         }
+        Ok(())
+    }
+
+    /// A Go 1.20 table of `count` functions whose records all name the one
+    /// string `name` stored at the start of the name table.
+    fn fixture_with_name(count: usize, name: &str) -> Vec<u8> {
+        const POINTER: usize = 8;
+        let names = HEADER_PREFIX_BYTES + 8 * POINTER;
+        let cu = names + name.len() + 1;
+        let functab = cu.next_multiple_of(POINTER);
+        let record_start = (count * ROW_BYTES + 4).next_multiple_of(POINTER);
+        let mut bytes = vec![0; functab + record_start + 48 * count];
+        put32(&mut bytes, 0, 0xffff_fff1);
+        bytes[6..8].copy_from_slice(&[1, POINTER as u8]);
+        for (index, word) in [
+            count as u64,
+            0,
+            0,
+            names as u64,
+            cu as u64,
+            functab as u64,
+            functab as u64,
+            functab as u64,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let start = HEADER_PREFIX_BYTES + index * POINTER;
+            bytes[start..start + POINTER].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes[names..names + name.len()].copy_from_slice(name.as_bytes());
+        for index in 0..count {
+            let pc = 0x10 + 16 * index;
+            let row = functab + index * ROW_BYTES;
+            put32(&mut bytes, row, pc as u32);
+            put32(&mut bytes, row + 4, (record_start + 48 * index) as u32);
+            put32(&mut bytes, functab + record_start + 48 * index, pc as u32);
+        }
+        let terminal = 0x10 + 16 * count;
+        put32(&mut bytes, functab + count * ROW_BYTES, terminal as u32);
+        bytes
+    }
+
+    /// Raising the row cap must not let a crafted table duplicate one long
+    /// name once per row without bound. Names past the budget are dropped
+    /// and reported invalid; the function rows stay available.
+    #[test]
+    fn total_copied_name_bytes_are_bounded() -> Result<()> {
+        let name = "n".repeat(MAX_NAME_BYTES);
+        let count = MAX_TOTAL_NAME_BYTES / MAX_NAME_BYTES + 1;
+        let bytes = fixture_with_name(count, &name);
+        let text_end = 0x1000 + 0x10 + 16 * count as u64 + 0x10;
+        let table = parse(&bytes, 0x1000..text_end, count)?;
+        assert_eq!(table.total, count);
+        assert_eq!(table.entries.len(), count);
+        assert!(table.invalid_names);
+        assert!(!table.truncated);
+        assert_eq!(
+            table.entries[count - 2].name.as_deref(),
+            Some(name.as_str())
+        );
+        assert_eq!(table.entries[count - 1].name, None);
         Ok(())
     }
 }

@@ -385,11 +385,14 @@ pub(crate) fn observed_arm_mode(image: &Image, address: u64) -> Option<ArmMode> 
     match image.arm32_location(address) {
         Some(ArmLocation::Code(mode)) => Some(mode),
         Some(ArmLocation::Data) => None,
-        None => image.arm32_symbol_mode(address).or_else(|| {
-            (image.info.entry == Some(address))
-                .then(|| image.arm32_entry_mode())
-                .flatten()
-        }),
+        None => image
+            .arm32_symbol_mode(address)
+            .or_else(|| image.arm32_core_mode(address))
+            .or_else(|| {
+                (image.info.entry == Some(address))
+                    .then(|| image.arm32_entry_mode())
+                    .flatten()
+            }),
     }
 }
 
@@ -1379,8 +1382,10 @@ pub(crate) enum AnalysisProfile {
     /// From sweep v124 for PE32+ x64, and one-function commands: PE x64
     /// unwind records are also read from read-only code where no loader
     /// write reaches them (analyzer `+reachable-disassembly-pe-unwind-in-code-v1`).
+    /// A PE i386 function is analyzed as under `I386Abi`.
     Current,
-    /// Sweep v120 for PE i386 inputs: the graphs of v70
+    /// Sweep v120 for PE i386 inputs, and one-function commands on them
+    /// (`Current`): the graphs of v70
     /// (`PreXbeKernelImports`) with import slots and callee stack evidence
     /// for 32-bit calls (`crate::x86_32_abi::annotate`).
     I386Abi,
@@ -1697,6 +1702,25 @@ pub(crate) fn analyze_function_with_profile(
     profile: AnalysisProfile,
     inferred_arm_mode: Option<ArmMode>,
 ) -> Result<FunctionGraph> {
+    // One-function commands analyze a PE i386 function as sweep v120 does
+    // (tester report H6): `Current` and `PreXbeKernelImports` build the
+    // same PE i386 graph, and `I386Abi` adds its import slots and callee
+    // stack evidence. No sweep analyzes a PE i386 image under `Current` or
+    // `PrePeUnwindInCode` (which is `Current` outside PE x64).
+    if matches!(
+        profile,
+        AnalysisProfile::Current | AnalysisProfile::PrePeUnwindInCode
+    ) && image.info.format == "pe"
+        && image.info.architecture == "i386"
+    {
+        return analyze_function_with_profile(
+            image,
+            entry,
+            limits,
+            AnalysisProfile::I386Abi,
+            inferred_arm_mode,
+        );
+    }
     // Only `Current` reads PE x64 unwind records in read-only code. Sweeps
     // v112 to v123 arrive as `PrePeUnwindInCode` and keep every other rule
     // of `Current`.
@@ -2267,20 +2291,17 @@ fn annotate_callee_preserves(
             BTreeSet::new(),
         ),
         "x86_64" => {
-            let candidates: Vec<_> = [
-                "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r11", "r12",
-                "r13", "r14", "r15",
-            ]
-            .into_iter()
-            .map(|root| (root, crate::callee_effects::text_names(root)))
-            .collect();
-            let named = words()
-                .filter_map(|word| {
-                    candidates
-                        .iter()
-                        .find(|(_, names)| names.iter().any(|name| name == word))
-                        .map(|(root, _)| *root)
-                })
+            // One bit per candidate named, then the set of their roots:
+            // every word of the function's text is looked up, so the
+            // lookup is a search of one sorted table.
+            let found = words()
+                .filter_map(x86_callee_register)
+                .fold(0_u32, |named, register| named | (1 << register));
+            let named = X86_CALLEE_REGISTERS
+                .iter()
+                .enumerate()
+                .filter(|(register, _)| found & (1 << register) != 0)
+                .map(|(_, root)| *root)
                 .collect();
             (0, named)
         }
@@ -2350,6 +2371,44 @@ fn annotate_callee_preserves(
             push_warning(&mut graph.warnings, warning);
         }
     }
+}
+
+/// The x86-64 registers a callee may hand back unchanged outside the
+/// convention's preserved set, in the order their names are tried.
+const X86_CALLEE_REGISTERS: [&str; 15] = [
+    "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r11", "r12", "r13", "r14",
+    "r15",
+];
+
+/// The register of [`X86_CALLEE_REGISTERS`], by position, that `word`
+/// names in an instruction's text: the first whose
+/// [`crate::callee_effects::text_names`] list it.
+fn x86_callee_register(word: &str) -> Option<usize> {
+    /// The names sorted, each with its register, and the shortest and
+    /// longest name's length.
+    static NAMES: std::sync::OnceLock<(Vec<(String, usize)>, usize, usize)> =
+        std::sync::OnceLock::new();
+    let (names, shortest, longest) = NAMES.get_or_init(|| {
+        let mut names: Vec<(String, usize)> = Vec::new();
+        for (register, root) in X86_CALLEE_REGISTERS.iter().enumerate() {
+            for name in crate::callee_effects::text_names(root) {
+                if !names.iter().any(|(known, _)| *known == name) {
+                    names.push((name, register));
+                }
+            }
+        }
+        names.sort();
+        let lengths = || names.iter().map(|(name, _)| name.len());
+        let (shortest, longest) = (lengths().min().unwrap_or(0), lengths().max().unwrap_or(0));
+        (names, shortest, longest)
+    });
+    if word.len() < *shortest || word.len() > *longest {
+        return None;
+    }
+    names
+        .binary_search_by(|(name, _)| name.as_str().cmp(word))
+        .ok()
+        .map(|at| names[at].1)
 }
 
 /// The caller's exact lowercase register spellings, with no leading zero.
@@ -5261,6 +5320,42 @@ pub(crate) fn test_x64_graph(bytes: &[u8], base: u64, entry: u64) -> FunctionGra
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x86_callee_registers_match_the_text_names() {
+        let aliases: Vec<_> = X86_CALLEE_REGISTERS
+            .iter()
+            .map(|root| crate::callee_effects::text_names(root))
+            .collect();
+        let mut words: Vec<String> = [
+            "", "flags", "rsp", "rip", "eax", "ax", "al", "ah", "ebx", "bl", "ebp", "bpl", "spl",
+            "esi", "si", "sil", "edi", "di", "dil", "ecx", "cx", "cl", "ch", "edx", "dx", "dl",
+            "dh", "mov", "qword", "ptr", "RAX", "Rcx", "r", "rd", "r8l", "r16", "r7", "r08",
+            "xmm0", "rcxd", "cxx", "ｒax",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        for root in X86_CALLEE_REGISTERS {
+            for suffix in ["", "d", "w", "b", "l", "h", "x", "dd", "0"] {
+                words.push(format!("{root}{suffix}"));
+                words.push(format!("e{}{suffix}", &root[1..]));
+                words.push(format!("{}{suffix}", &root[1..]));
+            }
+        }
+        for word in words {
+            let prior = aliases.iter().position(|names| names.contains(&word));
+            assert_eq!(x86_callee_register(&word), prior, "{word:?}");
+        }
+        // Every name of every register is found, under the first register
+        // that lists it.
+        for names in &aliases {
+            for name in names {
+                let first = aliases.iter().position(|names| names.contains(name));
+                assert_eq!(x86_callee_register(name), first, "{name:?}");
+            }
+        }
+    }
 
     #[test]
     fn aarch64_callee_registers_match_the_existing_aliases() {

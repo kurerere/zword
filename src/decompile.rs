@@ -22,6 +22,9 @@ pub mod ast;
 pub mod atomic;
 #[cfg(test)]
 mod bit_count_text_tests;
+pub(crate) mod by_value;
+#[cfg(test)]
+mod call_contracts_tests;
 pub mod call_results;
 pub mod callee_reads;
 pub mod callees;
@@ -40,7 +43,11 @@ pub mod condense_status;
 pub mod conditions;
 pub mod confidence;
 mod darwin_stack_check;
+#[cfg(test)]
+mod data_symbols_tests;
 pub mod dce;
+#[cfg(test)]
+mod decl_folds_tests;
 #[cfg(test)]
 mod declaration_order_tests;
 pub mod dom;
@@ -49,8 +56,13 @@ pub mod emit_text;
 #[cfg(test)]
 mod emit_text_inferred_tests;
 pub mod eval;
+#[cfg(test)]
+mod frame_stack_tests;
+#[cfg(test)]
+mod globals_protos_tests;
 pub mod go_recovery;
 pub mod hir;
+pub mod id_hash;
 pub mod inferred_types;
 pub mod library_types;
 pub mod limits;
@@ -67,7 +79,11 @@ pub mod origin;
 pub mod pac;
 #[cfg(test)]
 mod partial_causes_tests;
+pub(crate) mod pe32_thunks;
 pub(crate) mod pe_catch;
+mod pe_stack_probe;
+#[cfg(test)]
+mod pe_stack_probe_tests;
 pub mod pipeline;
 pub mod profile;
 pub mod protos;
@@ -90,8 +106,12 @@ mod structure_merge;
 pub mod structure_tail;
 pub mod summary;
 pub mod switch;
+#[cfg(test)]
+mod system_float_values_tests;
 pub mod tailcall;
 pub mod tokens;
+#[cfg(test)]
+mod use_types_tests;
 mod xmm_results;
 #[cfg(test)]
 mod xmm_values_tests;
@@ -3442,7 +3462,7 @@ mod tests {
         assert_eq!(pipeline::Context::legacy_for_ir(32).profile.id, 35);
         assert_eq!(
             profile::base_profile_id(pipeline::Context::current().profile.id),
-            profile::PE_RESOURCE_CALLS_PROFILE
+            profile::PE_I386_IMPORT_THUNKS_PROFILE
         );
         let previous = profile::profile(profile::MACHO_VECTOR_COMPARE_ADD_PROFILE).unwrap();
         assert_eq!(previous.id, 59);
@@ -3482,7 +3502,11 @@ mod tests {
                 .expect("the pipeline built it")
                 .function;
             crate::decompile::calls::prepare(&mut built, output.side.as_ref());
-            crate::decompile::structure_tail::indirect_tail_calls(&mut built, output.side.as_ref());
+            crate::decompile::structure_tail::indirect_tail_calls(
+                &mut built,
+                output.side.as_ref(),
+                false,
+            );
             built.validate().unwrap();
             let simplify = output.simplify.as_ref().expect("profile 36 simplifies");
             assert_eq!(simplify.limit, None);
@@ -3708,6 +3732,79 @@ mod tests {
         let simplified = full.ssa.hir().unwrap();
         assert!(!simplified.has_issue(IssueKind::SimplifyLimit));
         assert!(simplified.values.len() <= function.values.len());
+    }
+
+    /// The flat-listing fallback of a function whose result every caller
+    /// ignores keeps the dropped-return evidence the typed text shows.
+    #[test]
+    fn an_emitter_fallback_keeps_a_dropped_return_visible() {
+        use crate::decompile::calls::CalleeSource;
+        use crate::decompile::ssa_build::{self, BuildOptions};
+        use std::sync::Arc;
+
+        // `mov eax, 7; ret`: the function shows an integer result.
+        let ir = lift_function(&FunctionGraph {
+            schema_version: 1,
+            stage: "test".to_owned(),
+            format: "elf".to_owned(),
+            architecture: "x86_64".to_owned(),
+            arm_mode: None,
+            entry: 0x1000,
+            limits: Limits {
+                max_instructions: 16,
+                max_blocks: 4,
+            },
+            status: AnalysisStatus::Complete,
+            boundary_confidence: BoundaryConfidence::Unknown,
+            instruction_count: 2,
+            blocks: vec![block(0x1000, &[&[0xb8, 7, 0, 0, 0], &[0xc3]], Vec::new())],
+            exception_cleanup: None,
+            call_targets: Vec::new(),
+            warnings: Vec::new(),
+        });
+        let build = ssa_build::build(&ir, &BuildOptions::default()).unwrap();
+        struct UnreadCallers;
+        impl CalleeSource for UnreadCallers {
+            fn unread_result(
+                &self,
+                _: u64,
+            ) -> Option<Arc<crate::decompile::return_uses::UnreadResult>> {
+                Some(Arc::new(crate::decompile::return_uses::UnreadResult {
+                    calls: vec![0x1000],
+                    jumps: Vec::new(),
+                    float_handed_on: false,
+                }))
+            }
+        }
+        // Enough to build the function and ten steps more.
+        let options = BuildOptions {
+            work_budget: build.stats.work + 10,
+            ..BuildOptions::default()
+        };
+        let output = pipeline::native(ir, None, profile::current(), &options, &UnreadCallers);
+        assert!(
+            matches!(output.fallback, Some(pipeline::Fallback::Emitter { .. })),
+            "{:?}",
+            output.fallback
+        );
+        let returns = output
+            .decompilation
+            .library_types
+            .as_ref()
+            .and_then(|types| types.returns.as_ref())
+            .expect("the dropped return is kept in the fallback");
+        assert_eq!(returns.ty, "void");
+        assert_eq!(returns.source, "callers");
+        assert_eq!(returns.via, ["0x1000"]);
+        assert!(
+            output.decompilation.unknowns.iter().any(|unknown| {
+                unknown.reason.contains("the return value is not shown")
+                    && unknown.reason.contains("(1 site)")
+                    && unknown.reason.contains("flat listing")
+            }),
+            "{:?}",
+            output.decompilation.unknowns
+        );
     }
 
     #[test]

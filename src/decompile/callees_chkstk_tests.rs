@@ -400,29 +400,33 @@ fn stack_check_evidence_and_profile_are_replayable_without_the_image() {
         // readable-declarations, named-types, exact-casts, struct-types and
         // propagated-types, callee-types, array-types, cast-types, names
         // and return-types twins of the selection.
-        profile::with_return_types(profile::with_names(profile::with_cast_types(
-            profile::with_array_types(profile::with_callee_types(profile::with_propagated_types(
-                profile::with_struct_types(profile::with_exact_casts(profile::with_named_types(
-                    profile::with_readable_declarations(profile::with_readable_structure(
-                        profile::with_inferred_types(profile::with_readable_text(
-                            profile::with_library_types(profile::with_constant_literals(
-                                profile::with_objc_messages(profile::with_qualified_abi_header(
-                                    profile::with_terminal_noreturn_abi(
-                                        profile::with_objc_arc_contracts(
-                                            profile::with_explicit_call_arguments(
-                                                profile::with_readable(
-                                                    profile::with_call_site_evidence(
-                                                        profile::native()
+        profile::with_mba_add(profile::with_use_types(profile::with_return_types(
+            profile::with_names(profile::with_cast_types(profile::with_array_types(
+                profile::with_callee_types(profile::with_propagated_types(
+                    profile::with_struct_types(profile::with_exact_casts(
+                        profile::with_named_types(profile::with_readable_declarations(
+                            profile::with_readable_structure(profile::with_inferred_types(
+                                profile::with_readable_text(profile::with_library_types(
+                                    profile::with_constant_literals(profile::with_objc_messages(
+                                        profile::with_qualified_abi_header(
+                                            profile::with_terminal_noreturn_abi(
+                                                profile::with_objc_arc_contracts(
+                                                    profile::with_explicit_call_arguments(
+                                                        profile::with_readable(
+                                                            profile::with_call_site_evidence(
+                                                                profile::system_float_values()
+                                                            )
+                                                        ),
                                                     )
                                                 ),
                                             )
                                         ),
-                                    )
-                                ),)
-                            ),)
+                                    )),
+                                ))
+                            ))
                         ))
                     ))
-                )))
+                ))
             )))
         )))
     );

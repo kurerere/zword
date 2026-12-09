@@ -3,15 +3,19 @@
 //! What the image states about its C++ classes is read as observed
 //! metadata:
 //!
-//! - MSVC RTTI in PE x86-64 images ([`msvc`]): complete object locators,
-//!   type descriptors with decorated names, class hierarchy descriptors and
-//!   base class arrays; a vftable is the table after a pointer to a locator.
-//! - Itanium C++ ABI RTTI in ELF, Mach-O and MinGW PE images
+//! - MSVC RTTI in PE x86-64 and PE32 i386 images ([`msvc`]): complete object
+//!   locators, type descriptors with decorated names, class hierarchy
+//!   descriptors and base class arrays; a vftable is the table after a
+//!   pointer to a locator. The x86-64 structures hold image-relative
+//!   offsets, the i386 ones absolute 32-bit addresses.
+//! - Itanium C++ ABI RTTI in ELF, Mach-O and MinGW PE (x86-64, i686) images
 //!   ([`itanium`]): `typeinfo` objects (`__class_type_info`,
 //!   `__si_class_type_info`, `__vmi_class_type_info`) found from the
 //!   relocations, binds or MinGW pseudo-relocations that bind their first
-//!   word, or from `_ZTI` symbols; vtables found from their offset-to-top
-//!   and typeinfo words.
+//!   word, from `_ZTI` symbols, or, in a PE image that links the C++ runtime
+//!   statically, from the typeinfo classes' mangled names and the vtables
+//!   those names identify; vtables found from their offset-to-top and
+//!   typeinfo words.
 //!
 //! What is inferred is marked so: where a vtable ends (the first word that
 //! is not a code pointer), vtables without RTTI found from code that stores
@@ -228,6 +232,16 @@ impl ClassModel {
         self.classes.is_empty() && self.vtables.is_empty()
     }
 
+    /// Bytes of a pointer, and so of a vtable slot: 4 in a PE32 i386
+    /// image, 8 otherwise.
+    pub fn word(&self) -> u64 {
+        if self.format == "pe" && self.architecture == "i386" {
+            4
+        } else {
+            8
+        }
+    }
+
     pub fn partial(&self) -> bool {
         !self.partial_reasons.is_empty()
     }
@@ -258,7 +272,7 @@ impl ClassModel {
         let vtable = &self.vtables[table];
         let end = vtable
             .address
-            .saturating_add(8 * vtable.slots.len().max(1) as u64);
+            .saturating_add(self.word() * vtable.slots.len().max(1) as u64);
         (address < end).then_some(vtable.class).flatten()
     }
 
@@ -390,6 +404,15 @@ pub(crate) struct Data {
     /// Bound slots whose symbol this image defines: the value written.
     defined: HashMap<u64, u64>,
     fixups: Option<Arc<crate::macho_fixups::FixupTable>>,
+    /// Bytes of a pointer: 4 in a PE32 i386 image, 8 otherwise.
+    pub(crate) word: u64,
+    /// PE32 i386: the words the base relocation directory lists, when the
+    /// image has one. The loader rebases those words and no others, so a
+    /// word outside the list is not an address.
+    pub(crate) rebased: Option<HashSet<u64>>,
+    /// Starts of the executable sections whose bytes are among the blocks
+    /// (see [`Data::add_executable`]); empty otherwise.
+    pub(crate) merged: Vec<u64>,
     /// Executable ranges, ascending and merged.
     code: Vec<(u64, u64)>,
     pub complete: bool,
@@ -423,6 +446,13 @@ impl Data {
             bound: HashMap::new(),
             defined: HashMap::new(),
             fixups: None,
+            word: if image.info.format == "pe" && image.info.architecture == "i386" {
+                4
+            } else {
+                8
+            },
+            rebased: None,
+            merged: Vec::new(),
             code: merged,
             complete: true,
         };
@@ -510,9 +540,92 @@ impl Data {
                 }
             }
             "macho" => data.fixups = image.macho_fixups(),
+            "pe" if data.word == 4 => match image.read_pe32_base_relocations(MAX_RELOCATIONS) {
+                Ok(Some(table)) => {
+                    if table.truncated {
+                        data.complete = false;
+                    }
+                    data.rebased = Some(table.slots.into_iter().collect());
+                }
+                // No relocation directory: the image is loaded at its
+                // preferred base and no word is marked as an address.
+                Ok(None) => {}
+                Err(_) => data.complete = false,
+            },
             _ => {}
         }
         data
+    }
+
+    /// Whether a data block holds an MSVC type descriptor name (`.?AV`
+    /// class, `.?AU` struct).
+    fn states_msvc_names(&self) -> bool {
+        self.blocks.iter().any(|(_, bytes)| {
+            bytes
+                .windows(4)
+                .any(|window| window == b".?AV" || window == b".?AU")
+        })
+    }
+
+    /// Add the file-backed bytes of the executable sections to the blocks:
+    /// Microsoft's linker can merge `.rdata` into `.text`, and the RTTI
+    /// tables and vftables of such an image lie in its executable section.
+    /// Returns whether any block was added.
+    fn add_executable(&mut self, image: &Image) -> bool {
+        let mut read = 0usize;
+        for segment in &image.info.segments {
+            if !segment.readable || !segment.executable {
+                continue;
+            }
+            let backed = segment.file_size.min(segment.memory_size);
+            let mut bytes = Vec::new();
+            let mut delta = 0u64;
+            while delta < backed {
+                if read >= MAX_DATA_BYTES {
+                    self.complete = false;
+                    break;
+                }
+                // The data scan reads no executable segment; these bytes
+                // are read as code is.
+                let window = (backed - delta).min(READ_WINDOW as u64) as usize;
+                let Some(Ok(chunk)) = segment
+                    .address
+                    .checked_add(delta)
+                    .map(|address| image.read_code(address, window))
+                else {
+                    break;
+                };
+                if chunk.is_empty() {
+                    break;
+                }
+                read += chunk.len();
+                delta += chunk.len() as u64;
+                bytes.extend_from_slice(&chunk);
+            }
+            let Some(end) = segment.address.checked_add(bytes.len() as u64) else {
+                continue;
+            };
+            // Left out, as in `read`, when it reaches the top of the address
+            // space or overlaps a block already held.
+            if bytes.is_empty()
+                || end.checked_add(8).is_none()
+                || self.blocks.iter().any(|(start, held)| {
+                    segment.address < start.saturating_add(held.len() as u64) && *start < end
+                })
+            {
+                continue;
+            }
+            self.merged.push(segment.address);
+            self.blocks.push((segment.address, bytes));
+        }
+        self.blocks.sort_by_key(|(address, _)| *address);
+        !self.merged.is_empty()
+    }
+
+    /// Drop the blocks [`Self::add_executable`] added.
+    fn remove_executable(&mut self) {
+        let merged = std::mem::take(&mut self.merged);
+        self.blocks.retain(|(start, _)| !merged.contains(start));
     }
 
     pub(crate) fn bytes(&self, address: u64, length: usize) -> Option<&[u8]> {
@@ -535,6 +648,33 @@ impl Data {
 
     pub(crate) fn i32(&self, address: u64) -> Option<i32> {
         self.u32(address).map(|value| value as i32)
+    }
+
+    /// The pointer-sized word at `address`, as the file holds it.
+    pub(crate) fn raw_word(&self, address: u64) -> Option<u64> {
+        if self.word == 4 {
+            self.u32(address).map(u64::from)
+        } else {
+            self.raw64(address)
+        }
+    }
+
+    /// The pointer-sized word at `address` as a signed number.
+    pub(crate) fn signed_word(&self, address: u64) -> Option<i64> {
+        if self.word == 4 {
+            self.i32(address).map(i64::from)
+        } else {
+            self.raw64(address).map(|raw| raw as i64)
+        }
+    }
+
+    /// Whether the image lets the word at `address` be an address: always,
+    /// unless it is a PE32 image whose relocation directory does not list
+    /// the word.
+    pub(crate) fn may_point(&self, address: u64) -> bool {
+        self.rebased
+            .as_ref()
+            .is_none_or(|rebased| rebased.contains(&address))
     }
 
     /// The name of the symbol the loader binds the slot to.
@@ -561,6 +701,10 @@ impl Data {
                 .fixups
                 .as_ref()
                 .is_some_and(|table| table.at(address).is_some())
+            || self
+                .rebased
+                .as_ref()
+                .is_some_and(|rebased| rebased.contains(&address))
     }
 
     /// The pointer the slot holds once loaded, when it is not a bind.
@@ -581,6 +725,13 @@ impl Data {
                 crate::macho_fixups::FixupTarget::Rebase { target, .. } => Some(target),
                 _ => None,
             };
+        }
+        if self.word == 4 {
+            // A word the relocation directory leaves alone is a number.
+            return self
+                .may_point(address)
+                .then(|| self.raw_word(address))
+                .flatten();
         }
         self.raw64(address)
     }
@@ -619,12 +770,14 @@ impl Data {
         String::from_utf8(read.bytes[..end].to_vec()).ok()
     }
 
-    /// Every 8-byte aligned word address of the data, with its block.
+    /// Every aligned pointer-sized word address of the data (8 bytes apart,
+    /// 4 in a PE32 image), with its block.
     pub(crate) fn words(&self) -> impl Iterator<Item = u64> + '_ {
-        self.blocks.iter().flat_map(|(start, bytes)| {
-            let first = start.next_multiple_of(8);
+        let word = self.word;
+        self.blocks.iter().flat_map(move |(start, bytes)| {
+            let first = start.next_multiple_of(word);
             let end = start + bytes.len() as u64;
-            (first..end.saturating_sub(7)).step_by(8)
+            (first..end.saturating_sub(word - 1)).step_by(word as usize)
         })
     }
 }
@@ -804,11 +957,11 @@ pub fn build(image: &Image, index: &FunctionIndex, refs: Option<&QuickRefs>) -> 
     let mut model = ClassModel::empty(image);
     let supported = matches!(
         (image.info.format.as_str(), image.info.architecture.as_str()),
-        ("pe" | "elf" | "macho", "x86_64") | ("elf" | "macho", "aarch64")
+        ("pe" | "elf" | "macho", "x86_64") | ("elf" | "macho", "aarch64") | ("pe", "i386")
     );
     if !supported {
         model.unsupported = Some(format!(
-            "C++ RTTI is read from 64-bit PE x86-64, ELF and Mach-O (x86-64, AArch64) images; \
+            "C++ RTTI is read from PE (x86-64, i386), ELF and Mach-O (x86-64, AArch64) images; \
              this is {} {}",
             image.info.format, image.info.architecture
         ));
@@ -830,6 +983,28 @@ pub fn build(image: &Image, index: &FunctionIndex, refs: Option<&QuickRefs>) -> 
         let base = image.pe_discovery_exports(1).ok().map(|(base, _)| base);
         if let Some(base) = base {
             msvc::read(image, &data, base, &mut model);
+            // A PE32 image that names MSVC types but states no locator in
+            // its data sections: the tables may lie in an executable
+            // section the linker merged `.rdata` into.
+            if model.classes.is_empty()
+                && data.word == 4
+                && data.states_msvc_names()
+                && data.add_executable(image)
+            {
+                model.vtables.clear();
+                msvc::read(image, &data, base, &mut model);
+                if model.classes.is_empty() {
+                    data.remove_executable();
+                    model.vtables.clear();
+                } else {
+                    model.reason(
+                        "the RTTI tables share an executable section with code: a vftable \
+                         ends at the next table or at the first word that is not an address \
+                         of that section, so a table followed by other pointers into the \
+                         section may list them as slots",
+                    );
+                }
+            }
         }
         if model.classes.is_empty() {
             itanium::mingw_pseudo_relocations(&mut data, &symbols, base.unwrap_or(0));
@@ -892,7 +1067,8 @@ fn stores(
         }
         // A table without RTTI: at least two code pointers, not preceded
         // by a locator or typeinfo word of a table already known.
-        if row.target % 8 != 0
+        let word = data.word;
+        if row.target % word != 0
             || model.vtables.len() >= MAX_VTABLES
             || !stored_after(image, row.source, row.size)
         {
@@ -902,7 +1078,7 @@ fn stores(
         let mut slots = Vec::new();
         let mut end = "non_code_word";
         for slot in 0..MAX_SLOTS as u64 {
-            let at = row.target + 8 * slot;
+            let at = row.target + word * slot;
             if slot > 0 && (model.by_address.contains_key(&at) || referenced.contains(&at)) {
                 end = "next_table";
                 break;
@@ -916,7 +1092,7 @@ fn stores(
             continue;
         }
         // Part of a table group RTTI already explains (its header words).
-        let span = row.target..row.target + 8 * slots.len() as u64 + 32;
+        let span = row.target..row.target + word * slots.len() as u64 + 4 * word;
         if model.by_address.range(span).next().is_some() {
             continue;
         }
@@ -969,7 +1145,8 @@ fn stores(
 /// Whether the address that the instruction at `source` computes is
 /// stored to memory by the next instructions: x86-64 `lea r, [rip+X]`
 /// followed by `mov [m], r` (with at most one register load between, as
-/// unoptimised code reloads the object pointer), or AArch64 `add xD, ...`
+/// unoptimised code reloads the object pointer), 32-bit x86 `mov dword ptr
+/// [m], X` or `mov r, X` followed by `mov [m], r`, or AArch64 `add xD, ...`
 /// followed within three instructions by `str xD, [...]`. Decoded from the
 /// code bytes; what is stored there being an object's vtable pointer is
 /// still inferred.
@@ -1009,6 +1186,28 @@ fn stored_after(image: &Image, source: u64, size: u8) -> bool {
                     };
                     // The load must not overwrite the computed address.
                     ((rex & 4) << 1) | ((modrm >> 3) & 7) != register && store(next + length)
+                }
+                _ => false,
+            }
+        }
+        "i386" => {
+            // `mov dword ptr [m], imm32` stores the address itself; `mov r,
+            // imm32` stores it when `mov [m], r` follows.
+            let Ok(bytes) = image.read_code(source, 16) else {
+                return false;
+            };
+            match bytes.first() {
+                Some(0xc7) => bytes
+                    .get(1)
+                    .is_some_and(|modrm| modrm >> 6 != 3 && (modrm >> 3) & 7 == 0),
+                Some(&opcode) if (0xb8..=0xbf).contains(&opcode) => {
+                    let register = opcode & 7;
+                    let next = usize::from(size).max(5);
+                    matches!(
+                        (bytes.get(next), bytes.get(next + 1)),
+                        (Some(0x89), Some(&modrm))
+                            if modrm >> 6 != 3 && (modrm >> 3) & 7 == register
+                    )
                 }
                 _ => false,
             }

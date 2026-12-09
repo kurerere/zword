@@ -189,10 +189,22 @@ fn pe_image() -> Image {
 fn an_import_thunk_prints_its_import_and_data_prints_as_a_global() {
     let graph = pe_graph();
     let image = pe_image();
+    // The names layer's own text, which the profile before the use-types
+    // layer still prints: the thunk's address stored as an integer.
+    let named = text(&graph, &image, profile::before_use_types());
+    assert!(
+        named.contains("extern uint64_t g_140005378;")
+            && named
+                .contains("g_140005378 = (uint64_t)DebugBreak /* 0x140004ca0, import thunk */;"),
+        "{named}"
+    );
     let output = pipeline::run_with(&graph, &Context::for_profile(profile::current()), &image);
     let printed = output.decompilation.text();
+    // The use-types layer: a global only stored a function's address is a
+    // code pointer, given the same name without the integer cast.
     assert!(
-        printed.contains("g_140005378 = (uint64_t)DebugBreak /* 0x140004ca0, import thunk */;"),
+        printed.contains("extern code_ptr_t g_140005378;")
+            && printed.contains("g_140005378 = DebugBreak /* 0x140004ca0, import thunk */;"),
         "{printed}"
     );
     assert!(

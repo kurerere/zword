@@ -679,6 +679,135 @@ pub(crate) fn effect_variables(
     Some((access.reads, writes))
 }
 
+/// What [`effect_variables`] gives for an `Effect::Write`, a flags effect
+/// or an `Effect::Branch`, passed one variable at a time without collecting
+/// them: `None` for any other effect, `Some(false)` where
+/// [`effect_variables`] gives `None`, and `Some(true)` once every read and
+/// write was passed. A variable can be passed more than once, and the reads
+/// passed before a `Some(false)` belong to no answer.
+pub(crate) fn simple_effect_variables<'a>(
+    effect: &'a Effect,
+    schema_version: u32,
+    read: &mut impl FnMut(Read<'a>),
+    write: &mut impl FnMut(Read<'a>),
+) -> Option<bool> {
+    let mut remaining_nodes = MAX_EXPRESSION_NODES;
+    match effect {
+        // The rules of `effect_access` for these effects.
+        Effect::Write {
+            destination,
+            value,
+            zero_extend_upper,
+        } => {
+            if value_reads_each([value], read, &mut remaining_nodes).is_err() {
+                return Some(false);
+            }
+            match destination {
+                Location::Register { slice } => {
+                    let root_bits = slice.root_bits();
+                    let full_write = slice.low_bit == 0
+                        && (slice.bits == root_bits
+                            || (*zero_extend_upper && slice.bits < root_bits));
+                    if !full_write {
+                        read(Read::Root(&slice.root));
+                    }
+                    write(Read::Root(&slice.root));
+                }
+                Location::Memory { address, .. } => {
+                    address_reads_each(address, read);
+                    read(Read::Variable(Variable::Memory));
+                    write(Read::Variable(Variable::Memory));
+                }
+            }
+            Some(true)
+        }
+        Effect::Flags {
+            left, right, rule, ..
+        }
+        | Effect::Arm32GuardedFlags {
+            left, right, rule, ..
+        } => {
+            let Ok(guarded) = flags_guarded(effect, schema_version) else {
+                return Some(false);
+            };
+            if value_reads_each([left, right], read, &mut remaining_nodes).is_err() {
+                return Some(false);
+            }
+            let flags = || {
+                if rule.uses_nzcv() {
+                    Variable::Nzcv
+                } else {
+                    Variable::Flags
+                }
+            };
+            if guarded || rule.reads_previous() {
+                read(Read::Variable(flags()));
+            }
+            write(Read::Variable(flags()));
+            Some(true)
+        }
+        Effect::Branch { target, condition } => {
+            if condition.is_some() {
+                read(Read::Variable(Variable::Flags));
+            }
+            if let ControlTarget::Indirect { value } = target
+                && value_reads_each([value], read, &mut remaining_nodes).is_err()
+            {
+                return Some(false);
+            }
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+/// Whether an `Effect::Flags` or `Effect::Arm32GuardedFlags` is guarded,
+/// after the schema checks `effect_access` applies to both.
+fn flags_guarded(effect: &Effect, schema_version: u32) -> Result<bool, SsaIssue> {
+    let (Effect::Flags { rule, op, bits, .. } | Effect::Arm32GuardedFlags { rule, op, bits, .. }) =
+        effect
+    else {
+        return Ok(false);
+    };
+    if matches!(
+        rule,
+        FlagRule::Aarch64AddCarry | FlagRule::Aarch64SubtractCarry
+    ) && (schema_version < AARCH64_ARITHMETIC_IR_SCHEMA_VERSION
+        || !matches!(bits, 32 | 64)
+        || !matches!(
+            (rule, op),
+            (FlagRule::Aarch64AddCarry, BinaryOp::Add)
+                | (FlagRule::Aarch64SubtractCarry, BinaryOp::Subtract)
+        ))
+    {
+        return Err(SsaIssue::SourceSchema);
+    }
+    let guarded = if let Effect::Arm32GuardedFlags {
+        condition, bits, ..
+    } = effect
+    {
+        if schema_version < ARM32_WIDE_IR_SCHEMA_VERSION
+            || *condition >= 14
+            || *bits != 32
+            || !rule.is_arm32()
+        {
+            return Err(SsaIssue::SourceSchema);
+        }
+        true
+    } else {
+        false
+    };
+    if rule.is_x86_core()
+        && (schema_version < X86_CORE_IR_SCHEMA_VERSION
+            || guarded
+            || !matches!(bits, 8 | 16 | 32 | 64)
+            || (*rule == FlagRule::X86StoreAh && *bits != 8))
+    {
+        return Err(SsaIssue::SourceSchema);
+    }
+    Ok(guarded)
+}
+
 fn effect_access(
     effect: &Effect,
     remaining_nodes: &mut usize,
@@ -798,56 +927,12 @@ fn effect_access(
             access.reads.insert(Variable::Memory);
         }
         Effect::Flags {
-            left,
-            right,
-            rule,
-            op,
-            bits,
+            left, right, rule, ..
         }
         | Effect::Arm32GuardedFlags {
-            left,
-            right,
-            rule,
-            op,
-            bits,
-            ..
+            left, right, rule, ..
         } => {
-            if matches!(
-                rule,
-                FlagRule::Aarch64AddCarry | FlagRule::Aarch64SubtractCarry
-            ) && (schema_version < AARCH64_ARITHMETIC_IR_SCHEMA_VERSION
-                || !matches!(bits, 32 | 64)
-                || !matches!(
-                    (rule, op),
-                    (FlagRule::Aarch64AddCarry, BinaryOp::Add)
-                        | (FlagRule::Aarch64SubtractCarry, BinaryOp::Subtract)
-                ))
-            {
-                return Err(SsaIssue::SourceSchema);
-            }
-            let guarded = if let Effect::Arm32GuardedFlags {
-                condition, bits, ..
-            } = effect
-            {
-                if schema_version < ARM32_WIDE_IR_SCHEMA_VERSION
-                    || *condition >= 14
-                    || *bits != 32
-                    || !rule.is_arm32()
-                {
-                    return Err(SsaIssue::SourceSchema);
-                }
-                true
-            } else {
-                false
-            };
-            if rule.is_x86_core()
-                && (schema_version < X86_CORE_IR_SCHEMA_VERSION
-                    || guarded
-                    || !matches!(bits, 8 | 16 | 32 | 64)
-                    || (*rule == FlagRule::X86StoreAh && *bits != 8))
-            {
-                return Err(SsaIssue::SourceSchema);
-            }
+            let guarded = flags_guarded(effect, schema_version)?;
             value_reads([left, right], &mut access.reads, remaining_nodes)?;
             let flags = if rule.uses_nzcv() {
                 Variable::Nzcv
@@ -1444,6 +1529,34 @@ fn address_reads(address: &EffectiveAddress, reads: &mut BTreeSet<Variable>) {
     }
 }
 
+/// The variables `address_reads` collects, passed one at a time.
+fn address_reads_each<'a>(address: &'a EffectiveAddress, each: &mut impl FnMut(Read<'a>)) {
+    if let Some(segment) = &address.segment {
+        each(Read::Variable(Variable::SegmentBase {
+            segment: segment.clone(),
+        }));
+    }
+    for slice in address.base.iter().chain(address.index.iter()) {
+        each(Read::Root(&slice.root));
+    }
+}
+
+/// One variable an effect reads or writes: a register by its root, borrowed
+/// from the effect, or another variable.
+pub(crate) enum Read<'a> {
+    Root(&'a str),
+    Variable(Variable),
+}
+
+impl Read<'_> {
+    fn into_variable(self) -> Variable {
+        match self {
+            Self::Root(root) => register(root),
+            Self::Variable(variable) => variable,
+        }
+    }
+}
+
 fn location_variable(location: &Location, reads: &mut BTreeSet<Variable>) -> Variable {
     match location {
         Location::Register { slice } => register(&slice.root),
@@ -1474,7 +1587,63 @@ fn value_reads<'a>(
     reads: &mut BTreeSet<Variable>,
     remaining_nodes: &mut usize,
 ) -> Result<(), SsaIssue> {
-    let mut pending: Vec<_> = values.into_iter().collect();
+    value_reads_each(
+        values,
+        &mut |read| {
+            reads.insert(read.into_variable());
+        },
+        remaining_nodes,
+    )
+}
+
+/// The values a walk has still to visit, last in first out. Most
+/// expressions are small: the first `INLINE_PENDING` values stay on the
+/// stack, and only a deeper walk allocates.
+const INLINE_PENDING: usize = 16;
+
+#[derive(Default)]
+struct Pending<'a> {
+    inline: [Option<&'a Value>; INLINE_PENDING],
+    len: usize,
+    /// Values pushed while the inline slots were full; every one is newer
+    /// than every inline value, so they are taken first.
+    spilled: Vec<&'a Value>,
+}
+
+impl<'a> Pending<'a> {
+    fn push(&mut self, value: &'a Value) {
+        if self.spilled.is_empty() && self.len < INLINE_PENDING {
+            self.inline[self.len] = Some(value);
+            self.len += 1;
+        } else {
+            self.spilled.push(value);
+        }
+    }
+
+    fn pop(&mut self) -> Option<&'a Value> {
+        if let Some(value) = self.spilled.pop() {
+            return Some(value);
+        }
+        self.len = self.len.checked_sub(1)?;
+        self.inline[self.len].take()
+    }
+
+    fn extend(&mut self, values: impl IntoIterator<Item = &'a Value>) {
+        for value in values {
+            self.push(value);
+        }
+    }
+}
+
+/// The variables `value_reads` collects, passed one at a time in the same
+/// walk and with the same limits, without collecting them.
+fn value_reads_each<'a>(
+    values: impl IntoIterator<Item = &'a Value>,
+    each: &mut impl FnMut(Read<'a>),
+    remaining_nodes: &mut usize,
+) -> Result<(), SsaIssue> {
+    let mut pending = Pending::default();
+    pending.extend(values);
     let mut nodes = 0;
     while let Some(value) = pending.pop() {
         nodes += 1;
@@ -1483,10 +1652,13 @@ fn value_reads<'a>(
         }
         *remaining_nodes -= 1;
         match value {
-            Value::Read { location } => {
-                let variable = location_variable(location, reads);
-                reads.insert(variable);
-            }
+            Value::Read { location } => match location.as_ref() {
+                Location::Register { slice } => each(Read::Root(&slice.root)),
+                Location::Memory { address, .. } => {
+                    address_reads_each(address, each);
+                    each(Read::Variable(Variable::Memory));
+                }
+            },
             // IR schema 47, which the legacy SSA never reads.
             Value::Aarch64Intrinsic { .. } => return Err(SsaIssue::SourceSchema),
             Value::ReadMemoryLanes {
@@ -1497,10 +1669,10 @@ fn value_reads<'a>(
                 if !valid_vector_lanes(*bits, *lane_bits) {
                     return Err(SsaIssue::SourceSchema);
                 }
-                address_reads(address, reads);
-                reads.insert(Variable::Memory);
+                address_reads_each(address, each);
+                each(Read::Variable(Variable::Memory));
             }
-            Value::Address { address, .. } => address_reads(address, reads),
+            Value::Address { address, .. } => address_reads_each(address, each),
             Value::Extend { value, .. } | Value::ByteSwap { value, .. } => pending.push(value),
             Value::CountLeadingZeros { value, bits } => {
                 if !matches!(bits, 8 | 16 | 32 | 64) {
@@ -1560,9 +1732,9 @@ fn value_reads<'a>(
                 if !op.valid_inputs(state, round_key.as_deref()) {
                     return Err(SsaIssue::SourceSchema);
                 }
-                reads.insert(register(&state.root));
+                each(Read::Root(&state.root));
                 if let Some(key) = round_key {
-                    reads.insert(register(&key.root));
+                    each(Read::Root(&key.root));
                 }
             }
             Value::PackedBinary {
@@ -1600,7 +1772,9 @@ fn value_reads<'a>(
                         None
                     }
                 };
-                reads.extend(tested);
+                if let Some(tested) = tested {
+                    each(Read::Variable(tested));
+                }
                 pending.extend([when_true.as_ref(), when_false.as_ref()]);
             }
             Value::Constant { .. } => {}

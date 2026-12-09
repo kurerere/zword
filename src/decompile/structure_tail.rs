@@ -261,9 +261,163 @@ pub(crate) fn link_is_the_callers(
     }
 }
 
+/// Most memory states followed back from a reload to the spill it reads.
+const MAX_SPILL_WALK: usize = 64;
+/// The Microsoft x64 home space: the 32 bytes the caller reserves above
+/// the return address for the callee (entry offsets 8 to 0x28).
+const HOME_SPACE: std::ops::Range<i128> = 8..0x28;
+
+/// Whether a call's argument candidates hold no address of the stack: each
+/// is a constant or a register's entry value (other than the stack
+/// pointer's), or a computation of those without a load.
+fn given_no_frame_address(function: &Function, site: &CallSite, sp: VarId) -> bool {
+    fn plain(function: &Function, id: ValueId, sp: VarId, budget: &mut u32) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        match &function.value(id).op {
+            Op::Const(_) => true,
+            Op::LiveIn(var) => *var != sp,
+            Op::Bin(_, a, b) => plain(function, *a, sp, budget) && plain(function, *b, sp, budget),
+            Op::Not(v) | Op::Neg(v) | Op::Ext { v, .. } | Op::Extract { v, .. } => {
+                plain(function, *v, sp, budget)
+            }
+            _ => false,
+        }
+    }
+    site.args.iter().all(|arg| {
+        matches!(arg.loc, ArgLoc::Register(var) if var == sp)
+            || plain(function, arg.value, sp, &mut 16)
+    })
+}
+
+/// The entry value of `var` that `value`, the register's value at a jump,
+/// holds again: the entry value itself, or a reload of the slot the entry
+/// value was spilled to, at the reload's full width, when nothing between
+/// the spill and the reload writes the slot. Between them only stores to
+/// other bytes at known entry offsets and calls given no address of the
+/// stack may stand.
+///
+/// The slot is the function's own: its Microsoft x64 home space (entry
+/// offsets 8 to 0x28, which the convention gives the callee), or, for a
+/// whole vector register, its frame below the entry stack pointer and, at
+/// every call between, at or above the 32 bytes of home space that call
+/// gives its callee (the call's stack pointer plus 0x20), so that neither
+/// the return address the call pushes nor the callee's own home space
+/// covers it. No pointer the function was given reaches those bytes, and a
+/// callee given no frame address leaves them as they were: the assumption
+/// `condense_alias` and the stack-save rules rest on. Above the callee's
+/// home space lie its stack arguments, of which the call's inferred
+/// arguments (an assumption the header prints) hold none.
+fn spilled_entry_value(
+    function: &Function,
+    value: ValueId,
+    var: VarId,
+    sp: VarId,
+) -> Option<ValueId> {
+    let reload = function.values.get(value as usize)?;
+    let (mut memory, addr) = match reload.op {
+        Op::LiveIn(same) if same == var => return Some(value),
+        Op::Load { mem, addr } if reload.bits % 8 == 0 => (mem, addr),
+        _ => return None,
+    };
+    let width = i128::from(reload.bits / 8);
+    let slot = entry_offset(function, addr, sp, 0)?;
+    let home = HOME_SPACE.contains(&slot) && slot + width <= HOME_SPACE.end;
+    if !home && (width != 16 || slot + width > 0) {
+        return None;
+    }
+    for _ in 0..MAX_SPILL_WALK {
+        match &function.value(memory).op {
+            Op::Store { mem_in, addr, v } => {
+                let bytes = i128::from(function.value(*v).bits.div_ceil(8));
+                let offset = entry_offset(function, *addr, sp, 0)?;
+                if offset == slot && bytes == width {
+                    return matches!(function.value(*v).op, Op::LiveIn(same) if same == var)
+                        .then_some(*v);
+                }
+                if offset < slot + width && slot < offset + bytes {
+                    return None;
+                }
+                memory = *mem_in;
+            }
+            Op::CallResult {
+                call,
+                loc: RetLoc::Memory(_),
+            } => {
+                let Op::Call(site) = &function.value(*call).op else {
+                    return None;
+                };
+                if !given_no_frame_address(function, site, sp) {
+                    return None;
+                }
+                if !home {
+                    let stack = site.args.iter().find_map(|arg| match arg.loc {
+                        ArgLoc::Register(at) if at == sp => Some(arg.value),
+                        ArgLoc::Register(_) => None,
+                    })?;
+                    if slot < entry_offset(function, stack, sp, 0)? + 0x20 {
+                        return None;
+                    }
+                }
+                memory = site.mem;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The arguments a Microsoft x64 resolver thunk forwards when it jumps to
+/// what its call returned (the use-types layer): the delay-load helper's
+/// thunk spills the argument registers to its home space and the vector
+/// argument registers to its frame, calls the resolver, reloads them and
+/// jumps to the address the resolver returned. Each argument register
+/// reaching the jump, and each floating-point register the jump shows,
+/// must hold its entry value again (`spilled_entry_value`); the arguments
+/// are then those entry values, written by nothing.
+fn resolver_arguments(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+    inputs: &[VarId],
+    float: &[(VarId, bool)],
+    sp: VarId,
+) -> Option<Vec<Arg>> {
+    let mut args = Vec::new();
+    for (var, spare) in inputs
+        .iter()
+        .map(|&var| (var, false))
+        .chain(float.iter().copied())
+    {
+        let Some(&(_, value)) = values.iter().find(|(loc, _)| loc.var() == var) else {
+            continue;
+        };
+        let value = if var == sp {
+            value
+        } else {
+            spilled_entry_value(function, value, var, sp)?
+        };
+        args.push(Arg {
+            loc: ArgLoc::Register(var),
+            value,
+            written: false,
+            spare,
+        });
+    }
+    Some(args)
+}
+
 /// Turn every indirect jump of one of the two shapes into a tail call
 /// under the image's convention. Returns how many were converted.
-pub fn indirect_tail_calls(function: &mut Function, side: Option<&GraphSideInfo>) -> u32 {
+/// `resolvers` is the use-types layer: a Microsoft x64 jump to what a call
+/// returned that forwards its entry arguments (`resolver_arguments`) is a
+/// tail call too.
+pub fn indirect_tail_calls(
+    function: &mut Function,
+    side: Option<&GraphSideInfo>,
+    resolvers: bool,
+) -> u32 {
     let Some(convention) =
         side.and_then(|side| convention_for_image(&side.format, &side.architecture))
     else {
@@ -290,7 +444,14 @@ pub fn indirect_tail_calls(function: &mut Function, side: Option<&GraphSideInfo>
         else {
             continue;
         };
-        if !targets.is_empty() || block.insn_count == 0 || !tail_target(function, *target) {
+        if !targets.is_empty() || block.insn_count == 0 {
+            continue;
+        }
+        let resolver = resolvers
+            && convention == CallConvention::MicrosoftX64
+            && sp.is_some()
+            && matches!(function.value(*target).op, Op::CallResult { .. });
+        if !resolver && !tail_target(function, *target) {
             continue;
         }
         let last = block.first_insn + block.insn_count - 1;
@@ -336,21 +497,32 @@ pub fn indirect_tail_calls(function: &mut Function, side: Option<&GraphSideInfo>
                 }
             }
         }
-        let args: Vec<Arg> = inputs
-            .iter()
-            .map(|&var| (var, false))
-            .chain(float)
-            .filter_map(|(var, spare)| {
-                let &(_, value) = values.iter().find(|(loc, _)| loc.var() == var)?;
-                let written = !matches!(function.value(value).op, Op::LiveIn(same) if same == var);
-                Some(Arg {
-                    loc: ArgLoc::Register(var),
-                    value,
-                    written,
-                    spare,
+        let args: Vec<Arg> = if resolver {
+            let Some(sp) = sp else {
+                continue;
+            };
+            match resolver_arguments(function, values, &inputs, &float, sp) {
+                Some(args) => args,
+                None => continue,
+            }
+        } else {
+            inputs
+                .iter()
+                .map(|&var| (var, false))
+                .chain(float)
+                .filter_map(|(var, spare)| {
+                    let &(_, value) = values.iter().find(|(loc, _)| loc.var() == var)?;
+                    let written =
+                        !matches!(function.value(value).op, Op::LiveIn(same) if same == var);
+                    Some(Arg {
+                        loc: ArgLoc::Register(var),
+                        value,
+                        written,
+                        spare,
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        };
         let kept: Vec<(RetLoc, ValueId)> = values
             .iter()
             .filter_map(|&(loc, value)| match loc {

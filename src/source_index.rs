@@ -1,5 +1,3 @@
-// FFI: GetFileInformationByHandleEx on Windows, to list a directory through a held handle.
-#![allow(unsafe_code)]
 use crate::store::{ImportRootAnchor, Materialization};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine;
@@ -910,7 +908,27 @@ fn child_kind(directory: &File, path: &Path, name: &OsStr) -> io::Result<ChildKi
         };
         Ok(kind)
     }
-    #[cfg(not(target_os = "macos"))]
+    // The BSDs and other Unix systems: POSIX fstatat relative to the held
+    // directory, without following a link (Linux reaches the same object
+    // through its /proc/self/fd name).
+    #[cfg(all(unix, not(any(target_os = "macos", zword_linux, zword_android))))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        let _ = path;
+        let stat = posix_child_stat(
+            directory,
+            std::ffi::CString::new(name.as_bytes())?.as_c_str(),
+        )?;
+        let kind = match stat.st_mode & libc::S_IFMT {
+            libc::S_IFLNK => ChildKind::Redirect,
+            libc::S_IFDIR => ChildKind::Directory,
+            libc::S_IFREG => ChildKind::File(stat.st_size as u64),
+            _ => ChildKind::Other,
+        };
+        Ok(kind)
+    }
+    #[cfg(any(windows, zword_linux, zword_android))]
     {
         #[cfg(windows)]
         let metadata = {
@@ -971,11 +989,70 @@ fn open_child(directory: &File, path: &Path, name: &OsStr, is_dir: bool) -> io::
         crate::store::open_windows_import_child(directory, name, Some(is_dir))
             .map_err(io::Error::other)
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(any(zword_linux, zword_android))]
     {
+        // `path` names the child through the held directory's
+        // /proc/self/fd entry (directory_access).
         let _ = (directory, name);
         open_checked(path, is_dir)
     }
+    // The BSDs and other Unix systems: the same checks as macOS through
+    // POSIX fstatat and openat relative to the held directory.
+    #[cfg(all(unix, not(any(target_os = "macos", zword_linux, zword_android))))]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+
+        let _ = path;
+        let name = std::ffi::CString::new(name.as_bytes())?;
+        let before = posix_child_stat(directory, &name)?;
+        let flags = libc::O_RDONLY
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | libc::O_CLOEXEC
+            | if is_dir { libc::O_DIRECTORY } else { 0 };
+        // SAFETY: the directory descriptor is held by `directory` and the
+        // name is a NUL-terminated single component.
+        let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a new descriptor that nothing else owns.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let after = file.metadata()?;
+        if before.st_ino as u64 != after.ino()
+            || before.st_dev as u64 != after.dev()
+            || is_dir != after.is_dir()
+            || (!is_dir && !after.is_file())
+        {
+            return Err(io::Error::other("source entry changed while opening"));
+        }
+        Ok(file)
+    }
+}
+
+/// fstatat of one name in a held directory, without following a link.
+#[cfg(all(unix, not(any(target_os = "macos", zword_linux, zword_android))))]
+fn posix_child_stat(directory: &File, name: &std::ffi::CStr) -> io::Result<libc::stat> {
+    use std::os::fd::AsRawFd;
+
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the descriptor is held by `directory`, the name is
+    // NUL-terminated and the buffer is a writable stat.
+    let result = unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstatat succeeded and filled the buffer.
+    Ok(unsafe { stat.assume_init() })
 }
 
 fn open_checked_with_write_sharing(
@@ -991,11 +1068,13 @@ fn open_checked_with_write_sharing(
     }
     let mut options = OpenOptions::new();
     options.read(true);
-    #[cfg(target_os = "linux")]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::os::unix::fs::OpenOptionsExt;
         // O_NOFOLLOW and O_NONBLOCK prevent final-component redirects and FIFO blocking.
-        options.custom_flags(0o400000 | 0o4000);
+        // Their values differ by architecture (aarch64 Linux and Android) and
+        // operating system (the BSDs), so they come from libc.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(target_os = "macos")]
     {
@@ -1042,14 +1121,14 @@ fn expected_kind(metadata: &Metadata, directory: bool) -> bool {
 }
 
 pub(crate) fn directory_access(file: &File, path: &Path) -> PathBuf {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(zword_linux, zword_android))]
     {
         use std::os::fd::AsRawFd;
         let _ = path;
         // Resolve each child relative to the directory already opened without following links.
         PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(zword_linux, zword_android)))]
     {
         let _ = file;
         path.to_owned()

@@ -689,10 +689,17 @@ impl Context<'_> {
         let old_text = decompile(request.old, pair.old, self.old_index)?;
         let new_text = decompile(request.new, pair.new, self.new_index)?;
         let status_of = |reply: &Value| {
-            json!({
+            let mut status = json!({
                 "status": reply["status"],
                 "complete_text": reply["complete_text"],
-            })
+            });
+            // The return-types evidence, when the layer dropped a result:
+            // the diff explains identical pseudocode whose only difference
+            // is a return value the text does not show.
+            if let Some(returns) = reply["decompilation"].get("returns") {
+                status["returns"] = returns.clone();
+            }
+            status
         };
         let lines = match (
             old_text["pseudocode"].as_str(),

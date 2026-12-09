@@ -25,10 +25,9 @@
 //! call, which is printed as before (see `docs/pseudocode-semantics.md`),
 //! and names the method a function implements above its definition.
 
-use std::collections::HashMap;
-
 use super::calls::{ArgPlace, CallTable, CalleeSource, RecoveredCall};
 use super::hir::{ArgLoc, CallSite, Function, Op, Terminator, ValueId, VarId};
+use super::id_hash::IdMap;
 use super::origin::InsnIx;
 use crate::ssa::Variable;
 
@@ -211,8 +210,8 @@ fn root_of(function: &Function, var: VarId) -> Option<&str> {
 
 /// The recorded call site of every call and tail call, by the instruction
 /// call recovery gives it (`calls::recover`).
-fn call_sites(function: &Function) -> HashMap<InsnIx, &CallSite> {
-    let mut out = HashMap::new();
+fn call_sites(function: &Function) -> IdMap<InsnIx, &CallSite> {
+    let mut out = IdMap::default();
     for block in &function.blocks {
         for &id in &block.body {
             let value = function.value(id);

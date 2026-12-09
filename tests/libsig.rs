@@ -153,6 +153,13 @@ fn applied_signatures_name_functions_in_later_answers() {
         found["signature_matches"]["rows"][0]["address"], "0x1010",
         "{found}"
     );
+    // The brief answer points at the library-signature match.
+    assert!(
+        found["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("signature_matches")),
+        "{found}"
+    );
     assert!(
         found["signature_matches"]["rows"][0]
             .get("library_match")

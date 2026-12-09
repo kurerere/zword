@@ -260,7 +260,7 @@ pub(crate) fn resolve(
         .then(|| super::profile::without_callee_types(profile));
     // Data the text only reads or writes through: named where it does so
     // (`Constants::place`), and left a constant for every other rule.
-    let places = std::cell::RefCell::new(HashMap::new());
+    let places = std::cell::RefCell::new(super::id_hash::IdMap::default());
     let hook = |id: ValueId, address: u64, bits: u16, uses: Uses, reserved: &HashSet<String>| {
         if uses.other || uses.offset || !computed(function, ir, id, address) {
             return None;
@@ -295,8 +295,15 @@ pub(crate) fn resolve(
             reserved,
         )
     };
-    let mut constants =
-        super::literals::resolve_hooked(function, callees, function_starts, Some(&hook));
+    // The use-types layer: loads of pointer slots the loader binds to an
+    // import are the import's address.
+    let mut constants = super::literals::resolve_layered(
+        function,
+        callees,
+        function_starts,
+        Some(&hook),
+        profile.has_use_types(),
+    );
     constants.set_places(places.take());
     constants
 }

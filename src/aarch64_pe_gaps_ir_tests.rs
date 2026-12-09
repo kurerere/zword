@@ -99,7 +99,7 @@ fn row_80_is_selected_only_for_graphs_with_a_schema_60_lift() {
     let row = aarch64_pe_gaps();
     assert_eq!((row.id, row.ir_schema), (AARCH64_PE_GAPS_PROFILE, 60));
     assert_eq!(for_graph(row, &graph), row);
-    assert_eq!(base_profile_id(for_graph(current(), &graph).id), 80);
+    assert_eq!(base_profile_id(for_graph(current(), &graph).id), 83);
     // The dispatcher before v121 keeps its selection.
     assert_ne!(
         base_profile_id(for_graph(pe_catch_continuation(), &graph).id),

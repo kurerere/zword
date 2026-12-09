@@ -281,6 +281,19 @@ def verify_arm64e_coverage(cli, env):
     return observed
 
 
+def private_store_root(store):
+    """Create an empty store root that only this user can enter.
+
+    On macOS Zword refuses an existing store root with group or other access
+    ("store root is not private to this user"); a default `mkdir` leaves 0755.
+    The mode has no effect on Windows, where Zword sets the DACL of an empty
+    root itself.
+    """
+    store.mkdir(mode=0o700)
+    if os.name == "posix":
+        require(stat.S_IMODE(store.stat().st_mode) == 0o700, "cannot create a private store root")
+
+
 def environment(work):
     directories = {key: work / key.lower()
                    for key in ("HOME", "TEMP", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME")}
@@ -338,6 +351,28 @@ def direct_child(path, parent):
         return False
 
 
+# Printed once per run on standard error when the default path trust admits a
+# folder that another account can change (src/windows_path_trust/principal.rs).
+WINDOWS_PARENT_NOTE = "can be changed by other accounts"
+
+
+def windows_strict_env(env):
+    """The release environment with Windows strict path trust turned on."""
+    return {**env, "ZWORD_STRICT_PATH_TRUST": "1"}
+
+
+def windows_shared_modify_folder(folder):
+    """A new folder that grants Everyone modify rights, inherited by its children."""
+    folder.mkdir()
+    icacls = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
+    granted = subprocess.run(
+        [icacls, folder, "/grant", "*S-1-1-0:(OI)(CI)(M)"],
+        capture_output=True, text=True, encoding="utf-8", timeout=TIMEOUT)
+    require(granted.returncode == 0,
+            f"cannot create the Windows shared-writable control: {granted.stderr[-512:]}")
+    return folder
+
+
 def windows_private_acl(path):
     import ctypes
     import msvcrt
@@ -365,12 +400,15 @@ def windows_private_acl(path):
         return {"status": "unsupported", "reason": "Windows volume ACL flag could not be read"}
     require(flags.value & 8 != 0,
             "generated file was published on a volume without persistent Windows ACLs")
+    # The reply is written as JSON by hand: SID strings, access type names, booleans
+    # and integers need no escaping. ConvertTo-Json took 22 to 29 seconds a call on
+    # the hosted Windows ARM64 runners, against this probe's 30-second limit.
     script = """$ErrorActionPreference = 'Stop'
 $a = [System.IO.File]::GetAccessControl($env:ZWORD_ACL_TARGET)
 $owner = $a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
 $current = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$rules = @($a.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { [pscustomobject]@{ sid=$_.IdentityReference.Value; type=$_.AccessControlType.ToString(); inherited=$_.IsInherited; rights=[int]$_.FileSystemRights } })
-[pscustomobject]@{ owner=$owner; current=$current; protected=$a.AreAccessRulesProtected; rules=$rules } | ConvertTo-Json -Depth 5 -Compress
+$rules = @($a.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { '{"sid":"' + $_.IdentityReference.Value + '","type":"' + $_.AccessControlType.ToString() + '","inherited":' + $_.IsInherited.ToString().ToLowerInvariant() + ',"rights":' + ([int]$_.FileSystemRights).ToString() + '}' })
+'{"owner":"' + $owner + '","current":"' + $current + '","protected":' + $a.AreAccessRulesProtected.ToString().ToLowerInvariant() + ',"rules":[' + ($rules -join ',') + ']}'
 """
     powershell = Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     probe_env = os.environ.copy()
@@ -411,8 +449,8 @@ def windows_private_directory_acl(path, allow_inherited=False):
 $a = [System.IO.Directory]::GetAccessControl($env:ZWORD_ACL_TARGET)
 $owner = $a.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
 $current = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$rules = @($a.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { [pscustomobject]@{ sid=$_.IdentityReference.Value; type=$_.AccessControlType.ToString(); inherited=$_.IsInherited; rights=[int]$_.FileSystemRights } })
-[pscustomobject]@{ owner=$owner; current=$current; protected=$a.AreAccessRulesProtected; rules=$rules } | ConvertTo-Json -Depth 5 -Compress
+$rules = @($a.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { '{"sid":"' + $_.IdentityReference.Value + '","type":"' + $_.AccessControlType.ToString() + '","inherited":' + $_.IsInherited.ToString().ToLowerInvariant() + ',"rights":' + ([int]$_.FileSystemRights).ToString() + '}' })
+'{"owner":"' + $owner + '","current":"' + $current + '","protected":' + $a.AreAccessRulesProtected.ToString().ToLowerInvariant() + ',"rules":[' + ($rules -join ',') + ']}'
 """
     powershell = Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     probe_env = os.environ.copy()
@@ -446,6 +484,60 @@ $rules = @($a.GetAccessRules($true, $true, [System.Security.Principal.SecurityId
             "dacl_protected": record["protected"],
             "ace_count": 3, "allow_full_control": ["current_user", "SYSTEM", "Administrators"],
             "inherited_aces": inherited}
+
+
+NERR_SUCCESS = 0
+NERR_USER_NOT_FOUND = 2221
+
+
+def windows_account_lookup(name):
+    """The NetUserGetInfo status of a local account name: 0 when the account exists."""
+    import ctypes
+    from ctypes import wintypes
+
+    library = ctypes.WinDLL("netapi32")
+    lookup = library.NetUserGetInfo
+    lookup.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                       ctypes.POINTER(ctypes.c_void_p)]
+    lookup.restype = wintypes.DWORD
+    release = library.NetApiBufferFree
+    release.argtypes = [ctypes.c_void_p]
+    release.restype = wintypes.DWORD
+    record = ctypes.c_void_p()
+    status = lookup(None, name, 0, ctypes.byref(record))
+    if record:
+        release(record)
+    return status
+
+
+def windows_account_delete(name):
+    """The NetUserDel status of a local account name: 0 when the account was deleted."""
+    import ctypes
+    from ctypes import wintypes
+
+    delete = ctypes.WinDLL("netapi32").NetUserDel
+    delete.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    delete.restype = wintypes.DWORD
+    return delete(None, name)
+
+
+def confirm_windows_account_removed(name):
+    """Delete the probe account if it is still there, and require that it is gone.
+
+    The local account database answers in milliseconds. The former confirmation
+    started Windows PowerShell and resolved Get-LocalUser through the module
+    path, which exceeded its 10-second limit on both hosted Windows runners.
+    """
+    reason = "Windows alternate-account cleanup could not be confirmed"
+    require(re.fullmatch(r"zwsmk[0-9a-f]{10}", name) is not None, reason)
+    try:
+        found = windows_account_lookup(name)
+        if found == NERR_SUCCESS:
+            require(windows_account_delete(name) == NERR_SUCCESS, reason)
+            found = windows_account_lookup(name)
+    except (OSError, AttributeError) as error:
+        raise ValueError(reason) from error
+    require(found == NERR_USER_NOT_FOUND, reason)
 
 
 def windows_other_account_access(child, generated, work, allow_hosted=False):
@@ -488,15 +580,24 @@ exit 0
         "__TARGET_B64__", base64.b64encode(str(child).encode("utf-8")).decode("ascii"))
     child_script = child_script.replace(
         "__CONTROL_B64__", base64.b64encode(str(control).encode("utf-8")).decode("ascii"))
+    # The control starts the child itself and keeps its process handle, so it can
+    # read the exit code. The child script travels on standard input: the logon
+    # API refuses a command line over 1024 characters. Only cmdlets of the engine
+    # and of the explicitly imported account module are used: a cmdlet whose
+    # module PowerShell has to find and load took 15 to 33 seconds on the hosted
+    # Windows runners. Measured there after these changes: 1 to 2 seconds a probe.
     script = r"""$ErrorActionPreference = 'Stop'
 $name = $env:ZWORD_ACCOUNT_NAME
 $result = @{ status = 'unsupported'; reason = 'Windows second-account setup unavailable' }
 $attempted = $false
 $removed = $false
 try {
+    Import-Module "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules\Microsoft.PowerShell.LocalAccounts" -ErrorAction Stop
     Get-Command New-LocalUser,Get-LocalUser,Remove-LocalUser -ErrorAction Stop | Out-Null
     if (Get-LocalUser -Name $name -ErrorAction SilentlyContinue) { throw 'account collision' }
-    $secure = ConvertTo-SecureString $env:ZWORD_ACCOUNT_PASSWORD -AsPlainText -Force
+    $secure = [Security.SecureString]::new()
+    foreach ($character in $env:ZWORD_ACCOUNT_PASSWORD.ToCharArray()) { $secure.AppendChar($character) }
+    $secure.MakeReadOnly()
     $env:ZWORD_ACCOUNT_PASSWORD = $null
     $attempted = $true
     $user = New-LocalUser -Name $name -Password $secure -Description 'ephemeral zword boundary probe'
@@ -511,18 +612,35 @@ try {
     & "$env:SystemRoot\System32\icacls.exe" $env:ZWORD_PUBLIC_CONTROL /grant $grantR | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'control read grant failed' }
     $body = $env:ZWORD_CHILD_SCRIPT.Replace('__SID__', $sid)
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body))
     $env:ZWORD_CHILD_SCRIPT = $null
-    $credential = [pscredential]::new("$env:COMPUTERNAME\$name", $secure)
     $program = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-    $process = Start-Process -FilePath $program -Credential $credential -WindowStyle Hidden -WorkingDirectory "$env:SystemRoot\System32" -ArgumentList @('-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded) -PassThru
+    $start = [Diagnostics.ProcessStartInfo]::new($program, '-NoProfile -NonInteractive -Command "$s = [Console]::In.ReadToEnd(); & ([scriptblock]::Create($s.Substring($s.IndexOf([char]36))))"')
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.LoadUserProfile = $false
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.WorkingDirectory = "$env:SystemRoot\System32"
+    $start.Domain = $env:COMPUTERNAME
+    $start.UserName = $name
+    $start.Password = $secure
+    $process = [Diagnostics.Process]::Start($start)
+    $bytes = [Text.Encoding]::ASCII.GetBytes($body)
+    $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+    $process.StandardInput.BaseStream.Close()
+    $output = $process.StandardOutput.ReadToEndAsync()
+    $errors = $process.StandardError.ReadToEndAsync()
     if (-not $process.WaitForExit(30000)) {
         $process.Kill()
         $process.WaitForExit()
         $result = @{ status = 'failed'; reason = 'Windows alternate-account process timed out' }
     } else {
         switch ($process.ExitCode) {
-            0 { $result = @{ status = 'complete'; same_directory_control_read = 'allowed'; digest_read = 'denied'; digest_write_open = 'denied' } }
+            0 {
+                if ($output.Result -or $errors.Result) { $result = @{ status = 'unsupported'; reason = 'alternate-account file operation was inconclusive' } }
+                else { $result = @{ status = 'complete'; same_directory_control_read = 'allowed'; digest_read = 'denied'; digest_write_open = 'denied' } }
+            }
             10 { $result = @{ status = 'unsupported'; reason = 'alternate account could not read same-directory control' } }
             11 { $result = @{ status = 'failed'; reason = 'same-directory control bytes changed' } }
             20 { $result = @{ status = 'failed'; reason = 'alternate account read generated digest' } }
@@ -551,39 +669,30 @@ try {
 }
 $result['account_attempted'] = $attempted
 $result['account_removed'] = $removed
-$result | ConvertTo-Json -Compress
+$fields = foreach ($key in $result.Keys) {
+    $value = $result[$key]
+    if ($value -is [bool]) { '"' + $key + '":' + $value.ToString().ToLowerInvariant() }
+    else { '"' + $key + '":"' + $value + '"' }
+}
+'{' + ($fields -join ',') + '}'
 """
     powershell = Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     probe_env = {key: os.environ[key] for key in (
         "SystemRoot", "WINDIR", "PATH", "PATHEXT", "PSModulePath", "TEMP", "TMP",
         "USERPROFILE", "LOCALAPPDATA", "APPDATA", "COMPUTERNAME") if key in os.environ}
-    probe_env.update(ZWORD_ACCOUNT_NAME="zwsmk" + secrets.token_hex(5),
+    account = "zwsmk" + secrets.token_hex(5)
+    probe_env.update(ZWORD_ACCOUNT_NAME=account,
                      ZWORD_ACCOUNT_PASSWORD=secrets.token_urlsafe(24),
                      ZWORD_SMOKE_ROOT=str(work), ZWORD_OUTPUT_DIR=str(generated),
                      ZWORD_PUBLIC_CONTROL=str(control), ZWORD_CHILD_SCRIPT=child_script)
-    cleanup = ("$ErrorActionPreference='Stop'; "
-               "if(Get-LocalUser -Name $env:ZWORD_ACCOUNT_NAME -ErrorAction SilentlyContinue)"
-               "{Remove-LocalUser -Name $env:ZWORD_ACCOUNT_NAME -ErrorAction Stop}; "
-               "if(Get-LocalUser -Name $env:ZWORD_ACCOUNT_NAME -ErrorAction SilentlyContinue)"
-               "{exit 1}")
 
     def verify_cleanup():
-        cleanup_env = probe_env.copy()
-        cleanup_env.pop("ZWORD_ACCOUNT_PASSWORD", None)
-        cleanup_env.pop("ZWORD_CHILD_SCRIPT", None)
-        try:
-            cleaned = subprocess.run(
-                [powershell, "-NoProfile", "-NonInteractive", "-Command", cleanup],
-                capture_output=True, text=True, encoding="utf-8", env=cleanup_env, timeout=10)
-        except (OSError, subprocess.TimeoutExpired) as cleanup_error:
-            raise ValueError("Windows alternate-account cleanup could not be confirmed") from cleanup_error
-        require(cleaned.returncode == 0 and not cleaned.stderr,
-                "Windows alternate-account cleanup could not be confirmed")
+        confirm_windows_account_removed(account)
 
     try:
         result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", script],
-                                capture_output=True, text=True, encoding="utf-8", env=probe_env,
-                                timeout=TIMEOUT + 15)
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                encoding="utf-8", env=probe_env, timeout=TIMEOUT + 15)
     except subprocess.TimeoutExpired as error:
         verify_cleanup()
         raise ValueError("Windows alternate-account control timed out before cleanup") from error
@@ -898,18 +1007,13 @@ def boundary_apple_and_generated(cli, env, work, allow_hosted_accounts=False):
                 generated_case["reason"] = "macOS other-account generated-file denial is not independently qualified"
             generated_case["other_account_access"] = other_account
     else:
-        unsafe = work / "shared-modify"
-        unsafe.mkdir()
-        icacls = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
-        granted = subprocess.run(
-            [icacls, unsafe, "/grant", "*S-1-1-0:(OI)(CI)(M)"],
-            capture_output=True, text=True, encoding="utf-8", timeout=TIMEOUT)
-        require(granted.returncode == 0,
-                f"cannot create the Windows shared-writable control: {granted.stderr[-512:]}")
+        # Strict path trust refuses an output folder that another principal
+        # can change and writes nothing into it.
+        unsafe = windows_shared_modify_folder(work / "shared-modify-strict")
         refusal = subprocess.run(
             [cli, "apple", source, "archive_entry", "--index", "1",
              "--max-scan-bytes", "4096", "--output-dir", unsafe],
-            capture_output=True, text=True, encoding="utf-8", env=env,
+            capture_output=True, text=True, encoding="utf-8", env=windows_strict_env(env),
             cwd=cli.parent, timeout=TIMEOUT)
         require(len(refusal.stdout) <= MAX_REPLY_BYTES,
                 "Windows shared-writable refusal reply exceeded the bound")
@@ -918,7 +1022,27 @@ def boundary_apple_and_generated(cli, env, work, allow_hosted_accounts=False):
                 and "generated output" in rejected.get("message", "")
                 and direct_child(unsafe, work) and unsafe.is_dir()
                 and not any(unsafe.iterdir()),
-                "Windows shared-writable output directory was accepted")
+                "Windows shared-writable output directory was accepted under strict path trust")
+        # The default admits an output folder the user named even when another
+        # principal can change it (SECURITY.md, "What stays possible in the
+        # default mode", item 4). It says so on standard error, and the file it
+        # publishes there is private to the trusted principals.
+        shared = windows_shared_modify_folder(work / "shared-modify-default")
+        admitted = subprocess.run(
+            [cli, "apple", source, "archive_entry", "--index", "1",
+             "--max-scan-bytes", "4096", "--output-dir", shared],
+            capture_output=True, text=True, encoding="utf-8", env=env,
+            cwd=cli.parent, timeout=TIMEOUT)
+        require(len(admitted.stdout) <= MAX_REPLY_BYTES,
+                "Windows shared-writable default reply exceeded the bound")
+        accepted = json.loads(admitted.stdout)
+        shared_child = Path((accepted.get("child") or {}).get("path", ""))
+        require(admitted.returncode == 0 and accepted.get("status") == "complete"
+                and direct_child(shared_child, shared) and shared_child.is_file()
+                and shared_child.read_bytes() == child_bytes
+                and WINDOWS_PARENT_NOTE in admitted.stderr,
+                "Windows default path trust did not admit a named shared output folder with its note")
+        shared_acl = windows_private_acl(shared_child)
         temporary = generated / ".zword-generated-tmp"
         admission = temporary / ".generated-admission.lock"
         require(direct_child(temporary, generated) and temporary.is_dir()
@@ -932,8 +1056,10 @@ def boundary_apple_and_generated(cli, env, work, allow_hosted_accounts=False):
             else {"status": "unsupported", "reason": "Windows generated-file ACL policy is incomplete"})
         generated_case["identity"] = "sha256_and_bytes_verified"
         generated_case["unsafe_shared_directory"] = "rejected"
+        generated_case["default_shared_directory"] = "admitted_with_note"
         generated_case["acl_policy_status"] = (
-            "complete" if child_acl["status"] == admission_acl["status"] == "complete"
+            "complete" if child_acl["status"] == admission_acl["status"]
+            == shared_acl["status"] == "complete"
             else "unsupported")
         if generated_case["acl_policy_status"] != "complete":
             generated_case["status"] = "unsupported"
@@ -943,7 +1069,8 @@ def boundary_apple_and_generated(cli, env, work, allow_hosted_accounts=False):
         else:
             generated_case["status"] = "unsupported"
             generated_case["reason"] = "Windows other-account generated-file denial is not independently qualified"
-        generated_case["acl_witness"] = {"child": child_acl, "admission_lock": admission_acl}
+        generated_case["acl_witness"] = {"child": child_acl, "admission_lock": admission_acl,
+                                         "default_shared_child": shared_acl}
         generated_case["other_account_access"] = other_account
     return apple, generated_case
 
@@ -1164,29 +1291,43 @@ def boundary_patch(cli, env, fixture, work, allow_hosted_accounts=False):
                 result["reason"] = "macOS patched-output ACL or other-account denial is unqualified"
     else:
         private_acl = windows_private_acl(output)
-        unsafe = work / "patch-shared-modify"
-        unsafe.mkdir()
-        icacls = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
-        grant = subprocess.run([icacls, unsafe, "/grant", "*S-1-1-0:(OI)(CI)(M)"],
-                               capture_output=True, text=True, encoding="utf-8", timeout=TIMEOUT)
-        if grant.returncode != 0:
-            result["acl_policy_status"] = "unsupported"
-            result["acl_witness"] = {"reason": "Windows patch shared-writable ACL control is unavailable"}
-        else:
-            refused = subprocess.run(
-                [cli, "patch-write", fixture, "--set", "release-boundary", "--store", store,
-                 "--out", unsafe / "patched.dylib"], capture_output=True, text=True,
-                encoding="utf-8", env=env, cwd=cli.parent, timeout=TIMEOUT)
-            require(len(refused.stdout) <= MAX_REPLY_BYTES,
-                    "Windows unsafe patch-output refusal reply exceeded the bound")
-            refusal = json.loads(refused.stdout)
-            require(refused.returncode != 0 and refusal.get("status") == "error"
-                    and direct_child(unsafe, work) and unsafe.is_dir()
-                    and not any(unsafe.iterdir()),
-                    "Windows CLI patch-write published into a shared-writable directory")
-            result["acl_policy_status"] = private_acl["status"]
-            result["acl_witness"] = {"output": private_acl,
-                                     "unsafe_shared_directory": "rejected"}
+        # Strict path trust refuses a shared-writable output folder; the
+        # default admits one the user named, says so, and writes a private
+        # file (SECURITY.md, "What stays possible in the default mode", item 4).
+        unsafe = windows_shared_modify_folder(work / "patch-shared-modify-strict")
+        refused = subprocess.run(
+            [cli, "patch-write", fixture, "--set", "release-boundary", "--store", store,
+             "--out", unsafe / "patched.dylib"], capture_output=True, text=True,
+            encoding="utf-8", env=windows_strict_env(env), cwd=cli.parent, timeout=TIMEOUT)
+        require(len(refused.stdout) <= MAX_REPLY_BYTES,
+                "Windows unsafe patch-output refusal reply exceeded the bound")
+        refusal = json.loads(refused.stdout)
+        require(refused.returncode != 0 and refusal.get("status") == "error"
+                and direct_child(unsafe, work) and unsafe.is_dir()
+                and not any(unsafe.iterdir()),
+                "Windows CLI patch-write published into a shared-writable directory under strict path trust")
+        shared = windows_shared_modify_folder(work / "patch-shared-modify-default")
+        shared_output = shared / "patched.dylib"
+        admitted = subprocess.run(
+            [cli, "patch-write", fixture, "--set", "release-boundary", "--store", store,
+             "--out", shared_output], capture_output=True, text=True,
+            encoding="utf-8", env=env, cwd=cli.parent, timeout=TIMEOUT)
+        require(len(admitted.stdout) <= MAX_REPLY_BYTES,
+                "Windows shared patch-output default reply exceeded the bound")
+        accepted = json.loads(admitted.stdout)
+        require(admitted.returncode == 0 and accepted.get("status") == "written"
+                and direct_child(shared_output, shared)
+                and shared_output.read_bytes() == expected
+                and WINDOWS_PARENT_NOTE in admitted.stderr,
+                "Windows default path trust did not admit a named shared patch-output folder with its note")
+        shared_acl = windows_private_acl(shared_output)
+        result["acl_policy_status"] = (
+            "complete" if private_acl["status"] == shared_acl["status"] == "complete"
+            else "unsupported")
+        result["acl_witness"] = {"output": private_acl,
+                                 "unsafe_shared_directory": "rejected",
+                                 "default_shared_directory": "admitted_with_note",
+                                 "default_shared_output": shared_acl}
         result["other_account_access"] = (
             windows_other_account_access(output, work, work, allow_hosted_accounts)
             if result["acl_policy_status"] == "complete"
@@ -1233,7 +1374,7 @@ def boundary_http_concurrency(mcp, fixture, env, work):
     samples = work / "http-samples"
     store = work / "http-store"
     samples.mkdir()
-    store.mkdir()
+    private_store_root(store)
     sample = samples / "sample.dylib"
     shutil.copyfile(fixture, sample)
     token = "zword-release-boundary-token-2026"
@@ -1332,7 +1473,7 @@ def boundary_debugger_paths(mcp, fixture, env, work):
     samples = work / "debug-samples"
     store = work / "debug-store"
     samples.mkdir()
-    store.mkdir()
+    private_store_root(store)
     sample = samples / "sample.dylib"
     shutil.copyfile(fixture, sample)
     sentinel = work / "debug-profile-spawned"
@@ -1418,12 +1559,39 @@ def boundary_debugger_paths(mcp, fixture, env, work):
                  "release-boundary=" + json.dumps([str(helper)])],
                 input=b"", capture_output=True, cwd=mcp.parent, env=env, timeout=TIMEOUT)
             refusal = refused.stderr.decode("utf-8", "replace")
-            require(refused.returncode != 0 and "replacement rights" in refusal
+            # Programs the debugger launches are checked strictly in every path
+            # trust mode (src/bin/zword_mcp/security.rs); since 0.2.0 the refusal
+            # names the folder, the principal and the rights instead of the
+            # earlier "grants replacement rights" wording.
+            require(refused.returncode != 0
+                    and "original program path is mutable by another user" in refusal
                     and "debugger tools ON" not in refusal,
                     "Windows debugger accepted a profile beneath a shared-writable directory")
             result["unsafe_shared_profile"] = "rejected"
             result["trusted_profile_spawn"] = "passed"
     return result
+
+
+def windows_cached_function_directory(store, binary_id, address):
+    """The directory whose files hold the swept function's cached graph and pseudocode.
+
+    A sweep publishes them in batch containers named
+    `<first address>-<last address>-<SHA-256>.zwb` in the object's `packs`
+    directory (src/batch_pack.rs). Whoever can write there can replace the
+    cached analysis of every address a container covers.
+    """
+    directory = store / "objects" / binary_id[:2] / binary_id / "packs"
+    require(directory.is_dir() and not directory.is_symlink() and not directory.is_junction()
+            and directory.resolve(strict=True).is_relative_to(store.resolve(strict=True)),
+            "Windows cached function directory is missing or redirected")
+    containers = []
+    for path in directory.iterdir():
+        name = re.fullmatch(r"([0-9a-f]{16})-([0-9a-f]{16})-[0-9a-f]{64}\.zwb", path.name)
+        if (name is not None and int(name[1], 16) <= address <= int(name[2], 16)
+                and path.is_file() and not path.is_symlink() and path.stat().st_size > 0):
+            containers.append(path)
+    require(containers, "Windows cached function directory does not hold the swept function")
+    return directory
 
 
 def boundary_windows_store_state(mcp, fixture, env, work, allow_hosted_accounts=False):
@@ -1511,10 +1679,7 @@ def boundary_windows_store_state(mcp, fixture, env, work, allow_hosted_accounts=
     }
     acl_status = "complete" if all(value["status"] == "complete"
                                    for value in witness.values()) else "unsupported"
-    function_dir = (store / "objects" / binary_id[:2] / binary_id / "functions"
-                    / f"{0x450:016x}")
-    require(function_dir.is_dir() and not function_dir.is_junction(),
-            "Windows cached function directory is missing or redirected")
+    function_dir = windows_cached_function_directory(store, binary_id, 0x450)
     exposed_cache = subprocess.run(
         [icacls, function_dir, "/grant", "*S-1-1-0:(OI)(CI)(M)"],
         capture_output=True, text=True, encoding="utf-8", timeout=TIMEOUT)
@@ -1527,8 +1692,7 @@ def boundary_windows_store_state(mcp, fixture, env, work, allow_hosted_accounts=
             "Windows Local store served a cached function from a public directory")
     received = scope / "received"
     shutil.copytree(store, received)
-    received_function = (received / "objects" / binary_id[:2] / binary_id / "functions"
-                         / f"{0x450:016x}")
+    received_function = windows_cached_function_directory(received, binary_id, 0x450)
     exposed_received = subprocess.run(
         [icacls, received_function, "/grant", "*S-1-1-0:(OI)(CI)(M)"],
         capture_output=True, text=True, encoding="utf-8", timeout=TIMEOUT)
@@ -1791,7 +1955,7 @@ def sweep_rows(client, binary_id, sweep_id):
 
 
 def interrupt_and_resume(mcp, samples, store, env, work, source, binary_id, sweep_id, control):
-    store.mkdir()
+    private_store_root(store)
     remaining = len(control) - 1
     with server(mcp, samples, store, env, work / "mcp-interrupt.stderr", force_stop=True) as client:
         require(client.call("import_artifact", path=source.name)["binary_id"] == binary_id,
@@ -1835,7 +1999,7 @@ def check_detached(cli, mcp, samples, store, env, stderr, binary_id, rows, first
 def smoke(cli, mcp, fixture, work, env):
     samples, store = work / "samples", work / "store"
     samples.mkdir()
-    store.mkdir()
+    private_store_root(store)
     source = samples / "sample.dylib"
     shutil.copyfile(fixture, source)
     inventory = checked_cli(cli, env, "inspect", source, "--limit", "4")

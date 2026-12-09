@@ -306,17 +306,17 @@ fn pe_x64_windows_api_types_handles_strings_and_counts() {
         .store("rsp", 0x20, constant(3), 64)
         .store("rsp", 0x28, constant(0x80), 64)
         .store("rsp", 0x30, constant(0), 64)
-        .import_call(0x14000_3000, "KERNEL32.dll", "CreateFileW")
+        .import_call(0x0001_4000_3000, "KERNEL32.dll", "CreateFileW")
         .copy("rbx", "rax")
         .copy("rcx", "rbx")
         .address("rdx", "rsp", 0x40)
         .set("r8", 0x10)
         .address("r9", "rsp", 0x38)
         .store("rsp", 0x20, constant(0), 64)
-        .import_call(0x14000_3008, "KERNEL32.dll", "ReadFile")
+        .import_call(0x0001_4000_3008, "KERNEL32.dll", "ReadFile")
         .load32("rsi", "rsp", 0x38)
         .copy("rcx", "rbx")
-        .import_call(0x14000_3010, "KERNEL32.dll", "CloseHandle")
+        .import_call(0x0001_4000_3010, "KERNEL32.dll", "CloseHandle")
         .copy("rax", "rsi")
         .adjust("rsp", 0x58)
         .ret();
@@ -580,7 +580,7 @@ fn a_pointer_to_struct_from_the_prototype_database_reaches_its_fields() {
     program
         .copy("rbx", "rcx")
         .set("rdx", 0x5000)
-        .import_call(0x14000_3000, "ntdll.dll", "RtlInitUnicodeString")
+        .import_call(0x0001_4000_3000, "ntdll.dll", "RtlInitUnicodeString")
         .push(Effect::Write {
             destination: location("rax", 0, 16),
             value: Value::Read {
@@ -626,6 +626,110 @@ fn an_export_the_database_declares_types_its_own_parameters() {
     let seed = typed_name(report, "rcx").expect("rcx typed");
     assert!(seed.role.starts_with("own parameter 0"), "{seed:?}");
     assert_eq!(seed.c_type, "uint32_t *");
+}
+
+/// The library-types layer over row 83, the first row whose emitter scales
+/// a typed pointer's steps (`SemanticProfile::scales_typed_pointer_steps`).
+fn stepping_profile() -> &'static profile::SemanticProfile {
+    profile::with_callee_types(profile::with_library_types(profile::system_float_values()))
+}
+
+/// The output under `stepping_profile`, every instruction cited.
+fn stepping(name: &str, ir: &FunctionIr, source: &Library) -> Output {
+    assert!(stepping_profile().scales_typed_pointer_steps());
+    let output = decompile(ir, source, stepping_profile());
+    check_citations(name, &output);
+    output
+}
+
+/// `RtlUniform(PULONG Seed)` returning `seed + 4 + rdx` (bytes): the four
+/// bytes are one element, but `rcx + 1 + rdx` would make C scale `rdx`
+/// by four as well. The byte arithmetic on the element step is printed
+/// through `(char*)`.
+#[test]
+fn arithmetic_on_a_typed_pointer_step_is_not_scaled_again() {
+    let mut program = Program::new();
+    program
+        .push(write(
+            "rax",
+            add(add(read("rcx"), constant(4)), read("rdx")),
+        ))
+        .ret();
+    let ir = program.ir();
+    let mut source = Library::new("pe", "x86_64");
+    source.own = Some("RtlUniform");
+    let typed = stepping("element step plus bytes", &ir, &source);
+    let text = typed.decompilation.text();
+    assert!(text.contains("(PULONG rcx"), "{text}");
+    assert!(text.contains("return (char*)(rcx + 1) + rdx;"), "{text}");
+    assert!(!text.contains("rcx + 4"), "{text}");
+
+    // The element step alone prints in elements.
+    let mut program = Program::new();
+    program
+        .push(write("rax", add(read("rcx"), constant(4))))
+        .ret();
+    let ir = program.ir();
+    let typed = stepping("element step", &ir, &source);
+    let text = typed.decompilation.text();
+    assert!(text.contains("return rcx + 1;"), "{text}");
+
+    // `seed + 8 * rdx`: a step that is no constant is byte arithmetic. The
+    // factor is kept, and the pointer is either left untyped or taken
+    // through `(char*)`.
+    let mut program = Program::new();
+    program
+        .push(write(
+            "rax",
+            add(
+                read("rcx"),
+                Value::Binary {
+                    op: crate::ir::BinaryOp::Multiply,
+                    left: Box::new(read("rdx")),
+                    right: Box::new(constant(8)),
+                    bits: 64,
+                },
+            ),
+        ))
+        .ret();
+    let ir = program.ir();
+    let typed = stepping("element step times bytes", &ir, &source);
+    let text = typed.decompilation.text();
+    assert!(text.contains("rdx * 8"), "{text}");
+    assert!(
+        !text.contains("PULONG rcx") || text.contains("(char*)rcx + rdx * 8"),
+        "{text}"
+    );
+}
+
+/// A row before 83 keeps the text its stored artifacts show: a pointer the
+/// body steps by a constant is not typed, so its byte arithmetic stays
+/// integer arithmetic and nothing is scaled.
+#[test]
+fn a_row_before_83_keeps_a_stepped_pointer_an_integer() {
+    let mut program = Program::new();
+    program
+        .push(write(
+            "rax",
+            add(add(read("rcx"), constant(4)), read("rdx")),
+        ))
+        .ret();
+    let ir = program.ir();
+    let mut source = Library::new("pe", "x86_64");
+    source.own = Some("RtlUniform");
+    assert!(!typed_profile().scales_typed_pointer_steps());
+    let (typed, _) = both("element step under row 39", &ir, &source);
+    let text = typed.decompilation.text();
+    assert!(text.contains("(uint64_t rcx"), "{text}");
+    assert!(text.contains("return rcx + 4 + rdx;"), "{text}");
+    assert!(!text.contains("char*"), "{text}");
+    assert!(
+        report(&typed)
+            .not_rendered
+            .iter()
+            .any(|row| row.reason == NotRenderedReason::PointerArithmetic),
+        "{text}"
+    );
 }
 
 #[test]
@@ -949,14 +1053,14 @@ fn readable_text_names_a_stack_buffer_and_drops_implicit_conversions() {
         .store("rsp", 0x20, constant(3), 64)
         .store("rsp", 0x28, constant(0x80), 64)
         .store("rsp", 0x30, constant(0), 64)
-        .import_call(0x14000_3000, "KERNEL32.dll", "CreateFileW")
+        .import_call(0x0001_4000_3000, "KERNEL32.dll", "CreateFileW")
         .copy("rbx", "rax")
         .copy("rcx", "rbx")
         .address("rdx", "rsp", 0x40)
         .set("r8", 0x10)
         .address("r9", "rsp", 0x38)
         .store("rsp", 0x20, constant(0), 64)
-        .import_call(0x14000_3008, "KERNEL32.dll", "ReadFile")
+        .import_call(0x0001_4000_3008, "KERNEL32.dll", "ReadFile")
         .load32("rsi", "rsp", 0x38)
         .push(Effect::Write {
             destination: location("rdi", 0, 32),
@@ -978,7 +1082,7 @@ fn readable_text_names_a_stack_buffer_and_drops_implicit_conversions() {
             zero_extend_upper: false,
         })
         .copy("rcx", "rbx")
-        .import_call(0x14000_3010, "KERNEL32.dll", "CloseHandle")
+        .import_call(0x0001_4000_3010, "KERNEL32.dll", "CloseHandle")
         .push(write("rax", add(read("rsi"), read("r12"))))
         .adjust("rsp", 0x58)
         .ret();
@@ -1030,7 +1134,7 @@ fn readable_text_declares_no_buffer_whose_address_is_kept_as_a_value() {
         .set("r8", 0x10)
         .address("r9", "rsp", 0x38)
         .store("rsp", 0x20, constant(0), 64)
-        .import_call(0x14000_3008, "KERNEL32.dll", "ReadFile")
+        .import_call(0x0001_4000_3008, "KERNEL32.dll", "ReadFile")
         .address("rax", "rsp", 0x40)
         .store("rdi", 0x30, read("rax"), 64)
         .adjust("rsp", 0x58)
@@ -1213,7 +1317,7 @@ fn named_types_print_a_signed_result_only_returned() {
     let mut program = Program::new();
     program
         .adjust("rsp", -0x28)
-        .import_call(0x14000_3000, "USER32.dll", "DefWindowProcW")
+        .import_call(0x0001_4000_3000, "USER32.dll", "DefWindowProcW")
         .adjust("rsp", 0x28)
         .ret();
     let ir = program.ir();
@@ -1235,7 +1339,7 @@ fn named_types_keep_a_signed_result_read_as_unsigned() {
     let mut program = Program::new();
     program
         .adjust("rsp", -0x28)
-        .import_call(0x14000_3000, "KERNEL32.dll", "lstrlenW")
+        .import_call(0x0001_4000_3000, "KERNEL32.dll", "lstrlenW")
         .push(Effect::Write {
             destination: location("rax", 0, 32),
             value: add(read_bits("rax", 32), constant(1)),
@@ -1263,7 +1367,7 @@ fn named_types_spell_a_narrow_parameter_with_its_library_type() {
             value: read_bits("rcx", 32),
             zero_extend_upper: true,
         })
-        .import_call(0x14000_3000, "KERNEL32.dll", "Sleep")
+        .import_call(0x0001_4000_3000, "KERNEL32.dll", "Sleep")
         .adjust("rsp", 0x28)
         .ret();
     let ir = program.ir();
@@ -1345,7 +1449,15 @@ fn body_of(ir: &FunctionIr, source: &Library) -> BodySignature {
         source.format,
         source.architecture,
     )
-    .expect("the callee's text says something")
+    .unwrap_or_else(|| {
+        panic!(
+            "the callee's text says something: status {:?}, emitted {}, unknowns {:?}, text {:?}",
+            output.decompilation.status,
+            output.emitted.is_some(),
+            output.decompilation.unknowns,
+            output.decompilation.text()
+        )
+    })
 }
 
 /// A callee that gives its first parameter to `strlen` and returns the
@@ -1561,4 +1673,22 @@ fn a_frame_buffer_given_to_stat_reads_no_field_through_its_address() {
     let text = after.decompilation.text();
     assert!(!text.contains(")->st_"), "{text}");
     assert!(text.contains("*(uint64_t*)(rsp - 0x98)"), "{text}");
+}
+
+/// The dropped-return evidence a flat-listing fallback stores is the same
+/// value the typed emitter stores: call sites only, the same wording.
+#[test]
+fn the_unread_return_evidence_matches_the_emitted_form() {
+    let mut typing = Typing::default();
+    typing.unread_by_callers(Some(crate::decompile::return_uses::UnreadResult {
+        calls: vec![0x1000, 0x1010],
+        jumps: vec![0x1004],
+        float_handed_on: false,
+    }));
+    let returns = typing.unread_return().expect("the dropped result");
+    assert_eq!(returns.ty, "void");
+    assert_eq!(returns.source, "callers");
+    // A jump to the function's own entry is no call site.
+    assert_eq!(returns.via, ["0x1000", "0x1010"]);
+    assert!(returns.role.contains("(2 sites)"), "{}", returns.role);
 }

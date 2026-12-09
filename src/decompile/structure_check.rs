@@ -623,7 +623,8 @@ impl Parser<'_> {
             Some(index) => {
                 // A `void` function's tail call is a call statement and
                 // `return;` (readable-declarations layer).
-                let void_tail_call = text.contains("; return; /* tail call */");
+                // A register thunk's comment goes on after "tail call" (row 83).
+                let void_tail_call = text.contains("; return; /* tail call");
                 if !(text.starts_with("return") || text.starts_with("__") || void_tail_call) {
                     return err(line, format!("an exit that does not print as one: {text}"));
                 }

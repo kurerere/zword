@@ -1,0 +1,275 @@
+//! Names of PE32 i386 import thunks (semantic row 84, tester report H6).
+//!
+//! A 32-bit Windows linker (MinGW's `ld`, and MSVC for a function declared
+//! without `__declspec(dllimport)`) calls an import through a thunk: a
+//! function of the image whose one instruction is `jmp dword ptr [slot]`
+//! through the import's slot of the import address table. A direct call of
+//! such a thunk is a call of the import. [`Pe32ImportThunks`] shows it under
+//! the import's name and with the import's declared prototype, as the
+//! x86-64 callee table does for a `jmp [rip+slot]` thunk
+//! (`callees::Builder::pe_thunks`).
+//!
+//! The thunk's bytes and the slot's import table row are observed; that the
+//! call reaches the import is the thunk's one instruction. Only row 84 and
+//! its twins wrap their callee source with it, so every earlier profile keeps
+//! its text byte for byte.
+
+use super::calls::{Callee, CalleeSource, ObjcArcRegister, Pe32ImportThunk, Prototype, Start};
+use super::profile::SemanticProfile;
+use crate::ir::CallConvention;
+
+/// A callee source that also names the PE32 import thunks the inner source
+/// reports (`CalleeSource::pe32_import_thunk`). An address the inner source
+/// already names keeps its name.
+pub(crate) struct Pe32ImportThunks<'a> {
+    inner: &'a dyn CalleeSource,
+}
+
+impl<'a> Pe32ImportThunks<'a> {
+    /// The wrapper, for a profile that names PE32 import thunks.
+    pub(crate) fn for_profile(
+        profile: &SemanticProfile,
+        inner: &'a dyn CalleeSource,
+    ) -> Option<Self> {
+        profile.names_pe32_import_thunks().then_some(Self { inner })
+    }
+
+    /// The import of the thunk at `address`, when the inner source gives
+    /// the address no name of its own.
+    fn thunk(&self, address: u64) -> Option<Pe32ImportThunk> {
+        if self.inner.name(address).is_some() || self.inner.inferred_name(address).is_some() {
+            return None;
+        }
+        self.inner.pe32_import_thunk(address)
+    }
+}
+
+/// The name a thunk's import is shown under: its name, or for an import by
+/// ordinal the library's stem and the ordinal, as an x86-64 import slot of
+/// the callee table is named.
+pub(crate) fn display_name(thunk: &Pe32ImportThunk) -> Option<String> {
+    match (&thunk.name, thunk.ordinal) {
+        (Some(name), _) if !name.is_empty() => Some(name.clone()),
+        (_, Some(ordinal)) => {
+            let stem = thunk
+                .library
+                .rsplit_once('.')
+                .map_or(thunk.library.as_str(), |(stem, _)| stem);
+            Some(format!("{stem}_ordinal_{ordinal}"))
+        }
+        _ => None,
+    }
+}
+
+impl CalleeSource for Pe32ImportThunks<'_> {
+    fn name(&self, address: u64) -> Option<String> {
+        self.inner
+            .name(address)
+            .or_else(|| self.thunk(address).as_ref().and_then(display_name))
+    }
+
+    fn inferred_name(&self, address: u64) -> Option<String> {
+        self.inner.inferred_name(address)
+    }
+
+    fn slot_name(&self, slot: u64) -> Option<String> {
+        self.inner.slot_name(slot)
+    }
+
+    fn guard_dispatch_start(&self, address: u64) -> bool {
+        self.inner.guard_dispatch_start(address)
+    }
+
+    fn guard_dispatch_slot(&self, slot: u64) -> bool {
+        self.inner.guard_dispatch_slot(slot)
+    }
+
+    fn pe32_import_thunk(&self, address: u64) -> Option<Pe32ImportThunk> {
+        self.inner.pe32_import_thunk(address)
+    }
+
+    fn msvc_x64_helper(&self, address: u64) -> Option<super::calls::MsvcX64Helper> {
+        self.inner.msvc_x64_helper(address)
+    }
+
+    fn darwin_stack_check_slot(&self, slot: u64) -> bool {
+        self.inner.darwin_stack_check_slot(slot)
+    }
+
+    fn name_evidence(&self, address: u64) -> Option<String> {
+        self.inner.name_evidence(address)
+    }
+
+    fn defined_name(&self, address: u64) -> Option<String> {
+        // A thunk's name is the import's, not the function's own.
+        self.inner.defined_name(address)
+    }
+
+    fn delay_target(&self, merge: u64, row: u64) -> Option<String> {
+        self.inner.delay_target(merge, row)
+    }
+
+    fn delay_thunk(&self, entry: u64) -> Option<(u64, u64)> {
+        self.inner.delay_thunk(entry)
+    }
+
+    fn data_slot_name(&self, slot: u64) -> Option<String> {
+        self.inner.data_slot_name(slot)
+    }
+
+    fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
+        if let Callee::Address(address) = *callee
+            && let Some(thunk) = self.thunk(address)
+        {
+            return self.inner.prototype(&Callee::Import {
+                library: &thunk.library,
+                name: thunk.name.as_deref(),
+                ordinal: thunk.ordinal,
+            });
+        }
+        self.inner.prototype(callee)
+    }
+
+    fn returns_void(&self, callee: &Callee<'_>) -> bool {
+        self.inner.returns_void(callee)
+    }
+
+    fn objc_arc_register(&self, address: u64) -> Option<ObjcArcRegister> {
+        self.inner.objc_arc_register(address)
+    }
+
+    fn start(&self, address: u64) -> Option<Start> {
+        self.inner.start(address).or_else(|| {
+            self.thunk(address)
+                .and_then(|thunk| display_name(&thunk))
+                .map(|_| Start::Function)
+        })
+    }
+
+    fn objc_selector(&self, slot: u64) -> Option<String> {
+        self.inner.objc_selector(slot)
+    }
+
+    fn objc_class_ref(&self, slot: u64) -> Option<String> {
+        self.inner.objc_class_ref(slot)
+    }
+
+    fn argument_reads(&self, address: u64, convention: CallConvention) -> Option<u32> {
+        self.inner.argument_reads(address, convention)
+    }
+
+    fn body_signature(
+        &self,
+        address: u64,
+        profile: &'static SemanticProfile,
+    ) -> Option<std::sync::Arc<super::library_types::BodySignature>> {
+        self.inner.body_signature(address, profile)
+    }
+
+    fn unread_result(
+        &self,
+        address: u64,
+    ) -> Option<std::sync::Arc<super::return_uses::UnreadResult>> {
+        self.inner.unread_result(address)
+    }
+
+    fn string_at(&self, address: u64) -> Option<(String, bool)> {
+        self.inner.string_at(address)
+    }
+
+    fn data_name(&self, address: u64) -> Option<String> {
+        self.inner.data_name(address)
+    }
+
+    fn function_start(&self, address: u64) -> Option<(String, bool)> {
+        self.inner.function_start(address)
+    }
+
+    fn constant_literals(&self) -> Option<&dyn super::literals::LiteralSource> {
+        self.inner.constant_literals()
+    }
+
+    fn address_name(&self, address: u64) -> Option<super::names::AddressName> {
+        self.inner.address_name(address)
+    }
+
+    fn resource_note(&self, query: u64) -> Option<String> {
+        self.inner.resource_note(query)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decompile::calls::NoCallees;
+
+    /// A source with one PE32 thunk at 0x401040 through CloseHandle's slot,
+    /// and an ordinal thunk at 0x401050.
+    struct Thunks;
+
+    impl CalleeSource for Thunks {
+        fn pe32_import_thunk(&self, address: u64) -> Option<Pe32ImportThunk> {
+            match address {
+                0x401040 => Some(Pe32ImportThunk {
+                    slot: 0x402064,
+                    library: "KERNEL32.dll".to_owned(),
+                    name: Some("CloseHandle".to_owned()),
+                    ordinal: None,
+                }),
+                0x401050 => Some(Pe32ImportThunk {
+                    slot: 0x402068,
+                    library: "WS2_32.dll".to_owned(),
+                    name: None,
+                    ordinal: Some(115),
+                }),
+                _ => None,
+            }
+        }
+
+        fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
+            match *callee {
+                Callee::Import {
+                    library: "KERNEL32.dll",
+                    name: Some("CloseHandle"),
+                    ..
+                } => Some(Prototype {
+                    parameters: 1,
+                    variadic: false,
+                    row: 7,
+                }),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn only_row_84_names_a_pe32_thunk_with_its_import_and_prototype() {
+        let row = super::super::profile::pe_i386_import_thunks();
+        assert!(Pe32ImportThunks::for_profile(row, &Thunks).is_some());
+        for earlier in [
+            super::super::profile::i386_abi(),
+            super::super::profile::system_float_values(),
+            super::super::profile::native(),
+        ] {
+            assert!(Pe32ImportThunks::for_profile(earlier, &Thunks).is_none());
+        }
+        let names = Pe32ImportThunks::for_profile(row, &Thunks).unwrap();
+        assert_eq!(names.name(0x401040).as_deref(), Some("CloseHandle"));
+        assert_eq!(names.start(0x401040), Some(Start::Function));
+        assert_eq!(
+            names.prototype(&Callee::Address(0x401040)),
+            Some(Prototype {
+                parameters: 1,
+                variadic: false,
+                row: 7,
+            })
+        );
+        assert_eq!(names.name(0x401050).as_deref(), Some("WS2_32_ordinal_115"));
+        assert_eq!(names.prototype(&Callee::Address(0x401050)), None);
+        // Another address, and a source without thunks, name nothing.
+        assert_eq!(names.name(0x401000), None);
+        assert_eq!(names.start(0x401000), None);
+        let none = Pe32ImportThunks::for_profile(row, &NoCallees).unwrap();
+        assert_eq!(none.name(0x401040), None);
+    }
+}

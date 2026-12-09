@@ -30,7 +30,7 @@ mod kinds;
 mod sparse_tests;
 
 pub(crate) use fh3::Fh3Data;
-pub(crate) use kinds::{KindIndex, OwnerEvidence};
+pub(crate) use kinds::{GsRoutine, KindIndex, OwnerEvidence};
 
 const MAX_RUNTIME_ROWS: usize = 64 * 1024;
 const MAX_SCOPE_ROWS: usize = 256;
@@ -146,6 +146,19 @@ pub(super) fn handler_owner(image: &Image, address: u64, unwind_in_code: bool) -
     kinds::covering_owner(index, address)
 }
 
+/// The routines of the image's stack-cookie language handlers, by address
+/// (`kinds::gs_routines`), read with the current rules. Empty when the
+/// image is not PE x64 or its exception directory is not indexed.
+pub(super) fn gs_routines(image: &Image) -> Vec<(u64, GsRoutine)> {
+    if image.info.format != "pe" || image.info.architecture != "x86_64" {
+        return Vec::new();
+    }
+    kind_index(image, true)
+        .as_ref()
+        .map(kinds::gs_routines)
+        .unwrap_or_default()
+}
+
 /// The by-kind index of the image, with unwind records read only from
 /// read-only data (the rule of every saved plan before sweep v124) or also
 /// from read-only code (`kinds::Reader::unwind_data`). Each has its own
@@ -247,12 +260,18 @@ fn read_index(image: &Image, verified_local_handlers: bool, allow_fh4: bool) -> 
     let mut unwind_rvas = Vec::new();
     let mut runtimes = BTreeMap::new();
     let mut declared_ranges = BTreeMap::new();
-    for (index, row) in runtime.chunks_exact(12).enumerate() {
+    // The Windows loader sorts the exception directory by BeginAddress
+    // when it maps an image, so a table Go's linker wrote out of order is
+    // still what the process runs. Row order in the file carries no per-row
+    // meaning; keep each row's original displacement for its evidence.
+    let mut rows: Vec<(usize, &[u8])> = runtime.chunks_exact(12).enumerate().collect();
+    rows.sort_unstable_by_key(|(_, row)| dword(row, 0));
+    for (index, row) in rows {
         let start = dword(row, 0);
         let end = dword(row, 4);
         let unwind = dword(row, 8);
         if start <= previous_start || start < previous_end || start >= end {
-            return Err("overlapping, unsorted, or empty PE exception owners");
+            return Err("overlapping or empty PE exception owners");
         }
         previous_start = start;
         previous_end = end;

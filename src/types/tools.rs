@@ -15,7 +15,9 @@ use super::{
     store::{self, Resolvers},
 };
 use crate::{
-    annotations::{self, Applied, Edit, WriteOptions, address_key, load, tools::Writer},
+    annotations::{
+        self, AnnotationSet, Applied, Edit, WriteOptions, address_key, load, tools::Writer,
+    },
     decomp_store,
     decompile::tokens::TokenKind,
     lookup::OpenedImage,
@@ -642,6 +644,10 @@ struct Pseudocode {
     entry: u64,
     artifact: String,
     identifiers: BTreeSet<String>,
+    /// Every stored line, for checking what an applied type changes.
+    lines: Vec<crate::decompile::SourceLine>,
+    /// The lines above are every line of the function.
+    whole: bool,
 }
 
 fn pseudocode(
@@ -667,6 +673,7 @@ fn pseudocode(
     };
     let line_count = answer["decompilation"]["line_count"].as_u64().unwrap_or(0) as usize;
     let mut identifiers = BTreeSet::new();
+    let mut lines = Vec::new();
     let mut at = 0;
     while at < line_count.min(MAX_CHECKED_LINES) {
         let page = decomp_store::read_decompilation_page(
@@ -691,11 +698,14 @@ fn pseudocode(
                 }
             }
         }
+        lines.extend(page.lines);
     }
     Ok(Ok(Pseudocode {
         entry,
         artifact: artifact.to_owned(),
         identifiers,
+        whole: at >= line_count,
+        lines,
     }))
 }
 
@@ -716,8 +726,39 @@ fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The pseudocode and single-reply budgets of the calling interface: what
+/// one decompile answer can show.
+#[derive(Debug, Clone, Copy)]
+pub struct Budgets {
+    /// The `max_bytes` its decompile answers use by default.
+    pub decompile_bytes: usize,
+    /// The bytes one reply may hold.
+    pub reply_bytes: usize,
+}
+
+impl Budgets {
+    /// The CLI: its default decompile budget, and one answer is printed
+    /// whole (no reply cap).
+    pub fn cli() -> Self {
+        Self {
+            decompile_bytes: crate::onecall::DEFAULT_DECOMPILE_BYTES,
+            reply_bytes: usize::MAX,
+        }
+    }
+
+    /// The bytes the pseudocode of one answer may use on this interface.
+    pub fn answer_bytes(&self) -> usize {
+        self.decompile_bytes.min(self.reply_bytes)
+    }
+}
+
 /// Apply a signature, a variable type or a global type.
-pub fn apply(session: &Session<'_>, request: &Apply, writer: &Writer) -> Result<Value> {
+pub fn apply(
+    session: &Session<'_>,
+    request: &Apply,
+    writer: &Writer,
+    budgets: Budgets,
+) -> Result<Value> {
     let address = parse_address(&request.address)?;
     let chosen = usize::from(request.signature.is_some())
         + usize::from(request.variable.is_some())
@@ -746,6 +787,14 @@ pub fn apply(session: &Session<'_>, request: &Apply, writer: &Writer) -> Result<
             }))),
         }
     };
+    // What a stored type must be shown by, to tell whether the
+    // pseudocode shows it: the function's entry, artifact and lines, the
+    // stored variable, and whether the lines are the whole function.
+    type VariableCheck = (u64, String, Vec<crate::decompile::SourceLine>, String, bool);
+    let mut variable_check: Option<VariableCheck> = None;
+    let mut global_check: Option<u64> = None;
+    type SignatureCheck = (u64, String, Vec<crate::decompile::SourceLine>, bool);
+    let mut signature_check: Option<SignatureCheck> = None;
     let (kind, key, value, shown) = if let Some(text) = &request.signature {
         let (name, signature) = match c::parse_prototype(text, &target.abi, &resolvers) {
             Ok(parsed) => parsed,
@@ -759,7 +808,10 @@ pub fn apply(session: &Session<'_>, request: &Apply, writer: &Writer) -> Result<
             }
         };
         let entry = match pseudocode(session, address)? {
-            Ok(code) => code.entry,
+            Ok(code) => {
+                signature_check = Some((code.entry, code.artifact.clone(), code.lines, code.whole));
+                code.entry
+            }
             Err(answer) if answer["status"] == "preparing" => return Ok(answer),
             Err(_) => address,
         };
@@ -826,6 +878,15 @@ pub fn apply(session: &Session<'_>, request: &Apply, writer: &Writer) -> Result<
             "size": layout::size_align(&ty, &target.abi, &resolvers).map(|s| s.0),
             "pin": pin,
         });
+        // A declaration is rewritten only when one decompile answer shows
+        // the whole function under this interface's budgets.
+        variable_check = Some((
+            code.entry,
+            code.artifact.clone(),
+            code.lines,
+            variable.clone(),
+            code.whole,
+        ));
         (
             store::VARIABLE,
             store::variable_key(code.entry, &variable),
@@ -861,11 +922,66 @@ pub fn apply(session: &Session<'_>, request: &Apply, writer: &Writer) -> Result<
             "type": c::render(&ty, request.name.as_deref().unwrap_or("")),
             "size": size,
         });
+        global_check = Some(address);
         (store::GLOBAL, address_key(address), value, shown)
     };
     let edits = [Edit::set(kind, key.clone(), value), config_edit(&target)];
     let applied = annotations::apply(session.root, session.binary_id, &edits, &options(writer))?;
     let (status, revision) = applied_status(&applied);
+    // A stored type decompile cannot show is reported partial, not
+    // applied: say what is missing.
+    let mut hidden: Option<(String, String)> = None;
+    if matches!(status, "applied" | "unchanged") {
+        let after = load(session.root, session.binary_id)?;
+        if let Some((entry, artifact, lines, whole)) = signature_check {
+            let (shown_by_types, reason) = signature_shown(
+                &after,
+                session.binary_id,
+                entry,
+                &artifact,
+                &lines,
+                whole,
+                budgets,
+            );
+            if !shown_by_types {
+                hidden = Some((
+                    format!("the signature of the function at {}", onecall::hex(entry)),
+                    reason,
+                ));
+            }
+        } else if let Some((entry, artifact, lines, variable, whole)) = variable_check {
+            let (shown_by_types, reason) = variable_shown(
+                &after,
+                session.binary_id,
+                entry,
+                &artifact,
+                &lines,
+                &variable,
+                whole,
+                budgets,
+            );
+            if !shown_by_types {
+                hidden = Some((
+                    format!(
+                        "the type of {variable} in the function at {}",
+                        onecall::hex(entry)
+                    ),
+                    reason,
+                ));
+            }
+        } else if let Some(address) = global_check {
+            let (shown_by_types, reason) = match global_shown(session, &after, address, budgets) {
+                Ok(shown) => shown,
+                Err(error) => (false, format!("the reference check failed: {error:#}")),
+            };
+            if !shown_by_types {
+                hidden = Some((
+                    format!("the global type at {}", onecall::hex(address)),
+                    reason,
+                ));
+            }
+        }
+    }
     let mut answer = json!({
         "status": status,
         "binary_id": session.binary_id,
@@ -877,12 +993,303 @@ pub fn apply(session: &Session<'_>, request: &Apply, writer: &Writer) -> Result<
     });
     if status == "rejected" || status == "conflict" {
         answer["errors"] = applied_errors(&applied);
+    } else if let Some((subject, reason)) = hidden {
+        answer["status"] = json!("partial");
+        answer["stored"] = json!(true);
+        let stored = if status == "unchanged" {
+            format!("The type is already stored at revision {revision}")
+        } else {
+            format!("The type was stored as revision {revision}")
+        };
+        answer["message"] = json!(format!(
+            "{stored}, but decompile does not show {subject}: {reason}"
+        ));
+        answer["next"] = json!(
+            "The type stays stored: check the field offsets with types, or declare a type whose members match the accesses decompile prints. Decompile with types false for the text without types."
+        );
     } else {
         answer["next"] = json!(
             "decompile now shows the applied type where it matches exactly (types applied, marked with their source); pass types false for the text without types."
         );
     }
     Ok(answer)
+}
+
+/// Whether one decompile answer shows the applied signature: the text must
+/// have the prototype's parameter count, and the read-time layer must not
+/// have withheld it because the body's field accesses do not fit its types.
+#[allow(clippy::too_many_arguments)]
+fn signature_shown(
+    set: &AnnotationSet,
+    binary_id: &str,
+    entry: u64,
+    artifact: &str,
+    lines: &[crate::decompile::SourceLine],
+    all_lines: bool,
+    budgets: Budgets,
+) -> (bool, String) {
+    use crate::types::present;
+    let stored: usize = lines.iter().map(|line| line.text.len() + 1).sum();
+    let whole = all_lines && stored <= budgets.decompile_bytes;
+    let applied = present::apply(set, binary_id, entry, artifact, lines, &[], whole);
+    if let Some(reason) = applied.as_ref().and_then(|applied| {
+        applied.summary["signature"]["withheld"]
+            .as_str()
+            .map(str::to_owned)
+    }) {
+        return (false, reason);
+    }
+    // A parameter's step the read-time layer could not print in the
+    // prototype's pointer type is left in bytes, which C scales: the text
+    // does not show the prototype exactly.
+    if let Some(reason) = applied
+        .as_ref()
+        .and_then(|applied| present::unresolved_step_reason(&applied.summary))
+    {
+        return (
+            false,
+            format!("a step of a parameter could not be scaled: {reason}"),
+        );
+    }
+    // A parameter's use no member of the prototype's type maps is kept
+    // through a cast, or the header shows only the parameters the
+    // prototype and the code both have: exact, but shown only in part.
+    if let Some(reason) = applied
+        .as_ref()
+        .and_then(|applied| present::partial_reason(&applied.summary))
+    {
+        return (false, format!("it is shown only in part: {reason}"));
+    }
+    if !all_lines {
+        return (
+            false,
+            "the function's pseudocode is longer than the line limit this check reads".to_owned(),
+        );
+    }
+    if stored > budgets.decompile_bytes {
+        return (
+            false,
+            format!(
+                "the function's pseudocode is larger than the {}-byte budget of one decompile answer; a decompile with a larger max_bytes can show it",
+                budgets.decompile_bytes
+            ),
+        );
+    }
+    if applied
+        .as_ref()
+        .is_some_and(|applied| applied.summary["signature"]["header_rewritten"] == json!(false))
+    {
+        return (
+            false,
+            "the pseudocode's header does not have the prototype's parameter count".to_owned(),
+        );
+    }
+    (true, String::new())
+}
+
+/// Whether one decompile answer shows the applied variable: the whole
+/// function's text must fit the interface's budgets and the read-time layer
+/// must produce an edit that depends on the applied entry.
+#[allow(clippy::too_many_arguments)]
+fn variable_shown(
+    set: &AnnotationSet,
+    binary_id: &str,
+    entry: u64,
+    artifact: &str,
+    lines: &[crate::decompile::SourceLine],
+    variable: &str,
+    all_lines: bool,
+    budgets: Budgets,
+) -> (bool, String) {
+    use crate::types::present;
+    let stored: usize = lines.iter().map(|line| line.text.len() + 1).sum();
+    let answer_bytes = budgets.answer_bytes();
+    let whole = all_lines && stored <= budgets.decompile_bytes;
+    let mut applied = present::apply(set, binary_id, entry, artifact, lines, &[], whole);
+    let mut budget = None;
+    if !all_lines {
+        budget = Some(format!(
+            "the function's pseudocode is longer than the {MAX_CHECKED_LINES}-line limit this check reads"
+        ));
+    } else if stored > budgets.decompile_bytes {
+        budget = Some(format!(
+            "the function's pseudocode is larger than the {}-byte budget of one decompile answer; a decompile with a larger max_bytes can show it",
+            budgets.decompile_bytes
+        ));
+    } else if whole
+        && applied.as_ref().is_some_and(present::declaration_rewritten)
+        && !applied
+            .as_ref()
+            .is_some_and(|applied| present::fits_answer(applied, lines, answer_bytes))
+    {
+        budget = Some(format!(
+            "the whole rewritten function text does not fit the {answer_bytes}-byte answer budget of this interface; a decompile with a larger max_reply_bytes or max_bytes can show it"
+        ));
+        applied = present::apply(set, binary_id, entry, artifact, lines, &[], false);
+    }
+    let unresolved = applied.as_ref().and_then(|applied| {
+        applied.summary["variables_unresolved"]
+            .as_array()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["variable"].as_str() == Some(variable))
+                    .and_then(|row| row["reason"].as_str())
+                    .map(str::to_owned)
+            })
+    });
+    let used = applied.as_ref().is_some_and(|applied| {
+        applied.summary["variables_used"]
+            .as_array()
+            .is_some_and(|used| used.iter().any(|name| name.as_str() == Some(variable)))
+    });
+    let step_unresolved = applied.as_ref().and_then(|applied| {
+        applied.summary["pointer_steps"]["unresolved"]
+            .as_array()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["variable"].as_str() == Some(variable))
+                    .and_then(|row| row["reason"].as_str())
+                    .map(str::to_owned)
+            })
+    });
+    if let Some(reason) = step_unresolved {
+        return (false, format!("a step of it could not be scaled: {reason}"));
+    }
+    if used
+        && let Some(reason) = applied.as_ref().and_then(|applied| {
+            let kept = applied.summary["fields_unresolved"]["uses"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["variable"] == variable));
+            kept.then(|| present::partial_reason(&applied.summary))
+                .flatten()
+        })
+    {
+        return (false, format!("it is shown only in part: {reason}"));
+    }
+    if used {
+        // A refused plan recorded a reason: trust the refusal even if an
+        // older path also marked a use.
+        if let Some(reason) = unresolved {
+            return (false, reason);
+        }
+        return (true, String::new());
+    }
+    let reason = budget.or(unresolved).unwrap_or_else(|| {
+        "no access of it is one the types layer rewrites. That layer rewrites *(T*)(p + N), p[k] and *p only where the byte offset is a declared member of exactly the access width, and rewrites the declaration of p only when every use of it is such an access (or one whose meaning does not depend on the element size)".to_owned()
+    });
+    (false, reason)
+}
+
+/// Functions decompiled to check a global type at most.
+const MAX_GLOBAL_FUNCTIONS: usize = 4;
+
+/// Whether one decompile answer shows the applied global: a function the
+/// image's reference index says encodes the address must show an access the
+/// types layer rewrites. References the index does not cover leave the
+/// answer partial, saying so.
+fn global_shown(
+    session: &Session<'_>,
+    set: &AnnotationSet,
+    address: u64,
+    budgets: Budgets,
+) -> Result<(bool, String)> {
+    use crate::types::present;
+    let refs = onecall::xrefs(session, &Subject::Address(address), 0, 16)?;
+    let status = refs["status"].as_str().unwrap_or("incomplete");
+    if status != "ready" {
+        return Ok((
+            false,
+            if status == "preparing" {
+                "the reference index is not ready, so no decompiled function is known to show it"
+                    .to_owned()
+            } else {
+                format!(
+                    "the reference index is {status}, so no decompiled function is known to show it"
+                )
+            },
+        ));
+    }
+    let mut entries: Vec<u64> = Vec::new();
+    for row in refs["references"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+    {
+        let Some(text) = row["function"]["address"].as_str() else {
+            continue;
+        };
+        let Ok(entry) = parse_address(text) else {
+            continue;
+        };
+        if !entries.contains(&entry) {
+            entries.push(entry);
+        }
+        if entries.len() >= MAX_GLOBAL_FUNCTIONS {
+            break;
+        }
+    }
+    if entries.is_empty() {
+        return Ok((
+            false,
+            format!(
+                "no statically encoded code reference to {} was found (register-loaded addresses, jump tables and pointer arithmetic are not covered), so no decompiled function is known to show it",
+                onecall::hex(address)
+            ),
+        ));
+    }
+    let key = address_key(address);
+    let mut decompiled = 0usize;
+    let mut over_budget = 0usize;
+    for &entry in &entries {
+        let code = match pseudocode(session, entry)? {
+            Ok(code) => code,
+            Err(_) => continue,
+        };
+        decompiled += 1;
+        let stored: usize = code.lines.iter().map(|line| line.text.len() + 1).sum();
+        if !code.whole || stored > budgets.answer_bytes() {
+            over_budget += 1;
+            continue;
+        }
+        let Some(applied) = present::apply(
+            set,
+            session.binary_id,
+            code.entry,
+            &code.artifact,
+            &code.lines,
+            &[],
+            false,
+        ) else {
+            continue;
+        };
+        if applied.summary["globals_used"]
+            .as_array()
+            .is_some_and(|used| {
+                used.iter()
+                    .any(|shown| shown.as_str() == Some(key.as_str()))
+            })
+        {
+            return Ok((true, String::new()));
+        }
+    }
+    let mut reason = if entries.len() >= MAX_GLOBAL_FUNCTIONS {
+        format!(
+            "the first {MAX_GLOBAL_FUNCTIONS} functions that reference it were checked ({decompiled} decompiled) and none accesses {} in a form the types layer rewrites",
+            onecall::hex(address)
+        )
+    } else {
+        format!(
+            "{decompiled} referencing function(s) were decompiled and none accesses {} in a form the types layer rewrites",
+            onecall::hex(address)
+        )
+    };
+    if over_budget > 0 {
+        reason.push_str(&format!(
+            "; {over_budget} had more text than the {}-byte answer budget, and a decompile with a larger budget may show the access",
+            budgets.answer_bytes()
+        ));
+    }
+    Ok((false, reason))
 }
 
 fn used_types(signature: &Signature) -> Vec<(DefKind, String)> {
@@ -1011,4 +1418,29 @@ pub fn remove(session: &Session<'_>, request: &Remove, writer: &Writer) -> Resul
         answer["errors"] = applied_errors(&applied);
     }
     Ok(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One answer's pseudocode budget is the smaller of the interface's
+    /// decompile budget and its reply budget.
+    #[test]
+    fn an_interface_budget_bounds_one_answer() {
+        assert_eq!(
+            Budgets::cli().answer_bytes(),
+            crate::onecall::DEFAULT_DECOMPILE_BYTES
+        );
+        let mcp = Budgets {
+            decompile_bytes: crate::onecall::MCP_DECOMPILE_BYTES,
+            reply_bytes: 16 * 1024,
+        };
+        assert_eq!(mcp.answer_bytes(), 16 * 1024);
+        let small_reply = Budgets {
+            decompile_bytes: 256 * 1024,
+            reply_bytes: 4 * 1024,
+        };
+        assert_eq!(small_reply.answer_bytes(), 4 * 1024);
+    }
 }

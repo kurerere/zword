@@ -49,10 +49,51 @@ pub struct PropagateInputs<'a> {
     pub var_word_type: &'a dyn Fn(VarIx) -> Option<String>,
     /// Whether a value is passed to an integer parameter of a prototype.
     pub integer_argument: &'a dyn Fn(ValueId) -> bool,
+    /// The use-types layer: the type of the prototype parameters a value
+    /// is passed to, when they agree and it is this many bytes wide.
+    pub argument_type: &'a dyn Fn(ValueId, u8) -> Option<String>,
+    /// The use-types layer is on: a global only read, and read only as
+    /// arguments of one parameter type, is declared with that type.
+    pub uses: bool,
 }
 
 /// The spelling of a string variable, slot or global.
 pub const STRING_TYPE: &str = "const char *";
+
+/// The use-types layer's spelling of a slot or global that holds only
+/// addresses of functions: a pointer to a function as zword's C calls one,
+/// with unspecified parameters and a 64-bit result (`include/zword.h`:
+/// `typedef uint64_t (*code_ptr_t)();`). A function designator converts to
+/// it as it is.
+pub const CODE_POINTER_TYPE: &str = "code_ptr_t";
+
+/// The function designator of a constant the literals or names layer
+/// prints as a function's address taken as a value (`(uint64_t)sub_1400`,
+/// `(uint64_t)DebugBreak`): the name without the integer cast. A data
+/// name's address (`(uint64_t)&name`) and a string are none.
+pub fn function_designator(text: &str, bits: u16) -> Option<&str> {
+    let bare = text.strip_prefix(&format!("(uint{bits}_t)"))?;
+    let mut chars = bare.chars();
+    let first = chars.next()?;
+    ((first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    .then_some(bare)
+}
+
+/// Whether `id` is a constant printed as a function's address taken as a
+/// value (`function_designator`).
+pub fn is_function_constant(
+    calls: &CallTable,
+    function: &super::super::hir::Function,
+    id: ValueId,
+) -> bool {
+    let value = function.value(id);
+    matches!(value.op, Op::Const(_))
+        && value.bits == 64
+        && calls.constants.get(id).is_some_and(|shown| {
+            shown.shape == Shape::Name && function_designator(&shown.text, 64).is_some()
+        })
+}
 
 /// Whether `id` is a constant the literals layer prints as a narrow string
 /// (`(uint64_t)"text"` where it is read as an integer).
@@ -101,7 +142,62 @@ impl Pass<'_> {
         let mut vars = std::mem::take(&mut inferred.vars);
         self.string_vars(calls, inputs, typed, &mut vars);
         self.typed_slots(calls, inputs, &vars, inferred);
+        if inputs.uses {
+            self.signed_globals(inferred);
+        }
         inferred.vars = vars;
+    }
+
+    /// The use-types layer: a 32-bit global whose every load is printed in
+    /// place and read as a signed number, by the rule of the variables
+    /// (signed comparisons and sign extensions, at least one; equalities,
+    /// stores of its width and cuts), is declared `int32_t`: those reads
+    /// take the same 32 bits without an `(int32_t)` cast. No arithmetic
+    /// reads it, so no signed overflow can arise.
+    fn signed_globals(&self, inferred: &mut Inferred) {
+        let function = self.function;
+        for index in 0..inferred.named.len() {
+            let named = inferred.named[index];
+            if named.bits != 32
+                || named.taken
+                || named.split
+                || !matches!(named.place, Place::Global(_))
+                || inferred.named_types.contains_key(&index)
+                || inferred.named_decls.contains_key(&index)
+            {
+                continue;
+            }
+            let mut loads: Vec<ValueId> = Vec::new();
+            let mut other = false;
+            for (id, value) in function.values.iter().enumerate() {
+                let (address, bits, class) = match value.op {
+                    Op::Load { addr, .. } => (addr, value.bits, value.class),
+                    Op::Store { addr, v, .. } => {
+                        (addr, function.value(v).bits, function.value(v).class)
+                    }
+                    _ => continue,
+                };
+                if inferred.named_at.get(&address) != Some(&index) {
+                    continue;
+                }
+                if bits != 32 || class != Class::Int {
+                    other = true;
+                    break;
+                }
+                if matches!(value.op, Op::Load { .. }) {
+                    if self.tree.var(id as ValueId).is_some() {
+                        other = true;
+                        break;
+                    }
+                    loads.push(id as ValueId);
+                }
+            }
+            if other || loads.is_empty() || !self.signed(VarIx::MAX, &loads, 32, true) {
+                continue;
+            }
+            inferred.named_types.insert(index, Decl::Int32.spelling());
+            inferred.named_decls.insert(index, Decl::Int32);
+        }
     }
 
     /// One declaration of the widest width for each frame slot the
@@ -252,7 +348,7 @@ impl Pass<'_> {
             return (int_var(var) && !(inputs.folded)(id)).then_some(false);
         }
         let mut numeric = false;
-        let users = self.printed.get(&id).map_or(&[][..], Vec::as_slice);
+        let users = self.printed.of(id);
         let fine = users.iter().all(|&user| {
             let User::Value(reader) = user else {
                 return false;
@@ -309,7 +405,7 @@ impl Pass<'_> {
         string_var: &dyn Fn(VarIx) -> bool,
     ) -> bool {
         let function = self.function;
-        let users = self.printed.get(&id).map_or(&[][..], Vec::as_slice);
+        let users = self.printed.of(id);
         users.iter().all(|&user| match user {
             User::Argument => !(inputs.integer_argument)(id),
             User::Whole(_) => false,
@@ -457,6 +553,23 @@ impl Pass<'_> {
         string_var: &dyn Fn(VarIx) -> bool,
     ) -> Option<String> {
         let function = self.function;
+        // The use-types layer: code pointers. A slot never loaded, every
+        // store to which gives the address of a function (a constant the
+        // text prints as the function's name) or 0, and at least one a
+        // function, holds only code pointers: the stores give the same 64
+        // bits to a `code_ptr_t`, a function designator without a cast.
+        if inputs.uses
+            && loads.is_empty()
+            && stores.iter().all(|&v| {
+                self.tree.var(v).is_none()
+                    && (is_function_constant(calls, function, v) || self.constant(v) == Some(0))
+            })
+            && stores
+                .iter()
+                .any(|&v| is_function_constant(calls, function, v))
+        {
+            return Some(CODE_POINTER_TYPE.to_owned());
+        }
         // Strings.
         let strings = stores.iter().all(|&v| match self.tree.var(v) {
             Some(var) => string_var(var),
@@ -507,13 +620,23 @@ impl Pass<'_> {
                 None => bare.push(load),
             }
         }
+        // The use-types layer: a slot whose loads printed in place are all
+        // passed to parameters of one type (`LPARAM`, `HWND`) holds values
+        // of that type, the parameter's own bits.
+        if ty.is_none() && inputs.uses && !bare.is_empty() {
+            ty = self.argument_slot_type(inputs, &bare);
+        }
         let ty = ty?;
         // A load printed in place: compared with 0 or passed where no
-        // prototype wants an integer.
+        // prototype wants an integer, or (the use-types layer) to a
+        // parameter of the slot's own type.
+        let own = |load: ValueId| {
+            inputs.uses && (inputs.argument_type)(load, 8).as_deref() == Some(ty.as_str())
+        };
         let fine = bare.iter().all(|&load| {
-            let users = self.printed.get(&load).map_or(&[][..], Vec::as_slice);
+            let users = self.printed.of(load);
             users.iter().all(|&user| match user {
-                User::Argument => !(inputs.integer_argument)(load),
+                User::Argument => !(inputs.integer_argument)(load) || own(load),
                 User::Whole(_) => false,
                 User::Value(reader) => match &function.value(reader).op {
                     Op::Cmp {
@@ -524,11 +647,51 @@ impl Pass<'_> {
                         let other = if *a == load { *b } else { *a };
                         *a != *b && self.constant(other) == Some(0)
                     }
-                    Op::Call(_) => self.passes(reader, load) && !(inputs.integer_argument)(load),
+                    Op::Call(_) => {
+                        self.passes(reader, load) && (!(inputs.integer_argument)(load) || own(load))
+                    }
+                    // The use-types layer: a stack argument's store of a
+                    // value of the slot's type, the same 64 bits.
+                    Op::Store { addr, v, .. } => own(load) && *v == load && *addr != load,
                     _ => false,
                 },
             })
         });
         fine.then_some(ty)
+    }
+
+    /// The use-types layer: the type every load of `loads` (each printed in
+    /// place) is passed as, when each is read only as call arguments (or
+    /// stored whole, as a stack argument is) and the prototypes give every
+    /// such parameter one 64-bit type.
+    fn argument_slot_type(
+        &self,
+        inputs: &PropagateInputs<'_>,
+        loads: &[ValueId],
+    ) -> Option<String> {
+        let function = self.function;
+        let mut ty: Option<String> = None;
+        for &load in loads {
+            let users = self.printed.of(load);
+            let passed = !users.is_empty()
+                && users.iter().all(|&user| match user {
+                    User::Argument => true,
+                    User::Whole(_) => false,
+                    User::Value(reader) => match function.value(reader).op {
+                        Op::Call(_) => self.passes(reader, load),
+                        // A stack argument's store (the call reads the
+                        // slot), or any store of the 64 bits.
+                        Op::Store { addr, v, .. } => v == load && addr != load,
+                        _ => false,
+                    },
+                });
+            let found = (inputs.argument_type)(load, 8);
+            match (passed, found, &ty) {
+                (true, Some(found), Some(known)) if found == *known => {}
+                (true, Some(found), None) => ty = Some(found),
+                _ => return None,
+            }
+        }
+        ty
     }
 }

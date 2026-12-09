@@ -60,98 +60,81 @@ fn executable_loader_profile(format: &str) -> &'static str {
     }
 }
 
-const DIRECT_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v2");
-const X86_TABLE_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v3");
-const AARCH64_TABLE_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v4");
-const MACHO_TABLE_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v5");
-const PE_TABLE_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v6");
-const GO_CALL_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v7");
-const PE_GO_CALL_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v8");
-const PE_IMPORT_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v9");
-const I386_GO_CALL_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v10");
-const THUMB_IT_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v11");
-const ARM32_TRANSFERS_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v12");
-const ARM32_PARALLEL_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v13");
+const DIRECT_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v2");
+const X86_TABLE_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v3");
+const AARCH64_TABLE_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v4");
+const MACHO_TABLE_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v5");
+const PE_TABLE_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v6");
+const GO_CALL_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v7");
+const PE_GO_CALL_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v8");
+const PE_IMPORT_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v9");
+const I386_GO_CALL_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v10");
+const THUMB_IT_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v11");
+const ARM32_TRANSFERS_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v12");
+const ARM32_PARALLEL_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v13");
 /// Sweep profile v46: evidence-based noreturn calls, table guards outside
 /// the entry block, several tables per function, classified boundaries.
-const FUNCTION_BOUNDS_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v14");
-const BOUNDED_DISPATCH_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v15");
-const EXTENDED_DISPATCH_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v16");
-const MACHO_CLEANUP_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v17");
+const FUNCTION_BOUNDS_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v14");
+const BOUNDED_DISPATCH_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v15");
+const EXTENDED_DISPATCH_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v16");
+const MACHO_CLEANUP_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v17");
 
-const MIPS_DELAY_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v18");
+const MIPS_DELAY_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v18");
 
-const MIPS_O32_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v19");
-const PE_EXCEPTION_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v20");
+const MIPS_O32_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v19");
+const PE_EXCEPTION_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v20");
 const VERIFIED_PE_HANDLER_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v21");
+    concat!(identity_version!(), "+reachable-disassembly-v21");
 const PE_DISPATCH_REENTRY_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v22");
+    concat!(identity_version!(), "+reachable-disassembly-v22");
 const PE_REMAPPED_SWITCH_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v23");
-const PE_SWITCH_BOUNDS_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v24");
-const PE_FH4_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v25");
-const GO_PANIC_RECOVERY_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v26");
-const MACHO_TYPED_LSDA_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v27");
+    concat!(identity_version!(), "+reachable-disassembly-v23");
+const PE_SWITCH_BOUNDS_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v24");
+const PE_FH4_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v25");
+const GO_PANIC_RECOVERY_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v26");
+const MACHO_TYPED_LSDA_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v27");
 /// Mach-O arm64 with the detached traversal also seeded by landing pads that
 /// have catch or filter actions (sweep profiles v93 and v94).
-const MACHO_ACTION_PAD_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v32");
+const MACHO_ACTION_PAD_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v32");
 /// Mach-O arm64 graphs include observed writes to preserved registers.
 const MACHO_CALLEE_WRITES_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v43");
-const XBE_KERNEL_IMPORT_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v28");
-const R5900_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v29");
+    concat!(identity_version!(), "+reachable-disassembly-v43");
+const XBE_KERNEL_IMPORT_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v28");
+const R5900_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v29");
 /// Little-endian RISC-V ELF graphs (sweep profile v95).
-const RISCV_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v33");
+const RISCV_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v33");
 /// PowerPC ELF graphs (sweep profile v104).
-const POWER_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v38");
+const POWER_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v38");
 /// MIPS32/MIPS64 ELF graphs (sweep profile v105).
-const MIPS_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v39");
+const MIPS_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v39");
 /// SPARC ELF graphs (sweep profile v107).
-const SPARC_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v40");
+const SPARC_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v40");
 /// AVR ELF graphs (sweep profile v108).
-const AVR_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v41");
+const AVR_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v41");
 /// Xtensa ELF graphs (sweep profile v109).
-const XTENSA_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v42");
+const XTENSA_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v42");
 const MACHO_EARLY_STACK_FAILURE_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v30");
+    concat!(identity_version!(), "+reachable-disassembly-v30");
 /// PE x64 with language handlers identified by kind (sweep profile v92).
-const PE_HANDLER_KIND_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v31");
+const PE_HANDLER_KIND_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v31");
 /// PE x64 with witnessed nonreturning FH4 rethrows (sweep profile v112).
-const PE_FH4_RETHROW_ANALYZER: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v44");
+const PE_FH4_RETHROW_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v44");
 /// PE ARM64 graphs with A64 literal loads and, in an ARM64X image, the
 /// code map's instruction set per range (sweep profile v121). The x64
 /// functions of an ARM64X image are saved as PE x86-64 graphs.
-const PE_AARCH64_ANALYZER: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v49");
+const PE_AARCH64_ANALYZER: &str = concat!(identity_version!(), "+reachable-disassembly-v49");
 /// PE i386 with 32-bit import slots and callee stack evidence (sweep
-/// profile v120, `AnalysisProfile::I386Abi`).
-const PE_I386_ABI_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+reachable-disassembly-i386-abi-v1"
-);
+/// profile v120, `AnalysisProfile::I386Abi`, and one-function commands
+/// under `AnalysisProfile::Current`).
+const PE_I386_ABI_ANALYZER: &str =
+    concat!(identity_version!(), "+reachable-disassembly-i386-abi-v1");
 /// PE x64 under `AnalysisProfile::Current` (sweep profile v124 and
 /// one-function commands): v112's rules, with unwind records also read from
 /// read-only code where no loader write reaches them. Sweeps v112 to v123
 /// arrive as `AnalysisProfile::PrePeUnwindInCode` and keep
 /// `PE_FH4_RETHROW_ANALYZER`.
 const PE_UNWIND_IN_CODE_ANALYZER: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
+    identity_version!(),
     "+reachable-disassembly-pe-unwind-in-code-v1"
 );
 
@@ -161,7 +144,16 @@ fn analyzer_version(
     architecture: &str,
     arm_mode: Option<crate::arm32::ArmMode>,
 ) -> &'static str {
-    if matches!(profile, AnalysisProfile::I386Abi) {
+    // `Current` analyzes a PE i386 function as `I386Abi` does (one-function
+    // commands; `PrePeUnwindInCode` is `Current` outside PE x64);
+    // `PreXbeKernelImports` keeps the v70 graphs and their name.
+    if matches!(profile, AnalysisProfile::I386Abi)
+        || (matches!(
+            profile,
+            AnalysisProfile::Current | AnalysisProfile::PrePeUnwindInCode
+        ) && format == "pe"
+            && architecture == "i386")
+    {
         return PE_I386_ABI_ANALYZER;
     }
     let pe_x64 = format == "pe" && architecture == "x86_64";
@@ -510,7 +502,8 @@ impl ImportRootAnchor {
                             store_root,
                             ObjectKind::ContainerForConfidentialFile,
                             true,
-                        )?;
+                        )
+                        .with_context(|| macos_path_trust::refusal("store root", store_root))?;
                         let resolved = self.resolve(requested, false, true, None)?;
                         after_missing_resolution();
                         match fs::symlink_metadata(store_root) {
@@ -536,17 +529,20 @@ impl ImportRootAnchor {
                     store_root,
                     ObjectKind::ConfidentialDirectory,
                     false,
-                )?;
+                )
+                .with_context(|| macos_path_trust::refusal("store root", store_root))?;
                 let canonical = fs::canonicalize(store_root)
                     .context("resolving the store root to exclude it")?;
                 macos_path_trust::admit_original_path(
                     &canonical,
                     ObjectKind::ConfidentialDirectory,
                     false,
-                )?;
+                )
+                .with_context(|| macos_path_trust::refusal("store root", &canonical))?;
                 let store = import_paths::open_root(&canonical)
                     .context("opening the canonical store root to exclude it")?;
-                macos_path_trust::admit_fd(store.as_raw_fd(), ObjectKind::ConfidentialDirectory)?;
+                macos_path_trust::admit_fd(store.as_raw_fd(), ObjectKind::ConfidentialDirectory)
+                    .with_context(|| macos_path_trust::refusal("store root", &canonical))?;
                 let live =
                     fs::canonicalize(store_root).context("rechecking the original store path")?;
                 ensure!(
@@ -756,14 +752,17 @@ pub fn transient_input_under_root(
 }
 
 /// A pathname for legacy path-based readers that resolves back to the already
-/// admitted file descriptor. Keep this value alive through every reopen. On
-/// Windows, where there is no portable descriptor pathname, it owns a private
-/// bounded copy instead.
+/// admitted file descriptor. Keep this value alive through every reopen.
+/// Linux and Android name the descriptor under /proc/self/fd, macOS under
+/// /dev/fd. Elsewhere it owns a private bounded copy instead: on Windows
+/// there is no descriptor pathname, FreeBSD's /dev/fd holds only 0 to 2
+/// unless fdescfs is mounted, and NetBSD's and OpenBSD's /dev/fd nodes
+/// stop at a fixed count and share the file offset of the descriptor.
 pub struct PinnedInput {
     path: PathBuf,
-    #[cfg(unix)]
+    #[cfg(any(zword_linux, zword_android, target_os = "macos"))]
     _file: File,
-    #[cfg(not(unix))]
+    #[cfg(not(any(zword_linux, zword_android, target_os = "macos")))]
     _captured: TransientInput,
 }
 
@@ -785,18 +784,18 @@ pub fn pin_input_under_root(
 
 pub fn pin_input_from_file(file: File, store_root: &Path, max_bytes: u64) -> Result<PinnedInput> {
     validate_bounded_input(&file, max_bytes)?;
-    #[cfg(unix)]
+    #[cfg(any(zword_linux, zword_android, target_os = "macos"))]
     {
         use std::os::fd::AsRawFd;
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(zword_linux, zword_android))]
         let path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         let path = PathBuf::from(format!("/dev/fd/{}", file.as_raw_fd()));
         let _ = store_root;
         Ok(PinnedInput { path, _file: file })
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(zword_linux, zword_android, target_os = "macos")))]
     {
         let captured = transient_input_from_file(file, store_root, max_bytes)?;
         Ok(PinnedInput {
@@ -1839,6 +1838,47 @@ pub(crate) fn private_directory_builder(recursive: bool) -> fs::DirBuilder {
     builder
 }
 
+/// Create one directory, private to the user from its first moment: 0700
+/// on Unix; on Windows an access list of the user, SYSTEM and
+/// Administrators that inherits nothing from the parent. Fails when the
+/// name exists, like `create_dir`.
+pub(crate) fn create_private_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        crate::windows_path_trust::windows_profile::create_private_directory(path)
+    }
+    #[cfg(not(windows))]
+    {
+        private_directory_builder(false).create(path)
+    }
+}
+
+/// [`create_private_directory`] for a directory that may exist, with its
+/// missing parents. On Windows the parents inherit as usual: only the
+/// directory named is Zword's own.
+pub(crate) fn create_private_directory_all(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if path.is_dir() {
+            return Ok(());
+        }
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            private_directory_builder(true).create(parent)?;
+        }
+        match create_private_directory(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            other => other,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        private_directory_builder(true).create(path)
+    }
+}
+
 /// Options that create a new file of a store, never an existing name and
 /// never through a link in the last component, readable and writable by the
 /// user only on Unix (0600). See [`private_directory_builder`] for Windows.
@@ -1868,7 +1908,8 @@ fn create_private_store_file(path: &Path) -> Result<File> {
 fn mac_private_container(path: &Path) -> Result<File> {
     use crate::macos_path_trust::{self, ObjectKind};
 
-    let directory = macos_path_trust::admit_open_path(path, ObjectKind::ConfidentialDirectory)?;
+    let directory = macos_path_trust::admit_open_path(path, ObjectKind::ConfidentialDirectory)
+        .with_context(|| macos_path_trust::refusal("store directory", path))?;
     ensure!(
         trust::owned_private(&directory.metadata()?, true),
         "store directory is not private to this user"
@@ -1881,7 +1922,8 @@ fn mac_private_created_file(file: &File) -> Result<()> {
     use crate::macos_path_trust::{self, ObjectKind};
     use std::os::fd::AsRawFd;
 
-    macos_path_trust::admit_fd(file.as_raw_fd(), ObjectKind::ConfidentialFile)?;
+    macos_path_trust::admit_fd(file.as_raw_fd(), ObjectKind::ConfidentialFile)
+        .context("new store file failed the macOS path trust check")?;
     ensure!(
         trust::owned_private(&file.metadata()?, true),
         "new store file is not private to this user"
@@ -1906,7 +1948,8 @@ fn mac_remove_created_file(opened: &File, path: &Path) {
 fn mac_private_existing_file(path: &Path) -> Result<File> {
     use crate::macos_path_trust::{self, ObjectKind};
 
-    let file = macos_path_trust::admit_open_path(path, ObjectKind::ConfidentialFile)?;
+    let file = macos_path_trust::admit_open_path(path, ObjectKind::ConfidentialFile)
+        .with_context(|| macos_path_trust::refusal("store file", path))?;
     ensure!(
         trust::owned_private(&file.metadata()?, true),
         "store file is not private to this user"
@@ -3267,10 +3310,7 @@ fn best_function_dir_manifest(
             | AnalysisProfile::PrePeUnwindInCode
             | AnalysisProfile::Current,
         ) => MACHO_CLEANUP_ANALYZER,
-        None => concat!(
-            env!("CARGO_PKG_VERSION"),
-            "+reachable-disassembly-unpinned-v17"
-        ),
+        None => concat!(identity_version!(), "+reachable-disassembly-unpinned-v17"),
     };
     // Readers of legacy or read-only stores can still verify manifests directly.
     let lookup = lock_lookup(dir).ok();
@@ -3883,6 +3923,23 @@ fn pinned_selection(
     graph: &crate::analysis::FunctionGraph,
 ) -> Result<&'static crate::decompile::profile::SemanticProfile> {
     use crate::decompile::profile;
+    // The current dispatcher selects row 83 for this graph (the System V
+    // AMD64 and AAPCS64 floating-point presentation, or an AArch64 row it
+    // supersedes): its full twin is the answer. The caller's layers are
+    // already set, so its replay of them is a no-op. A Mach-O graph with an
+    // ARC or stack-check callee candidate is selected with the image's
+    // callees, as a fresh decompile selects it: without them a call-bearing
+    // Mach-O AArch64 graph reaches row 83 and would lose its ARC or
+    // stack-check row.
+    let current = if profile::has_macho_callee_candidates(graph) {
+        let callees = crate::decompile::callees::for_binary(root, binary_id, None);
+        profile::for_graph_with_callees(profile::current(), graph, callees.as_ref())
+    } else {
+        profile::for_graph(profile::current(), graph)
+    };
+    if profile::base_profile_id(current.id) == profile::SYSTEM_FLOAT_VALUES_PROFILE {
+        return Ok(current);
+    }
     let precise_noreturn = profile::graph_has_terminal_call(&graph);
     let precise = |base| {
         if precise_noreturn {
@@ -4750,7 +4807,10 @@ mod derived {
                 | PE_UNWIND_IN_CODE_ANALYZER
                 | PE_SWITCH_BOUNDS_ANALYZER
                 | PE_REMAPPED_SWITCH_ANALYZER
-                | PE_DISPATCH_REENTRY_ANALYZER => &[
+                | PE_DISPATCH_REENTRY_ANALYZER
+                // `Current` names a PE i386 graph with the i386 ABI analyzer;
+                // a v70 graph of it keeps the function-bounds name.
+                | PE_I386_ABI_ANALYZER => &[
                     AnalysisProfile::PrePeUnwindInCode,
                     AnalysisProfile::I386Abi,
                     AnalysisProfile::PreAarch64CalleeWrites,
@@ -5067,7 +5127,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn import_root_walk_uses_this_architectures_openat_flags() -> Result<()> {
         use crate::strings::fixtures::Scratch;
@@ -7296,6 +7356,106 @@ mod tests {
         read_function_page_artifact(&local, &binary_id, 0x5000, 0, 1, Some(&own.artifact_id))?;
         drop(guard);
         let _ = fs::remove_dir_all(&scratch);
+        Ok(())
+    }
+
+    /// A pinned Mach-O AArch64 graph whose call target is a verified ARC
+    /// import stub selects the ARC row a fresh decompile selects with the
+    /// image's callees, not row 83, which the selection without callees
+    /// reaches for a call-bearing Mach-O graph.
+    #[test]
+    fn a_pinned_macho_graph_with_an_arc_callee_keeps_its_arc_row() -> Result<()> {
+        use crate::analysis::InstructionRecord;
+        use crate::decompile::profile;
+
+        let root = std::env::temp_dir().join(format!(
+            "zword-store-arc-pin-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        ));
+        let binary_id = "c".repeat(64);
+        let record =
+            |address: u64, bytes: &str, text: &str, flow: &str, next: &[u64]| InstructionRecord {
+                address,
+                size: 4,
+                bytes: bytes.to_owned(),
+                text: text.to_owned(),
+                flow: flow.to_owned(),
+                successors: next.to_vec(),
+                thumb_it: None,
+                jump_table: None,
+                go_call: None,
+                pe_import: None,
+                xbe_kernel_import: None,
+            };
+        let graph = FunctionGraph {
+            schema_version: 1,
+            exception_cleanup: None,
+            stage: "reachable_disassembly".to_owned(),
+            format: "macho".to_owned(),
+            architecture: "aarch64".to_owned(),
+            arm_mode: None,
+            entry: 0x1000,
+            limits: Limits {
+                max_instructions: 64,
+                max_blocks: 16,
+            },
+            status: AnalysisStatus::Complete,
+            boundary_confidence: BoundaryConfidence::Verified,
+            instruction_count: 2,
+            blocks: vec![Block {
+                start: 0x1000,
+                instructions: vec![
+                    record(0x1000, "00200094", "bl 0x9000", "call", &[0x1004]),
+                    record(0x1004, "c0035fd6", "ret", "return", &[]),
+                ],
+                successors: Vec::new(),
+            }],
+            call_targets: vec![0x9000],
+            warnings: Vec::new(),
+        };
+        crate::decompile::callees::prime_macho_arc_stub_for_tests(
+            &root,
+            &binary_id,
+            0x9000,
+            "_objc_retain_x2",
+        );
+        let callees = crate::decompile::callees::for_binary(&root, &binary_id, None);
+        let fresh = profile::with_objc_messages_for_graph(
+            profile::for_graph_with_callees(profile::current(), &graph, callees.as_ref()),
+            &graph,
+        );
+        // Without callees the call-bearing Mach-O graph reaches row 83.
+        assert_eq!(
+            profile::base_profile_id(profile::for_graph(profile::current(), &graph).id),
+            profile::SYSTEM_FLOAT_VALUES_PROFILE
+        );
+        assert!(
+            profile::has_objc_arc_register_profile(fresh.id),
+            "{}",
+            fresh.id
+        );
+        let saved = save_function(&root, &binary_id, &graph)?;
+        for complete_base in [false, true] {
+            let pinned = pinned_graph_semantic_profile(
+                &root,
+                &binary_id,
+                0x1000,
+                &saved.artifact_id,
+                complete_base,
+            )?;
+            assert!(
+                profile::has_objc_arc_register_profile(pinned.id),
+                "complete base {complete_base}: {:#x} selected, {:#x} fresh",
+                pinned.id,
+                fresh.id
+            );
+            assert_eq!(
+                profile::base_profile_id(pinned.id),
+                profile::base_profile_id(fresh.id)
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }

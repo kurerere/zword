@@ -29,9 +29,23 @@
 //! frame) is the run the protector stops; the text describes the others.
 //! The native replay of the gate compares exactly those: a run whose
 //! canary changed never completes in the original.
+//!
+//! Darwin keeps the guard in a variable of libSystem, `___stack_chk_guard`,
+//! which code reaches through its `__got` entry: the guard is the 64-bit
+//! load at the address the entry holds, and the frame slot is relative to
+//! `sp` on AArch64. The use-types layer (`PassSet::USE_TYPES`) recognises
+//! that form too, by the entry's binding (`LiteralSource::import_pointer`:
+//! an unauthenticated bind of the slot to `___stack_chk_guard` of
+//! `/usr/lib/libSystem.B.dylib`), under the same assumption and with the
+//! same all-or-nothing rule, except that a read of the reloaded copy in a
+//! block only the failing arm of a folded check reaches is no read: AArch64
+//! keeps the copy in a register up to the call of `__stack_chk_fail`, whose
+//! candidate arguments read it, and that block does not run under the
+//! assumption. Earlier profiles keep the check in the text.
 
 use super::calls::{Frame, entry_stack_offset};
-use super::hir::{Function, Op, Pred, ValueId, VarId};
+use super::hir::{Function, Op, Pred, Terminator, ValueId, VarId};
+use super::literals::LiteralSource;
 use super::origin::Basis;
 use super::simplify;
 use crate::ir::BinaryOp;
@@ -67,12 +81,84 @@ fn rsp(function: &Function) -> Option<VarId> {
     )
 }
 
+/// The stack pointer of a function that reads Darwin's guard: `rsp`, or
+/// AArch64's `sp`.
+pub fn darwin_stack_pointer(function: &Function) -> Option<VarId> {
+    rsp(function).or_else(|| {
+        var_of(
+            function,
+            |variable| matches!(variable, Variable::Register { root } if root == "sp"),
+        )
+    })
+}
+
+/// Where a function finds the stack guard.
+#[derive(Clone, Copy)]
+enum Guard<'a> {
+    /// At `fs_base + 0x28` (x86-64 System V).
+    Fs(VarId),
+    /// At the address a `__got` entry bound to `___stack_chk_guard` holds
+    /// (Darwin, the use-types layer).
+    Darwin(&'a dyn LiteralSource),
+}
+
+impl Guard<'_> {
+    /// Whether `id` is the 64-bit load of the stack guard.
+    fn loads(self, function: &Function, id: ValueId) -> bool {
+        match self {
+            Guard::Fs(fs) => guard_load(function, fs, id),
+            Guard::Darwin(source) => darwin_guard_load(function, source, id),
+        }
+    }
+}
+
+/// The guard source of `function` and its stack pointer: the `fs` form
+/// when the function reads `fs`, else Darwin's when `source` is given.
+fn guard_of<'a>(
+    function: &Function,
+    source: Option<&'a dyn LiteralSource>,
+) -> Option<(Guard<'a>, VarId)> {
+    if let (Some(fs), Some(sp)) = (fs_base(function), rsp(function)) {
+        return Some((Guard::Fs(fs), sp));
+    }
+    Some((Guard::Darwin(source?), darwin_stack_pointer(function)?))
+}
+
 /// Whether `id` is the 64-bit load of the stack guard at `fs_base + 0x28`.
 pub fn is_guard_load(function: &Function, id: ValueId) -> bool {
     let Some(fs) = fs_base(function) else {
         return false;
     };
     guard_load(function, fs, id)
+}
+
+/// Whether `id` is the 64-bit load of Darwin's stack guard: a load at the
+/// address a 64-bit load of a constant slot gives, the slot a `__got` entry
+/// the loader binds to `___stack_chk_guard` of libSystem.
+pub fn darwin_guard_load(function: &Function, source: &dyn LiteralSource, id: ValueId) -> bool {
+    let Some(value) = function.values.get(id as usize) else {
+        return false;
+    };
+    let Op::Load { addr, .. } = value.op else {
+        return false;
+    };
+    let pointer = function.value(addr);
+    let Op::Load { addr: slot, .. } = pointer.op else {
+        return false;
+    };
+    if value.bits != 64 || pointer.bits != 64 {
+        return false;
+    }
+    let Op::Const(slot) = function.value(slot).op else {
+        return false;
+    };
+    u64::try_from(slot.get())
+        .ok()
+        .and_then(|slot| source.import_pointer(slot))
+        .is_some_and(|import| {
+            import.raw == super::literals::DARWIN_STACK_GUARD
+                && import.library.as_deref() == Some(super::darwin_stack_check::LIBSYSTEM)
+        })
 }
 
 fn guard_load(function: &Function, fs: VarId, id: ValueId) -> bool {
@@ -98,14 +184,23 @@ fn guard_load(function: &Function, fs: VarId, id: ValueId) -> bool {
 /// store of the guard there, no other store overlapping the slot, and no
 /// value using an address in it.
 pub fn guard_slots(function: &Function) -> Vec<(ValueId, i64)> {
-    let (Some(fs), Some(sp)) = (fs_base(function), rsp(function)) else {
+    guard_slots_from(function, None)
+}
+
+/// As `guard_slots`; with `source` (the use-types layer) Darwin's guard is
+/// one too.
+pub fn guard_slots_from(
+    function: &Function,
+    source: Option<&dyn LiteralSource>,
+) -> Vec<(ValueId, i64)> {
+    let Some((guard, sp)) = guard_of(function, source) else {
         return Vec::new();
     };
     let mut slots: Vec<(ValueId, i64)> = Vec::new();
     for block in &function.blocks {
         for &id in &block.body {
             if let Op::Store { addr, v, .. } = function.value(id).op
-                && guard_load(function, fs, v)
+                && guard.loads(function, v)
                 && let Some(offset) = entry_stack_offset(function, addr, sp)
             {
                 slots.push((id, offset));
@@ -139,10 +234,24 @@ pub fn guard_slots(function: &Function) -> Vec<(ValueId, i64)> {
 /// Fold the canary checks of the function under the assumption that the
 /// canary is intact. Returns whether anything changed.
 pub fn run(function: &mut Function) -> bool {
-    let (Some(fs), Some(sp)) = (fs_base(function), rsp(function)) else {
+    run_from(function, None)
+}
+
+/// The use-types layer: fold the checks of Darwin's canary only, where the
+/// function's guard is not the one at `fs:0x28` (see `run_from`).
+pub fn run_darwin(function: &mut Function, source: &dyn LiteralSource) -> bool {
+    // A function that reads `fs` on x86-64 has the other guard, which
+    // `run` folds where it always has.
+    !(fs_base(function).is_some() && rsp(function).is_some()) && run_from(function, Some(source))
+}
+
+/// As `run`; with `source` (the use-types layer) the checks of Darwin's
+/// guard are folded too.
+pub fn run_from(function: &mut Function, source: Option<&dyn LiteralSource>) -> bool {
+    let Some((guard, sp)) = guard_of(function, source) else {
         return false;
     };
-    let slots = guard_slots(function);
+    let slots = guard_slots_from(function, source);
     if slots.is_empty() {
         return false;
     }
@@ -193,7 +302,7 @@ pub fn run(function: &mut Function) -> bool {
     }
     let reload = |id: ValueId| reloads.get(id as usize).copied().unwrap_or(false);
     let pair = |a: ValueId, b: ValueId| {
-        (reload(a) && guard_load(function, fs, b)) || (reload(b) && guard_load(function, fs, a))
+        (reload(a) && guard.loads(function, b)) || (reload(b) && guard.loads(function, a))
     };
     let mut folded: Vec<(ValueId, u128)> = Vec::new();
     for block in &function.blocks {
@@ -225,7 +334,18 @@ pub fn run(function: &mut Function) -> bool {
         is_folded_value[id as usize] = true;
     }
     let is_folded = |id: ValueId| is_folded_value[id as usize];
-    for block in &function.blocks {
+    // Darwin's form: a reader in a block that only the failing arm of a
+    // folded check reaches is no reader, since the block does not run
+    // under the assumption (AArch64 keeps the reload in a register up to
+    // the call of `__stack_chk_fail`, whose candidate arguments read it).
+    let runs = match guard {
+        Guard::Fs(_) => vec![true; function.blocks.len()],
+        Guard::Darwin(_) => blocks_that_run(function, &folded),
+    };
+    for (index, block) in function.blocks.iter().enumerate() {
+        if !runs[index] {
+            continue;
+        }
         for &id in block.phis.iter().chain(&block.body) {
             if is_folded(id) {
                 continue;
@@ -255,6 +375,30 @@ pub fn run(function: &mut Function) -> bool {
     }
     function.recount();
     true
+}
+
+/// The blocks some path from the entry reaches when each branch on a
+/// folded check (`folded`: the comparison and its constant) takes the arm
+/// its constant selects, as constant propagation will make it.
+fn blocks_that_run(function: &Function, folded: &[(ValueId, u128)]) -> Vec<bool> {
+    let mut runs = vec![false; function.blocks.len()];
+    let mut pending = vec![0_usize];
+    while let Some(index) = pending.pop() {
+        let Some(block) = function.blocks.get(index) else {
+            continue;
+        };
+        if std::mem::replace(&mut runs[index], true) {
+            continue;
+        }
+        if let Terminator::Branch { cond, then_, else_ } = &block.term
+            && let Some(&(_, constant)) = folded.iter().find(|(id, _)| id == cond)
+        {
+            pending.push(if constant == 1 { *then_ } else { *else_ } as usize);
+            continue;
+        }
+        pending.extend(block.succs.iter().map(|&next| next as usize));
+    }
+    runs
 }
 
 /// Whether `root` dominates each block, following the immediate dominators
@@ -296,18 +440,21 @@ fn dominated_by(function: &Function, root: usize) -> Vec<bool> {
 const MAX_STATUS_ROUNDS: usize = 4;
 
 /// `run` and the removal of dead floating-point status updates, then
-/// simplification again when either changed something.
+/// simplification again when either changed something. `pending` asks for
+/// the simplification anyway: the caller made constants nothing has
+/// propagated yet (`run_darwin`, `sccp::fold_read_only`).
 pub fn run_and_simplify(
     function: &mut Function,
     options: &simplify::Options,
     mut stats: simplify::Stats,
+    pending: bool,
 ) -> simplify::Stats {
     if stats.limit.is_some() {
         return stats;
     }
     let canary = run(function);
     let mut status = super::condense_status::run(function) | super::condense_demand::run(function);
-    if !(canary || status) {
+    if !(canary || status || pending) {
         return stats;
     }
     // Dropping a dead status update can leave the update before it dead

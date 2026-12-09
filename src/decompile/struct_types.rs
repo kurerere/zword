@@ -63,6 +63,11 @@ pub struct StructDef {
     pub fields: Vec<StructField>,
     /// Loads and stores printed as fields.
     pub accesses: usize,
+    /// The bytes of a frame object declared with the structure (the
+    /// use-types layer, `inferred_types/frame.rs`): the definition is
+    /// padded to exactly that size. 0 for a structure only pointed to,
+    /// whose size nothing states.
+    pub size: u64,
 }
 
 /// A field: an integer of `bits` at `offset` bytes, or a pointer to the
@@ -88,12 +93,36 @@ fn size_literal(bytes: u64) -> String {
     }
 }
 
+/// The bytes C aligns an integer field of `bits` to.
+fn alignment(bits: u16) -> u64 {
+    u64::from(bits / 8).max(1)
+}
+
 impl StructDef {
+    /// Whether C's own layout does not put every field at its offset and
+    /// end the structure at its size: a field is not at a multiple of its
+    /// width (an `os_log` argument buffer), or the size of a frame object
+    /// is no multiple of its widest field. Every field is then declared
+    /// `__attribute__((packed))`, which gives each an alignment of one
+    /// byte, so the fields and the padding arrays follow each other with
+    /// no gaps and the structure ends at its last byte.
+    pub fn packed(&self) -> bool {
+        self.fields.iter().any(|field| {
+            let align = alignment(field.bits);
+            field.offset % align != 0 || self.size % align != 0
+        })
+    }
+
     /// The definition, one line each: `struct s_1 {`, the padding and the
     /// fields, `};`. `all` names the structures pointer fields point to.
     pub fn definition(&self, all: &[StructDef]) -> Vec<String> {
         let mut lines = vec![format!("struct {} {{", self.name)];
         let mut at = 0u64;
+        let packed = if self.packed() {
+            " __attribute__((packed))"
+        } else {
+            ""
+        };
         for field in &self.fields {
             if field.offset > at {
                 lines.push(format!(
@@ -102,8 +131,20 @@ impl StructDef {
                     size_literal(field.offset - at)
                 ));
             }
-            lines.push(format!("    {}{};", field_type(field, all), field.name()));
+            let attribute = if field.bits > 8 { packed } else { "" };
+            lines.push(format!(
+                "    {}{}{attribute};",
+                field_type(field, all),
+                field.name()
+            ));
             at = field.offset + u64::from(field.bits / 8);
+        }
+        if self.size > at {
+            lines.push(format!(
+                "    uint8_t pad_{:x}[{}];",
+                at,
+                size_literal(self.size - at)
+            ));
         }
         lines.push("};".to_owned());
         lines
@@ -171,17 +212,13 @@ impl Pass<'_> {
         if depth > 8 || self.tree.var(phi).is_some() {
             return false;
         }
-        self.printed
-            .get(&phi)
-            .map_or(&[][..], Vec::as_slice)
-            .iter()
-            .all(|&user| match user {
-                User::Value(next) => {
-                    matches!(self.function.value(next).op, Op::Phi { .. })
-                        && self.unprinted_join(next, depth + 1)
-                }
-                _ => false,
-            })
+        self.printed.of(phi).iter().all(|&user| match user {
+            User::Value(next) => {
+                matches!(self.function.value(next).op, Op::Phi { .. })
+                    && self.unprinted_join(next, depth + 1)
+            }
+            _ => false,
+        })
     }
 
     /// The width of an integer load or store of 8 to 64 bits at `address`
@@ -202,7 +239,7 @@ impl Pass<'_> {
         owner: Owner,
         values: &[ValueId],
         index: usize,
-        node_of: &HashMap<ValueId, usize>,
+        node_of: &super::IdMap<ValueId, usize>,
         links: &mut Vec<(usize, usize)>,
     ) -> Evidence {
         let function = self.function;
@@ -238,7 +275,7 @@ impl Pass<'_> {
                 }
             }
             // Reads.
-            for &user in self.printed.get(&member).map_or(&[][..], Vec::as_slice) {
+            for &user in self.printed.of(member) {
                 let reader = match user {
                     User::Argument => continue,
                     User::Whole(_) => {
@@ -291,7 +328,7 @@ impl Pass<'_> {
                         }
                         // Every reader of the step is the address of an
                         // access: a field.
-                        let readers = self.printed.get(&reader).map_or(&[][..], Vec::as_slice);
+                        let readers = self.printed.of(reader);
                         if readers.is_empty() {
                             ev.refuse("a step nothing reads");
                         }
@@ -364,10 +401,11 @@ impl Pass<'_> {
         &self,
         nodes: &[(Owner, Vec<ValueId>)],
         entry: u64,
+        joins: &super::globals::GlobalJoins,
         inferred: &mut Inferred,
     ) -> Vec<(Owner, usize)> {
         let function = self.function;
-        let mut node_of: HashMap<ValueId, usize> = HashMap::new();
+        let mut node_of: super::IdMap<ValueId, usize> = Default::default();
         for (index, (_, values)) in nodes.iter().enumerate() {
             for &value in values {
                 node_of.insert(value, index);
@@ -382,6 +420,8 @@ impl Pass<'_> {
             })
             .collect();
         let mut parent: Vec<usize> = (0..nodes.len()).collect();
+        // The use-types layer: candidates a global joins (a list's tail).
+        links.extend_from_slice(&joins.links);
         for &(a, b) in &links {
             let (x, y) = (find(&mut parent, a), find(&mut parent, b));
             if x != y {
@@ -390,7 +430,7 @@ impl Pass<'_> {
         }
         // Groups in the order of their first node.
         let mut roots: Vec<usize> = Vec::new();
-        let mut groups: HashMap<usize, Evidence> = HashMap::new();
+        let mut groups: super::IdMap<usize, Evidence> = Default::default();
         for (index, ev) in evidence.into_iter().enumerate() {
             let root = find(&mut parent, index);
             if !roots.contains(&root) {
@@ -400,7 +440,9 @@ impl Pass<'_> {
             group.accesses.extend(ev.accesses);
             group.loads.extend(ev.loads);
             group.stores.extend(ev.stores);
-            group.costs += ev.costs;
+            group.costs += ev
+                .costs
+                .saturating_sub(joins.credits.get(index).copied().unwrap_or(0));
             group.refused = group.refused.or(ev.refused);
         }
         let names = |parent: &[usize], root: usize| -> Vec<String> {
@@ -438,7 +480,7 @@ impl Pass<'_> {
                 }
             }
         }
-        let candidate_of: HashMap<usize, usize> = candidates
+        let candidate_of: super::IdMap<usize, usize> = candidates
             .iter()
             .enumerate()
             .map(|(index, candidate)| (candidate.root, index))
@@ -448,7 +490,7 @@ impl Pass<'_> {
             candidate_of.get(&find(parent, node)).copied()
         };
         // The candidate and offset of every field address.
-        let mut field_of: HashMap<ValueId, (usize, i64)> = HashMap::new();
+        let mut field_of: super::IdMap<ValueId, (usize, i64)> = Default::default();
         for (index, candidate) in candidates.iter().enumerate() {
             for access in &candidate.evidence.accesses {
                 field_of.insert(access.address, (index, access.offset));
@@ -569,6 +611,7 @@ impl Pass<'_> {
                 name: format!("s_{entry:x}_{}", structure + 1),
                 fields,
                 accesses: candidate.evidence.accesses.len(),
+                size: 0,
             });
             for access in &candidate.evidence.accesses {
                 inferred.fields.insert(
@@ -656,6 +699,7 @@ mod tests {
                 },
             ],
             accesses: 3,
+            size: 0,
         };
         let all = [node.clone()];
         assert_eq!(

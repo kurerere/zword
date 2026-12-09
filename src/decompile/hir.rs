@@ -1043,6 +1043,15 @@ impl Function {
         }
     }
 
+    /// Whether [`Self::var_name`] of `var` is `name`, without building the
+    /// name of a register.
+    pub fn var_is(&self, var: VarId, name: &str) -> bool {
+        match self.vars.get(usize::from(var)).map(|var| &var.variable) {
+            Some(Variable::Register { root }) => root == name,
+            _ => self.var_name(var) == name,
+        }
+    }
+
     pub fn has_issue(&self, kind: IssueKind) -> bool {
         self.issues.iter().any(|issue| issue.kind == kind)
     }

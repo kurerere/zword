@@ -859,7 +859,10 @@ mod native {
                 // The default MXCSR: round to nearest, exceptions masked.
                 "mxcsr" => 0x1f80,
                 "mxcsr_status" => 0,
-                root => match super::super::xmm_results::argument_register(root) {
+                root => match super::super::xmm_results::argument_register(
+                    super::super::xmm_results::FloatConvention::MicrosoftX64,
+                    root,
+                ) {
                     Some(index) => self.input.xmm[usize::from(index)],
                     None => panic!("the case reads {root} at entry"),
                 },
@@ -1130,8 +1133,10 @@ mod native {
                 let ArgPlace::Register(var) = arg.place else {
                     return None;
                 };
-                let register =
-                    super::super::xmm_results::argument_register(&function.var_name(var))?;
+                let register = super::super::xmm_results::argument_register(
+                    super::super::xmm_results::FloatConvention::MicrosoftX64,
+                    &function.var_name(var),
+                )?;
                 // The argument of a position is in that position's register.
                 assert_eq!(usize::from(register), position, "{}", run.text());
                 Some((position, arg.float?, arg.value))
@@ -1248,4 +1253,31 @@ mod native {
             &[(0, FloatLane::Double), (1, FloatLane::Double)],
         );
     }
+}
+
+#[test]
+fn a_float_parameter_and_a_stack_parameter_keep_their_positions() {
+    // addsd xmm0, xmm0; movsd [rsp+0x30], xmm0; mov eax, [rsp+0x28]; ret:
+    // XMM0 is the first floating-point parameter (its sum is stored, so the
+    // read is live) and [rsp+0x28] the first stack parameter under Microsoft
+    // x64. The integer registers of the positions already listed (position
+    // 0, whose floating-point register is listed) are not added again, so
+    // the stack parameters follow R8's position.
+    let run = run(&block(&[
+        &[0xf2, 0x0f, 0x58, 0xc0],
+        &[0xf2, 0x0f, 0x11, 0x44, 0x24, 0x30],
+        &[0x8b, 0x44, 0x24, 0x28],
+        RET,
+    ]));
+    let params: Vec<String> = run
+        .output
+        .emitted
+        .as_ref()
+        .expect("the emitter ran")
+        .summary
+        .params
+        .iter()
+        .map(|param| param.name.clone())
+        .collect();
+    assert_eq!(params, ["xmm0", "rdx", "r8", "r9", "stack_28"]);
 }

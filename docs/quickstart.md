@@ -13,7 +13,7 @@ For public releases, the signed build attestation also binds the archive to the 
 ### Windows PowerShell
 
 ```powershell
-$archive = 'zword-v0.1.0-x86_64-pc-windows-msvc.zip'
+$archive = 'zword-v0.2.0-x86_64-pc-windows-msvc.zip'
 $checksums = 'SHA256SUMS' # For a GitHub Actions artifact, use "$archive.sha256".
 $expected = @(Get-Content -LiteralPath $checksums -ErrorAction Stop | ForEach-Object {
     $digest, $file = $_ -split '  ', 2
@@ -36,7 +36,7 @@ Set-Location -LiteralPath $root -ErrorAction Stop
 ### Linux or macOS shell
 
 ```sh
-archive='zword-v0.1.0-x86_64-unknown-linux-gnu.tar.gz'
+archive='zword-v0.2.0-x86_64-unknown-linux-gnu.tar.gz'
 checksums='SHA256SUMS' # For a GitHub Actions artifact, use "$archive.sha256".
 expected=$(awk -v name="$archive" '$2 == name { print tolower($1) }' "$checksums") || exit 1
 if command -v sha256sum >/dev/null 2>&1; then

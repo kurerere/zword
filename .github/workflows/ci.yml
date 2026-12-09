@@ -138,6 +138,62 @@ jobs:
       # `+` overrides rust-toolchain.toml, which names the release compiler.
       - run: cargo +${{ steps.msrv.outputs.version }} check --all-targets --locked
 
+  other-unix:
+    # Android reports target_os = "android", not "linux", and the BSDs take
+    # the generic Unix paths, so code gated on Linux or macOS alone compiles
+    # differently there (issue #6). A type check needs no target linker or
+    # C compiler. Warnings fail: on these targets they mean a gate is wrong.
+    # The generic-unix job below runs the portable paths these targets take.
+    name: check (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-linux-android, x86_64-unknown-freebsd, x86_64-unknown-netbsd]
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: check-${{ matrix.target }}
+      - run: cargo check --all-targets --locked --target ${{ matrix.target }}
+
+  generic-unix:
+    # The other-unix job only type-checks; this one runs. With
+    # --cfg zword_generic_unix (see build.rs) a Linux build takes the
+    # portable POSIX code paths of the BSDs and other Unix systems instead
+    # of the Linux ones (no prctl, /proc, cgroups, O_PATH or descriptor
+    # links), so the suite exercises them at run time. Tests that need a
+    # Linux-only feature are compiled out or ignored with a reason there.
+    name: test (generic Unix paths on Linux)
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "--cfg zword_generic_unix -D warnings"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.13'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: test-generic-unix
+          cache-on-failure: "true"
+      - run: cargo build --release --locked --all-targets -j 1
+      - run: cargo test --release --locked --no-fail-fast -j 1
+      - run: cargo test --locked --test worker_isolation -j 1
+
   test:
     name: test (${{ matrix.os }})
     strategy:
@@ -156,6 +212,11 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.13'
+      # The release gates' own tests: the archive verifier's boundary checks
+      # (with the Windows probe scripts on the Windows runner) and the ARM64e
+      # guarded-store check.
+      - name: Release verifier unit tests
+        run: python -m unittest scripts/test_release_boundary_smoke.py scripts/test_arm64e_call_coverage.py scripts/test_release_guides.py
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: test-release

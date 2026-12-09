@@ -217,6 +217,11 @@ pub fn export_command(session: &Session<'_>, args: &ExportArgs) -> Result<Value>
     let (mut reply, text) = render(session, format, &class)?;
     match &args.out {
         Some(path) => {
+            // A script a person runs in another tool: not into a directory
+            // where another user can put a different file under its name.
+            #[cfg(target_os = "macos")]
+            let _directory =
+                crate::macos_path_trust::admit_output_parent(path, "interop export directory")?;
             fs::write(path, text.as_bytes())
                 .with_context(|| format!("writing {}", path.display()))?;
             reply["path"] = json!(path);

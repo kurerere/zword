@@ -34,7 +34,7 @@ use crate::ir::{BinaryOp, CallConvention, lift_function_for_schema};
 use crate::ssa::Variable;
 
 use super::calls::argument_registers;
-use super::hir::{ArgLoc, Function, Op, Target, Terminator, ValueId};
+use super::hir::{ArgLoc, Function, IssueKind, Op, Target, Terminator, ValueId};
 use super::library_types::{BodyReturn, BodySignature};
 use super::profile::ProfileId;
 use super::return_uses::{CallerIndex, UnreadResult};
@@ -338,9 +338,10 @@ const SIGNATURE_LIMITS: Limits = Limits {
 /// The signature the text of the function at `entry` gives itself when it
 /// is decompiled on its own under `profile` (the callee-types layer, see
 /// `library_types::BodySignature`). Only a whole graph whose text is
-/// complete answers: a text with a part left out may type what it shows
-/// otherwise than the whole function would. `None` when there is no
-/// answer or it says nothing.
+/// complete answers (or, from row 83, partial only because a floating-point
+/// value is not shown; see [`signature_of_output`]): a text with a part
+/// left out may type what it shows otherwise than the whole function
+/// would. `None` when there is no answer or it says nothing.
 pub fn body_signature(
     image: &Image,
     entry: u64,
@@ -368,7 +369,8 @@ pub fn body_signature(
     signature_of_output(&output, entry, &format, &architecture)
 }
 
-/// What the complete text `output` of the function at `entry` says of its
+/// What the complete text `output` of the function at `entry` (or, from row
+/// 83, one partial only for a floating-point value not shown) says of its
 /// own signature (see [`body_signature`]).
 pub(crate) fn signature_of_output(
     output: &super::pipeline::Output,
@@ -376,9 +378,33 @@ pub(crate) fn signature_of_output(
     format: &str,
     architecture: &str,
 ) -> Option<BodySignature> {
-    if output.decompilation.status != crate::decompile::DecompilationStatus::Complete {
+    // From row 83 a text that is partial only because a floating-point
+    // value is not shown (`xmm_results`) still answers for its integer
+    // parameters: that reason names an XMM0/V0 value the text leaves out at
+    // a call or a return, and says nothing of what the body does with its
+    // integer argument registers. Its result is not answered when the value
+    // left out may be the result.
+    let float_reason = |unknown: &crate::decompile::Unknown, kind| {
+        unknown.reason == super::listing::issue_reason(kind)
+    };
+    let float_only = output.decompilation.status == crate::decompile::DecompilationStatus::Partial
+        && super::profile::base_profile_id(output.profile.id)
+            >= super::profile::SYSTEM_FLOAT_VALUES_PROFILE
+        && output.decompilation.omitted_unknowns == 0
+        && output.decompilation.unknowns.iter().all(|unknown| {
+            float_reason(unknown, IssueKind::FloatReturnNotRendered)
+                || float_reason(unknown, IssueKind::FloatCallArgumentNotRendered)
+        });
+    if output.decompilation.status != crate::decompile::DecompilationStatus::Complete && !float_only
+    {
         return None;
     }
+    let float_result = float_only
+        && output
+            .decompilation
+            .unknowns
+            .iter()
+            .any(|unknown| float_reason(unknown, IssueKind::FloatReturnNotRendered));
     let emitted = output.emitted.as_ref()?;
     let typing = emitted.types.as_ref()?;
     let function = output.ssa.hir()?;
@@ -392,6 +418,7 @@ pub(crate) fn signature_of_output(
             .and_then(|types| types.returns.as_ref())
             .is_some_and(|returns| returns.ty == "void");
     let returns = match typed {
+        _ if float_result => BodyReturn::Unknown,
         Some(ty) if !void => BodyReturn::Typed(ty),
         None if void => BodyReturn::Void,
         _ => BodyReturn::Unknown,

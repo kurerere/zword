@@ -37,6 +37,7 @@ use super::hir::{
     Fate, Flag, Function, Insn, IntrinsicDef, IntrinsicId, Issue, IssueKind, MAX_ISSUES, Op, Pred,
     RetLoc, Status, Symbol, Target, Terminator, ValueId, ValueOp, Var, VarId, X86Cc,
 };
+use super::id_hash::IdMap;
 use super::limits::{
     Budget, LimitHit, MAX_BLOCKS, MAX_EFFECTS, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES,
     MAX_INSTRUCTIONS, MAX_VALUES, MAX_VARIABLES, Stage, WORK_BUDGET,
@@ -3854,7 +3855,7 @@ struct Builder<'a> {
     // Renaming state.
     function: Function,
     block_phis: Vec<Vec<(VarId, ValueId)>>,
-    phi_inputs: HashMap<ValueId, Vec<(BlockId, Reach)>>,
+    phi_inputs: IdMap<ValueId, Vec<(BlockId, Reach)>>,
     stacks: Vec<Vec<Reach>>,
     live_in_values: Vec<Option<ValueId>>,
     symbols: HashMap<String, Symbol>,
@@ -3869,6 +3870,7 @@ struct Builder<'a> {
     body: Vec<ValueId>,
     pending: Vec<(VarId, Reach)>,
     /// Unknown values created so far, by cause and variable.
+    // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
     unknown_values: HashMap<(InsnIx, VarId), ValueId>,
     /// Staged stores of the current instruction: address and value.
     deferred: Vec<(ValueId, ValueId)>,
@@ -3928,7 +3930,7 @@ impl<'a> Builder<'a> {
                 fragment_exits: Vec::new(),
             },
             block_phis: vec![Vec::new(); blocks],
-            phi_inputs: HashMap::new(),
+            phi_inputs: Default::default(),
             stacks: Vec::new(),
             live_in_values: Vec::new(),
             symbols: HashMap::new(),
@@ -3941,7 +3943,7 @@ impl<'a> Builder<'a> {
             origin: EMPTY_ORIGIN,
             body: Vec::new(),
             pending: Vec::new(),
-            unknown_values: HashMap::new(),
+            unknown_values: Default::default(),
             deferred: Vec::new(),
             pushed: Vec::new(),
             last_call: None,
@@ -4342,10 +4344,25 @@ impl<'a> Builder<'a> {
                 if let Some(var) = integer {
                     result.push((RetLoc::Integer(var), var));
                 }
+                // V0 at an AArch64 return that a floating-point value
+                // reaches unshown (`FloatSites`), under the AAPCS64
+                // convention. Every other return keeps the register live
+                // as the state an exit observes, without showing it.
                 if kind == ReturnKind::Register
                     && let Some(var) = lookup("v0")
                 {
-                    result.push((RetLoc::Vector(var), var));
+                    let hidden = self
+                        .instructions(block)
+                        .last()
+                        .is_some_and(|last| self.float_sites.returns.contains(&last.address));
+                    let loc = if hidden {
+                        RetLoc::Vector(var)
+                    } else {
+                        RetLoc::Live(var)
+                    };
+                    if !result.iter().any(|(_, seen)| *seen == var) {
+                        result.push((loc, var));
+                    }
                 }
                 // XMM0 at a return it reaches with a value nothing else
                 // shows (`FloatSites`).
@@ -4565,6 +4582,7 @@ impl<'a> Builder<'a> {
         unknowns: Unknowns,
         keeps_writes: bool,
         objc_arc_call: Option<ObjcArcRegister>,
+        keeps_unwritten: bool,
     ) -> Result<(), Stop> {
         let pending = std::mem::take(&mut self.pending);
         let plan_bounded = self.plans[self.current as usize].bounded.clone();
@@ -4730,7 +4748,7 @@ impl<'a> Builder<'a> {
                 );
             }
         }
-        if keeps_writes {
+        if keeps_writes && !keeps_unwritten {
             self.publish_writes(pending);
         }
         Ok(())
@@ -4899,7 +4917,21 @@ impl<'a> Builder<'a> {
                 let writes = std::mem::take(&mut self.pending);
                 self.publish_writes(writes);
             }
-            self.commit(block, unknowns, keeps_writes, objc_arc_call)?;
+            // A call whose contract hands back the convention's own result
+            // register is not a call of the convention (the Microsoft x64
+            // stack probe, `super::pe_stack_probe`): every register it
+            // keeps is left as it was, not written with its own value, so
+            // a later call does not find it set.
+            let keeps_unwritten = unknowns == Unknowns::Call(CallConvention::MicrosoftX64)
+                && crate::callee_effects::kept_call(&instruction.effects).is_some()
+                && crate::callee_effects::kept_registers(&instruction.effects).contains(&"rax");
+            self.commit(
+                block,
+                unknowns,
+                keeps_writes,
+                objc_arc_call,
+                keeps_unwritten,
+            )?;
         }
         // The terminator belongs to the last instruction, or to the block
         // start when the block is empty.
@@ -5076,7 +5108,7 @@ impl<'a> Builder<'a> {
 
     /// Whether a phi input is an unknown: uncreated, created, or a phi
     /// already found to merge only unknowns.
-    fn input_is_unknown(&self, reach: Reach, merged: &HashMap<ValueId, bool>) -> bool {
+    fn input_is_unknown(&self, reach: Reach, merged: &IdMap<ValueId, bool>) -> bool {
         match reach {
             Reach::Lazy { .. } | Reach::Dropped(_) => true,
             Reach::Value(id) => match &self.function.values[id as usize].op {
@@ -5099,7 +5131,7 @@ impl<'a> Builder<'a> {
             .collect();
         // Greatest fixed point: assume every phi merges only unknowns and
         // withdraw the assumption wherever another value flows in.
-        let mut merged: HashMap<ValueId, bool> = phis.iter().map(|&phi| (phi, true)).collect();
+        let mut merged: IdMap<ValueId, bool> = phis.iter().map(|&phi| (phi, true)).collect();
         loop {
             let mut changed = false;
             for &phi in &phis {
@@ -5289,7 +5321,7 @@ impl<'a> Builder<'a> {
         }
         if let Some(bindings) = &mut self.bindings {
             // What a binding to a removed unknown turns into.
-            let mut removed: HashMap<ValueId, Reach> = HashMap::new();
+            let mut removed: IdMap<ValueId, Reach> = IdMap::default();
             for (id, value) in self.function.values.iter().enumerate() {
                 let Op::Unknown { var, cause } = value.op else {
                     continue;
@@ -5495,6 +5527,17 @@ pub fn integer_return_register(convention: CallConvention) -> Option<&'static st
         | CallConvention::GoMorestackArm64 => None,
         CallConvention::I386(_) => Some("eax"),
     }
+}
+
+/// Pairs of identifiers are paired by the analysed binary, so a map keyed
+/// by them keeps the randomly keyed default hasher (`id_hash`).
+#[cfg(test)]
+#[test]
+fn unknown_values_keep_the_default_hasher() {
+    fn check(builder: &Builder<'_>) {
+        super::id_hash::randomly_keyed_map(&builder.unknown_values);
+    }
+    let _: fn(&Builder<'_>) = check;
 }
 
 #[cfg(test)]

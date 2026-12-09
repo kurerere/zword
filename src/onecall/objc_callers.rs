@@ -537,7 +537,11 @@ pub(super) fn edges(
     }
     edges.sort_by_key(|edge| (edge.site, edge.key));
     let listed = edges.len().min(MAX_SITES);
-    let complete = skipped == 0 && failed.is_empty() && !anchors_truncated && !rows_truncated;
+    let complete = skipped == 0
+        && failed.is_empty()
+        && !anchors_truncated
+        && !rows_truncated
+        && edges.len() <= MAX_SITES;
     let summary = json!({
         "edge_kind": "objc_message_send",
         "implementations": found.iter().map(|i| json!({

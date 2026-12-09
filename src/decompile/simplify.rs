@@ -34,6 +34,7 @@ use super::hir::{
     Class, CondCode, Flag, FloatPred, Function, IntrinsicDef, IntrinsicId, Issue, IssueKind,
     MAX_ISSUES, Op, Pred, Status, Terminator, Value, ValueId, ValueOp, VarId,
 };
+use super::id_hash::{IdMap, IdSet};
 use super::limits::{
     Budget, LimitHit, MAX_FIXPOINT_ROUNDS, MAX_REWRITES_PER_VALUE, MAX_VALUES, Stage, WORK_BUDGET,
 };
@@ -94,6 +95,8 @@ pub struct Options {
     pub conditions: bool,
     /// Signed A64 comparisons recovered from addition with a known operand.
     pub aarch64_signed_add: bool,
+    /// Recover addition hidden by mixed Boolean-arithmetic.
+    pub mba_add: bool,
 }
 
 impl Default for Options {
@@ -103,6 +106,7 @@ impl Default for Options {
             constants: true,
             conditions: true,
             aarch64_signed_add: false,
+            mba_add: false,
         }
     }
 }
@@ -219,14 +223,16 @@ pub struct Cx<'a> {
     user_offsets: Vec<u32>,
     users: Vec<u32>,
     /// Users gained since the user lists were built.
-    extra_users: HashMap<ValueId, Vec<ValueId>>,
+    extra_users: IdMap<ValueId, Vec<ValueId>>,
     queue: VecDeque<ValueId>,
     queued: Vec<bool>,
     rewrites: Vec<u8>,
+    // Keys derive from untrusted input and keep the randomly keyed hasher; dense pipeline ids use `IdMap`.
     table: HashMap<Key, Slot>,
     /// Candidate lists of more than one value (`Slot::spill`).
     spilled: Vec<Candidates>,
     /// Operand lists of intrinsic keys, numbered in the order first seen.
+    // Keys derive from untrusted input and keep the randomly keyed hasher; dense pipeline ids use `IdMap`.
     arg_lists: HashMap<Box<[Operand]>, u32>,
     constants: HashMap<(u128, u16), ValueId>,
     by_kind: &'static RuleBuckets,
@@ -255,16 +261,23 @@ fn kind_index(kind: Kind) -> usize {
 
 type RuleBuckets = [Vec<&'static Rule>; rules::KIND_COUNT];
 
-fn rule_buckets(conditions: bool, signed_add: bool) -> &'static RuleBuckets {
-    static BUCKETS: [OnceLock<RuleBuckets>; 3] = [const { OnceLock::new() }; 3];
-    let index = usize::from(conditions) + usize::from(conditions && signed_add);
+fn rule_buckets(options: &Options) -> &'static RuleBuckets {
+    static BUCKETS: [OnceLock<RuleBuckets>; 6] = [const { OnceLock::new() }; 6];
+    let conditions = options.conditions;
+    let signed_add = conditions && options.aarch64_signed_add;
+    let index =
+        usize::from(conditions) + usize::from(signed_add) + 3 * usize::from(options.mba_add);
     BUCKETS[index].get_or_init(|| {
         let mut buckets = std::array::from_fn(|_| Vec::new());
         for rule in RULES {
             if (!rule.condition || conditions)
                 && (rule.id != rules::COND_AARCH64_SIGNED_ADD || signed_add)
+                && (rule.id != rules::MBA_ADD || options.mba_add)
             {
                 buckets[kind_index(rule.kind)].push(rule);
+                if rule.kind == Kind::Bin {
+                    buckets[kind_index(Kind::Add)].push(rule);
+                }
             }
         }
         buckets
@@ -366,7 +379,7 @@ impl<'a> Cx<'a> {
             dom_leave,
             user_offsets,
             users,
-            extra_users: HashMap::new(),
+            extra_users: IdMap::default(),
             queue: VecDeque::new(),
             queued: vec![false; count],
             rewrites: vec![0; count],
@@ -374,7 +387,7 @@ impl<'a> Cx<'a> {
             spilled: Vec::new(),
             arg_lists: HashMap::new(),
             constants: HashMap::new(),
-            by_kind: rule_buckets(options.conditions, options.aarch64_signed_add),
+            by_kind: rule_buckets(options),
             current: 0,
             consumed: Vec::new(),
             created: Vec::new(),
@@ -1160,7 +1173,7 @@ impl<'a> Cx<'a> {
 
     fn collapse_group(&mut self, members: &[ValueId]) {
         let mut outside = None;
-        let group: std::collections::HashSet<ValueId> = members.iter().copied().collect();
+        let group: IdSet<ValueId> = members.iter().copied().collect();
         for &member in members {
             let Some(inputs) = self.phi_inputs(member) else {
                 return;
@@ -1454,6 +1467,20 @@ fn binary_probe_matches_shallow_alias_compression() {
 #[cfg(test)]
 mod table_size_tests {
     use super::*;
+
+    /// The tables keyed by what the analysed binary shapes (expressions,
+    /// operand lists, constants) keep the randomly keyed default hasher: a
+    /// crafted function cannot aim their keys at one bucket.
+    #[test]
+    fn input_shaped_tables_keep_the_default_hasher() {
+        fn randomly_keyed<K, V>(_: &HashMap<K, V, std::collections::hash_map::RandomState>) {}
+        fn check(cx: &Cx<'_>) {
+            randomly_keyed(&cx.table);
+            randomly_keyed(&cx.arg_lists);
+            randomly_keyed(&cx.constants);
+        }
+        let _: fn(&Cx<'_>) = check;
+    }
 
     #[test]
     fn equal_expression_entries_stay_small() {

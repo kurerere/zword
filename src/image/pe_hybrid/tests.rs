@@ -276,13 +276,13 @@ fn a_metadata_pointer_outside_the_file_is_an_error() {
 fn hostile_code_maps_are_capped_and_bad_rows_dropped_with_reasons() {
     let mut fixture = Fixture::new(MACHINE_ARM64);
     let map = fixture.code_map(&[
-        (0x1000, 0x100),         // ARM64, kept
-        (0x1080 | 2, 0x100),     // overlaps the first: both dropped
-        (0x1400 | 3, 0x10),      // reserved type
-        (0x1500 | 1, 0),         // empty
-        (0x4000, 0x10),          // not executable section data
-        (0x2f00 | 2, 0xffff_ff), // past the image
-        (0x1800 | 1, 0x100),     // ARM64EC, kept
+        (0x1000, 0x100),           // ARM64, kept
+        (0x1080 | 2, 0x100),       // overlaps the first: both dropped
+        (0x1400 | 3, 0x10),        // reserved type
+        (0x1500 | 1, 0),           // empty
+        (0x4000, 0x10),            // not executable section data
+        (0x2f00 | 2, 0x00ff_ffff), // past the image
+        (0x1800 | 1, 0x100),       // ARM64EC, kept
     ]);
     fixture.metadata(&[(1, map), (2, 7)]);
     let hybrid = fixture.parse();

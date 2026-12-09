@@ -112,7 +112,13 @@ fn assumption_free_counts_follow_each_published_slice() -> Result<()> {
             seen.push(complete);
         }
     }
-    assert_eq!(seen, [0, 0, 1, 1, 2, 2, 3, 3]);
+    // The third row, 0x100e, is a lone `ret`. Under System V (and AAPCS64)
+    // XMM0 (V0) is both the first floating-point argument and the return
+    // register, so a lone `ret` may hand a float argument back unchanged.
+    // The floating-point row cannot rule that out and marks the row
+    // `partial`, so it is neither complete nor counted as assumption-free,
+    // and the complete count stays at 2 after the last slice.
+    assert_eq!(seen, [0, 0, 1, 1, 2, 2, 2, 2]);
     Ok(())
 }
 

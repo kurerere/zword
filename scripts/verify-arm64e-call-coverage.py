@@ -162,6 +162,24 @@ def cites(line, ssa, address, start, end):
     return (start, end) in token_spans(line, ssa, address)
 
 
+SIGNATURE = re.compile(
+    r"[A-Za-z_][\w\s*]*?[\s*](?P<name>[A-Za-z_]\w*)\((?P<parameters>[^()]*)\)\s*\{\s*")
+
+
+def declares_u64_pointer_x0(lines, guard_index):
+    """Whether the one signature types x0 as `uint64_t *` for every line up to the guard."""
+    signatures = [(index, match) for index, line in enumerate(lines[:guard_index])
+                  if (match := SIGNATURE.fullmatch(line["text"])) is not None]
+    if len(signatures) != 1:
+        return False
+    index, signature = signatures[0]
+    first = signature["parameters"].split(",")[0]
+    if re.fullmatch(r"\s*uint64_t\s*\*\s*x0\s*", first) is None:
+        return False
+    # A later declaration or assignment of x0 would change what `*x0` writes.
+    return not any(re.search(r"\bx0\b", line["text"]) for line in lines[index + 1:guard_index])
+
+
 def guarded_result_store(lines, ssa, register="x21"):
     calls = [
         index
@@ -197,7 +215,14 @@ def guarded_result_store(lines, ssa, register="x21"):
             return False
         store_line = lines[guard_index + 1]
         start = 0
-    store = re.compile(rf"\s*(?P<deref>\*\(uint64_t\*\))x0\s*=\s*{binding}\s*;\s*")
+    # The store is the 64-bit `str x21, [x19]` through the first argument. Its
+    # width is stated by a cast at the store, or by the signature when that
+    # declares the parameter itself as `uint64_t *x0` and nothing between the
+    # signature and the store names x0 again.
+    deref = r"\*\(uint64_t\*\)"
+    if declares_u64_pointer_x0(lines, guard_index):
+        deref = r"\*(?:\(uint64_t\*\))?"
+    store = re.compile(rf"\s*(?P<deref>{deref})x0\s*=\s*{binding}\s*;\s*")
     write = store.fullmatch(store_line["text"], pos=start)
     return write is not None and cites(store_line, ssa, STORE, *write.span("deref"))
 

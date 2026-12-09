@@ -392,7 +392,8 @@ pub fn read_class(
             })?;
             let (_, &table) = model.by_address.range(..=address).next_back()?;
             let entry = &model.vtables[table];
-            (entry.class.is_none() && address < entry.address + 8 * entry.slots.len().max(1) as u64)
+            (entry.class.is_none()
+                && address < entry.address + model.word() * entry.slots.len().max(1) as u64)
                 .then_some(table)
         })
         .flatten();
@@ -409,7 +410,7 @@ pub fn read_class(
             .skip(slot_offset)
             .take(end.saturating_sub(slot_offset))
             .map(|(slot, target)| {
-                let mut row = json!({"index": slot, "offset": hex(8 * slot as u64)});
+                let mut row = json!({"index": slot, "offset": hex(model.word() * slot as u64)});
                 match target {
                     SlotTarget::Code(function) => {
                         row["target"] = json!(hex(*function));

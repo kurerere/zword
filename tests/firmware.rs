@@ -1,4 +1,4 @@
-//! End-to-end checks of the Apple firmware operations through the CLI.
+//! End-to-end checks of firmware operations through the CLI.
 //!
 //! Fixtures are built here byte by byte. Expected values come from the
 //! fixture layout (addresses, strings, digests computed by the test's own
@@ -328,6 +328,149 @@ fn arm32_raw_image_selects_and_decompiles() {
         base + 0x100
     );
     let _ = fs::remove_dir_all(&root);
+}
+
+/// A Cortex-M flash dump for base 0x08000000: initial SP, a reset vector to
+/// 0x08000040 (`movs r0, #42; bx lr`) and, reached by no vector or call,
+/// 0x08000050: `adds r0, #1; bx lr`.
+fn cortex_m_flash() -> [u8; 0x54] {
+    let mut image = [0; 0x54];
+    put(&mut image, 0, 0x2000_8000);
+    put(&mut image, 4, 0x0800_0041);
+    image[0x40..0x44].copy_from_slice(&[0x2a, 0x20, 0x70, 0x47]);
+    image[0x50..].copy_from_slice(&[0x01, 0x30, 0x70, 0x47]);
+    image
+}
+
+/// Run zword expecting failure; return its stdout and stderr.
+fn zword_fails(args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_zword"))
+        .args(args)
+        .output()
+        .expect("running zword");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "zword {args:?} succeeded: {text}");
+    text
+}
+
+#[test]
+fn cortex_m_flash_uses_the_thumb_reset_vector() {
+    let root = scratch("cortex-m");
+    let path = root.join("flash.bin");
+    let store = root.join("store");
+    fs::write(&path, cortex_m_flash()).unwrap();
+    let path = path.to_str().unwrap();
+    let store = store.to_str().unwrap();
+    let args = [
+        path,
+        "--arch",
+        "cortex-m",
+        "--base",
+        "0x08000000",
+        "--store",
+        store,
+    ];
+    let inspect = zword(&[&["firmware", "inspect"][..], &args].concat());
+    assert_eq!(inspect["payload_kind"], "cortex_m");
+    assert_eq!(inspect["cortex_m"]["initial_sp"], 0x2000_8000);
+    assert_eq!(inspect["cortex_m"]["reset_vector"], 0x0800_0041);
+    let selected = zword(&[&["firmware", "select"][..], &args].concat());
+    let view = &selected["view"];
+    assert_eq!(view["entry"], 0x0800_0040);
+    assert_eq!(view["entry"], inspect["cortex_m"]["entry"]);
+    assert_eq!(view["entry_mode"], "thumb");
+    assert_eq!(view["segments"][0]["executable"], false);
+    let id = selected["binary_id"].as_str().unwrap();
+    zword(&[
+        "analyze-id",
+        id,
+        "--address",
+        "0x08000040",
+        "--store",
+        store,
+    ]);
+    let graph = zword(&["read", id, "0x08000040", "--store", store]);
+    assert_eq!(graph["arm_mode"], "thumb");
+    let insns = &graph["blocks"][0]["instructions"];
+    assert_eq!(insns[0]["address"], 0x0800_0040);
+    assert_eq!(insns[0]["bytes"], "2a20");
+    assert!(insns[0]["text"].as_str().unwrap().starts_with("mov"));
+    assert_eq!(insns[1]["bytes"], "7047");
+    assert!(insns[1]["text"].as_str().unwrap().starts_with("bx"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A Cortex-M core executes only Thumb, so any flash address reads and
+/// decompiles as Thumb without a sweep spreading the mode from the reset
+/// handler. A plain `--arch arm` view of the same bytes knows no mode there.
+#[test]
+fn cortex_m_flash_decodes_non_entry_functions_as_thumb() {
+    let root = scratch("cortex-m-callee");
+    let path = root.join("flash.bin");
+    fs::write(&path, cortex_m_flash()).unwrap();
+    let path = path.to_str().unwrap();
+    let store = root.join("store");
+    let store = store.to_str().unwrap();
+    let base = ["--base", "0x08000000", "--store", store];
+    let selected = zword(
+        &[
+            &["firmware", "select", path, "--arch", "cortex-m"][..],
+            &base,
+        ]
+        .concat(),
+    );
+    let id = selected["binary_id"].as_str().unwrap();
+    // No analyze-id or sweep has run. Nothing calls 0x08000050, so its
+    // ownership needs --assume-entry; its Thumb mode comes from the core.
+    let decompiled = zword(&[
+        "decompile",
+        id,
+        "0x08000050",
+        "--assume-entry",
+        "--store",
+        store,
+    ]);
+    let text = decompiled.to_string();
+    assert!(text.contains("+ 1"), "adds r0, #1 returns r0 + 1: {text}");
+    zword(&[
+        "analyze-id",
+        id,
+        "--address",
+        "0x08000050",
+        "--store",
+        store,
+    ]);
+    let graph = zword(&["read", id, "0x08000050", "--store", store]);
+    assert_eq!(graph["arm_mode"], "thumb");
+    let insns = &graph["blocks"][0]["instructions"];
+    assert_eq!(insns[0]["address"], 0x0800_0050);
+    assert_eq!(insns[0]["bytes"], "0130");
+    assert!(insns[0]["text"].as_str().unwrap().starts_with("add"));
+    assert_eq!(insns[1]["bytes"], "7047");
+    // Odd addresses and the non-executable initial vectors stay unverified.
+    for address in ["0x08000051", "0x08000004"] {
+        let error = zword_fails(&["analyze-id", id, "--address", address, "--store", store]);
+        assert!(error.contains("no verified ARM32 code mode"), "{error}");
+    }
+
+    let selected = zword(&[&["firmware", "select", path, "--arch", "arm"][..], &base].concat());
+    let id = selected["binary_id"].as_str().unwrap();
+    assert!(selected["view"].get("entry_mode").is_none());
+    for operation in [
+        &["decompile", id, "0x08000050", "--assume-entry"][..],
+        &["analyze-id", id, "--address", "0x08000050"],
+    ] {
+        let error = zword_fails(&[operation, &["--store", store]].concat());
+        assert!(
+            error.contains("0x8000050 has no verified ARM32 code mode"),
+            "{error}"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// A thin arm64 Mach-O (MH_EXECUTE) with one r-x `__TEXT` segment mapping

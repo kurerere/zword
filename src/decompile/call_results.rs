@@ -31,10 +31,11 @@
 //! them after a call to it is the callee's output and is named the same
 //! way. Any other register the call leaves unknown stays unknown.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use super::calls::ObjcArcRegister;
 use super::hir::{Function, Op, RetLoc, Target, Terminator, ValueId, VarId};
+use super::id_hash::IdMap;
 use super::origin::{Basis, InsnIx};
 use super::pipeline::GraphSideInfo;
 use crate::ir::CallConvention;
@@ -108,7 +109,7 @@ pub(super) fn name_extra_results_with_objc_arc(
     let outputs: &[(u64, Vec<String>)] = side.map_or(&[], |side| &side.callee_outputs);
     // By call instruction: the call, its block and the registers it
     // returns results in after the first.
-    let mut calls: HashMap<InsnIx, (ValueId, usize, Vec<&str>)> = HashMap::new();
+    let mut calls: IdMap<InsnIx, (ValueId, usize, Vec<&str>)> = IdMap::default();
     for (index, block) in function.blocks.iter().enumerate() {
         for &id in &block.body {
             let value = function.value(id);
@@ -163,7 +164,9 @@ pub(super) fn name_extra_results_with_objc_arc(
             .vars
             .get(usize::from(var))
             .is_some_and(|info| info.bits == value.bits && info.class == value.class);
-        let result = registers.contains(&function.var_name(var).as_str());
+        let result = registers
+            .iter()
+            .any(|register| function.var_is(var, register));
         if whole && result {
             named.push((id as ValueId, *call, *block, var));
         }
@@ -185,7 +188,7 @@ fn really_read(function: &Function) -> Vec<bool> {
     let mut read = vec![false; count];
     // Phi inputs, propagated below.
     let mut phi_inputs: Vec<(ValueId, ValueId)> = Vec::new();
-    let mut mark = |operand: ValueId, read: &mut Vec<bool>| {
+    let mark = |operand: ValueId, read: &mut Vec<bool>| {
         if let Some(slot) = read.get_mut(operand as usize) {
             *slot = true;
         }

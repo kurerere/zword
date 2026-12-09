@@ -32,8 +32,8 @@ const BOTH: u64 = 0x1_0000_05bc;
 const BOTH_PAD: u64 = 0x1_0000_05f8;
 const BOTH_CATCH_CALL: u64 = 0x1_0000_0614;
 const BOTH_CLEANUP_CALL: u64 = 0x1_0000_0628;
-const V27: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v27");
-const V32: &str = concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v32");
+const V27: &str = concat!(identity_version!(), "+reachable-disassembly-v27");
+const V32: &str = concat!(identity_version!(), "+reachable-disassembly-v32");
 
 struct Store {
     root: PathBuf,
@@ -506,7 +506,7 @@ fn current_profiles_keep_system_semantics_and_use_new_analyzer_pins() -> Result<
         assert_eq!(store.graph(old_row)?.analyzer_version, V32);
         assert_eq!(
             store.graph(current_row)?.analyzer_version,
-            concat!(env!("CARGO_PKG_VERSION"), "+reachable-disassembly-v43")
+            concat!(identity_version!(), "+reachable-disassembly-v43")
         );
         let offline = prepare_sweep(&store.root, &store.binary_id, limits)?;
         assert_eq!(offline.sweep_id, default.sweep_id);

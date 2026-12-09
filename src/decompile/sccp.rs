@@ -10,7 +10,7 @@
 //! that constant, a branch on a constant becomes a jump, and blocks no edge
 //! reaches are removed with their instructions recorded as never executed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use super::dom;
 use super::eval::mips_divide;
@@ -18,6 +18,7 @@ use super::hir::{
     Block, BlockId, Class, Elimination, Fate, Function, IntrinsicDef, Op, Terminator, ValueId,
     ValueOp,
 };
+use super::id_hash::IdMap;
 use super::limits::{Budget, LimitHit, Stage};
 use super::rules::{self, SCCP_CONSTANT, low_mask};
 
@@ -57,8 +58,9 @@ struct Solver<'a> {
     user_offsets: Vec<u32>,
     users: Vec<u32>,
     /// Blocks whose branch tests a value.
-    branches: HashMap<ValueId, Vec<BlockId>>,
+    branches: IdMap<ValueId, Vec<BlockId>>,
     executable: Vec<bool>,
+    // Pairs the input chooses: the randomly keyed hasher (`id_hash`).
     edges: HashSet<(BlockId, BlockId)>,
     flow: Vec<(BlockId, BlockId)>,
     pending: Vec<ValueId>,
@@ -272,7 +274,7 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
     budget.spend(count as u64 + blocks as u64)?;
     let mut lattice = vec![Lattice::Varies; count];
     let mut block_of = vec![u32::MAX; count];
-    let mut branches: HashMap<ValueId, Vec<BlockId>> = HashMap::new();
+    let mut branches: IdMap<ValueId, Vec<BlockId>> = IdMap::default();
     for (index, block) in function.blocks.iter().enumerate() {
         for &id in block.phis.iter().chain(&block.body) {
             block_of[id as usize] = index as u32;
@@ -511,4 +513,75 @@ pub fn run(function: &mut Function, budget: &mut Budget) -> Result<Outcome, Limi
     }
     function.blocks = kept;
     Ok(outcome)
+}
+
+/// The use-types layer: a load of constant data is the constant.
+///
+/// A load of 8, 16, 32 or 64 bits at a constant 64-bit address is replaced
+/// by the integer `read` answers for that address and width
+/// (`LiteralSource::read_only_value`): the bytes of a segment mapped
+/// without write access that no relocation or fixup writes, so no run reads
+/// anything else there, at the load's own width and as the unsigned integer
+/// the load is. `read` answers nothing for a value that is itself an
+/// address of the image. The constant keeps the load's origin joined with
+/// its address's, and holds under the assumption every read-only literal
+/// rests on (that the image's protected memory is what the file says):
+/// basis `assumed`.
+///
+/// This runs after `run` has made every address it can a constant; the
+/// simplification that follows propagates the new constants. Returns how
+/// many loads were replaced.
+pub fn fold_read_only(function: &mut Function, read: &dyn Fn(u64, u16) -> Option<u128>) -> u64 {
+    let mut folded = 0_u64;
+    for block in 0..function.blocks.len() {
+        for position in 0..function.blocks[block].body.len() {
+            let id = function.blocks[block].body[position];
+            let value = &function.values[id as usize];
+            let Op::Load { addr, .. } = value.op else {
+                continue;
+            };
+            if value.class != Class::Int || !matches!(value.bits, 8 | 16 | 32 | 64) {
+                continue;
+            }
+            let address = &function.values[addr as usize];
+            let Op::Const(constant) = address.op else {
+                continue;
+            };
+            if address.class != Class::Int || address.bits != 64 {
+                continue;
+            }
+            let Ok(at) = u64::try_from(constant.get()) else {
+                continue;
+            };
+            let Some(found) = read(at, value.bits) else {
+                continue;
+            };
+            let origin = function.origins.union(value.origin, address.origin);
+            let value = &mut function.values[id as usize];
+            value.op = Op::constant(found & low_mask(value.bits));
+            value.origin = origin;
+            value.basis = super::origin::Basis::Assumed;
+            value.rule = Some(SCCP_CONSTANT);
+            folded += 1;
+        }
+    }
+    if folded > 0 {
+        let values = &function.values;
+        for block in &mut function.blocks {
+            block.body.retain(|&id| !values[id as usize].op.is_leaf());
+        }
+        function.recount();
+    }
+    folded
+}
+
+/// Pairs of identifiers are paired by the analysed binary, so a map keyed
+/// by them keeps the randomly keyed default hasher (`id_hash`).
+#[cfg(test)]
+#[test]
+fn executable_edges_keep_the_default_hasher() {
+    fn check(solver: &Solver<'_>) {
+        super::id_hash::randomly_keyed_set(&solver.edges);
+    }
+    let _: fn(&Solver<'_>) = check;
 }

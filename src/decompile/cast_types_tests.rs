@@ -63,7 +63,9 @@ fn run_with(graph: &FunctionGraph, dispatcher: &'static SemanticProfile) -> Outp
 fn texts(instructions: &[&[u8]]) -> (String, String) {
     let graph = block(instructions);
     let before = run_with(&graph, profile::before_cast_types());
-    let after = run_with(&graph, profile::current());
+    // The layer's own text: the dispatcher of `current()` before the
+    // use-types layer, which may print fewer casts still.
+    let after = run_with(&graph, profile::before_use_types());
     assert!(after.profile.has_cast_types());
     assert!(!before.profile.has_cast_types());
     assert_eq!(after.decompilation.status, before.decompilation.status);

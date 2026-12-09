@@ -19,7 +19,12 @@
 //! it reads prints as a load. Nothing of the
 //! ordinary body's state is carried over, so the text of the body is not
 //! changed and the routine claims nothing about what the try region or the
-//! handler left behind.
+//! handler left behind. A routine ends where another continuation's code
+//! starts; that address stays an edge out of it, since the other
+//! continuation is a routine of its own. Code that the analysis attached
+//! to an ordinary branch only because a call before it does not return
+//! (a catch body or an `__except` body after the call) therefore stays
+//! under the continuation that owns it.
 //!
 //! What is observed and what is inferred is said in the comment lines in
 //! front of each routine. Observed: the handler record (address, file
@@ -211,13 +216,15 @@ pub(super) fn sections(graph: &FunctionGraph) -> Vec<Section> {
         return Vec::new();
     };
     let warnings = warnings(graph);
+    let continuations = addresses(cleanup);
     let budget = graph
         .instruction_count
         .saturating_mul(SECTION_INSTRUCTION_FACTOR)
         .max(MIN_SECTION_INSTRUCTIONS);
     let mut spent = 0usize;
-    addresses(cleanup)
-        .into_iter()
+    continuations
+        .iter()
+        .copied()
         .enumerate()
         .map(|(index, address)| {
             let graph = if index >= MAX_SECTIONS {
@@ -225,7 +232,7 @@ pub(super) fn sections(graph: &FunctionGraph) -> Vec<Section> {
                     "the function has more than {MAX_SECTIONS} exception continuations"
                 ))
             } else {
-                routine(graph, cleanup, address, &warnings).and_then(|routine| {
+                routine(graph, cleanup, address, &continuations, &warnings).and_then(|routine| {
                     spent = spent.saturating_add(routine.instruction_count);
                     if spent > budget {
                         Err(format!(
@@ -236,7 +243,23 @@ pub(super) fn sections(graph: &FunctionGraph) -> Vec<Section> {
                     }
                 })
             };
-            let open = open_filters(cleanup, address);
+            let mut open = open_filters(cleanup, address);
+            if let Ok(routine) = &graph {
+                // A piece that ends at another continuation leaves the edge
+                // out instead of absorbing its code. The transfer is not
+                // modeled, and the function says so.
+                let mut edges = BTreeSet::new();
+                for block in &routine.blocks {
+                    for &successor in &block.successors {
+                        if successor != address && continuations.contains(&successor) {
+                            edges.insert(successor);
+                        }
+                    }
+                }
+                open.extend(edges.into_iter().map(|edge| format!(
+                    "the recovered control flow at exception continuation 0x{address:x} reaches exception continuation 0x{edge:x}; its code is analyzed as a separate routine, and the transfer is not modeled"
+                )));
+            }
             let mut notes = notes(cleanup, address);
             notes.extend(open.iter().map(|reason| format!("// not analyzed: {reason}")));
             Section {
@@ -253,10 +276,19 @@ pub(super) fn sections(graph: &FunctionGraph) -> Vec<Section> {
 /// the block that holds it, and every block of the function reachable from
 /// it, ordinary or detached, cut wherever another chosen piece starts so
 /// that no instruction is in two blocks.
+///
+/// The code of another continuation is not reachable from this routine as
+/// ordinary control flow: each continuation is a routine of its own, and a
+/// piece of this one that would run into another's address ends there and
+/// leaves the edge out. This keeps a catch body or an `__except` body that
+/// the analysis decoded through a call that does not return (or placed
+/// after an unrelated branch) under its own continuation, not under this
+/// routine's branch.
 fn routine(
     graph: &FunctionGraph,
     cleanup: &ExceptionCleanup,
     address: u64,
+    continuations: &BTreeSet<u64>,
     warnings: &[String],
 ) -> Result<FunctionGraph, String> {
     // Every decoded instruction of the function: its block and position.
@@ -281,17 +313,50 @@ fn routine(
     if !by_instruction.contains_key(&address) {
         return Err(format!("no decoded instruction starts at 0x{address:x}"));
     }
+    // The addresses where a piece of this routine ends because another
+    // continuation's code starts there.
+    let others: BTreeSet<u64> = continuations
+        .iter()
+        .copied()
+        .filter(|other| *other != address && by_instruction.contains_key(other))
+        .collect();
 
     // The starts of the pieces: the continuation and what it reaches. A
     // successor that is not a decoded instruction stays an edge out of the
-    // routine, which the pipeline reports where it is.
+    // routine, which the pipeline reports where it is; so does a successor
+    // that is another continuation's entry.
     let mut starts = BTreeSet::from([address]);
     let mut pending = vec![address];
     while let Some(start) = pending.pop() {
-        let Some(&(block, _)) = by_instruction.get(&start) else {
+        let Some(&(block, first)) = by_instruction.get(&start) else {
             continue;
         };
+        // The first piece boundary after this start: another continuation's
+        // entry, or a start this traversal already found. A piece that ends
+        // at one does not continue into the rest of the block.
+        let boundary = block
+            .instructions
+            .iter()
+            .skip(first + 1)
+            .find(|instruction| {
+                starts.contains(&instruction.address) || others.contains(&instruction.address)
+            })
+            .map(|instruction| instruction.address);
+        if let Some(boundary) = boundary {
+            if boundary == graph.entry && address != graph.entry {
+                return Err("the continuation reaches the function's entry again".into());
+            }
+            // A start of this routine is already queued; another
+            // continuation's entry is left an edge out.
+            continue;
+        }
         for &successor in &block.successors {
+            if successor == graph.entry && address != graph.entry {
+                return Err("the continuation reaches the function's entry again".into());
+            }
+            if others.contains(&successor) {
+                continue;
+            }
             if by_instruction.contains_key(&successor) && starts.insert(successor) {
                 if starts.len() > graph.limits.max_blocks {
                     return Err("the continuation reaches more blocks than the graph limit".into());
@@ -300,22 +365,20 @@ fn routine(
             }
         }
     }
-    if address != graph.entry && starts.contains(&graph.entry) {
-        // The entry would be read as the start of a function the routine
-        // jumps to with a stack that is not a caller's.
-        return Err("the continuation reaches the function's entry again".into());
-    }
 
     let mut blocks = Vec::with_capacity(starts.len());
     let mut instruction_count = 0usize;
     for &start in &starts {
         let (block, first) = by_instruction[&start];
         let rest = &block.instructions[first..];
-        // Up to the next chosen start inside this block, if any.
+        // Up to the next chosen start or another continuation's entry
+        // inside this block, if any.
         let cut = rest
             .iter()
             .skip(1)
-            .position(|instruction| starts.contains(&instruction.address))
+            .position(|instruction| {
+                starts.contains(&instruction.address) || others.contains(&instruction.address)
+            })
             .map(|position| position + 1);
         let (instructions, successors) = match cut {
             Some(end) => (rest[..end].to_vec(), vec![rest[end].address]),

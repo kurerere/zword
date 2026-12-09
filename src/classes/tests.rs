@@ -198,3 +198,503 @@ fn derived_and_member_lists_are_linked_without_rescanning() {
     assert_eq!(base.methods[1].0, 0x20_0001);
     assert!(work <= 64 * COUNT as u64, "{work} steps linking members");
 }
+
+/// H4: a MinGW PE whose C++ runtime is linked statically states its typeinfo
+/// objects and the typeinfo classes' vtables in data alone; no relocation,
+/// import or symbol names them. The objects are found from the typeinfo
+/// classes' mangled names and the vtables' offset-to-top and typeinfo words.
+#[test]
+fn static_mingw_typeinfos_are_found_from_the_names_they_state() {
+    let base = 0x1_4000_0000_u64;
+    let mut rdata = vec![0_u8; 0x300];
+    fn words(rdata: &mut [u8], at: usize, values: &[u64]) {
+        for (index, value) in values.iter().enumerate() {
+            rdata[at + 8 * index..at + 8 * index + 8].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    // | rdata | content                                                 |
+    // |-------|---------------------------------------------------------|
+    // | 0x000 | `__class_type_info` vtable (address point base+0x2010)  |
+    // | 0x020 | `__si_class_type_info` vtable (base+0x2030)             |
+    // | 0x040 | `Shape` vtable (base+0x2050)                            |
+    // | 0x060 | `__class_type_info` typeinfo, base `std::type_info`     |
+    // | 0x080 | `__si_class_type_info` typeinfo, base the class object  |
+    // | 0x0a0 | `Shape` typeinfo                                        |
+    // | 0x0b0 | `Circle : Shape` typeinfo                                |
+    // | 0x0c8 | `Circle` vtable (base+0x20d8)                           |
+    // | 0x0e8 | `std::type_info` typeinfo                               |
+    // | 0x0f8 | `__vmi_class_type_info` typeinfo, base the class object |
+    // | 0x118 | `__vmi_class_type_info` vtable (base+0x2128)            |
+    // | 0x138 | `Widget : Shape, std::type_info` typeinfo (vmi)         |
+    // | 0x180 | `N10__cxxabiv117__class_type_infoE`                     |
+    // | 0x1a8 | `N10__cxxabiv120__si_class_type_infoE`                  |
+    // | 0x1d0 | `N10__cxxabiv121__vmi_class_type_infoE`                 |
+    // | 0x1f8 | `5Shape`, 0x200 `6Circle`, 0x208 `6Widget`              |
+    // | 0x210 | `St9type_info`                                          |
+    // | 0x220 | a word equal to the base field's address point + 8      |
+    words(
+        &mut rdata,
+        0x000,
+        &[0, base + 0x2060, base + 0x1000, base + 0x1008],
+    );
+    words(
+        &mut rdata,
+        0x020,
+        &[0, base + 0x2080, base + 0x1000, base + 0x1008],
+    );
+    words(
+        &mut rdata,
+        0x040,
+        &[0, base + 0x20a0, base + 0x1000, base + 0x1008],
+    );
+    words(
+        &mut rdata,
+        0x060,
+        &[base + 0x2030, base + 0x2180, base + 0x20e8, 0],
+    );
+    words(
+        &mut rdata,
+        0x080,
+        &[base + 0x2030, base + 0x21a8, base + 0x2060, 0],
+    );
+    words(&mut rdata, 0x0a0, &[base + 0x2010, base + 0x21f8]);
+    words(
+        &mut rdata,
+        0x0b0,
+        &[base + 0x2030, base + 0x2200, base + 0x20a0],
+    );
+    words(
+        &mut rdata,
+        0x0c8,
+        &[0, base + 0x20b0, base + 0x1000, base + 0x1008],
+    );
+    words(&mut rdata, 0x0e8, &[base + 0x2010, base + 0x2210]);
+    words(
+        &mut rdata,
+        0x0f8,
+        &[base + 0x2030, base + 0x21d0, base + 0x2060],
+    );
+    words(&mut rdata, 0x118, &[0, base + 0x20f8, base + 0x1000]);
+    // vptr, name, flags 0 with two bases, and each base's typeinfo and
+    // offset_flags: Shape at offset 0, std::type_info at offset 16, public.
+    words(
+        &mut rdata,
+        0x138,
+        &[
+            base + 0x2128,
+            base + 0x2208,
+            0x0000_0002_0000_0000,
+            base + 0x20a0,
+            2,
+            base + 0x20e8,
+            0x1002,
+        ],
+    );
+    rdata[0x180..0x180 + 34].copy_from_slice(b"N10__cxxabiv117__class_type_infoE\0");
+    rdata[0x1a8..0x1a8 + 37].copy_from_slice(b"N10__cxxabiv120__si_class_type_infoE\0");
+    rdata[0x1d0..0x1d0 + 38].copy_from_slice(b"N10__cxxabiv121__vmi_class_type_infoE\0");
+    rdata[0x1f8..0x1ff].copy_from_slice(b"5Shape\0");
+    rdata[0x200..0x208].copy_from_slice(b"6Circle\0");
+    rdata[0x208..0x210].copy_from_slice(b"6Widget\0");
+    rdata[0x210..0x210 + 13].copy_from_slice(b"St9type_info\0");
+    // The base field of the si_class typeinfo at 0x090 points at the class
+    // typeinfo and is preceded by a name word, not an offset-to-top: if the
+    // guard were dropped, 0x098 would become an address point and this word
+    // would be read as a typeinfo object.
+    words(&mut rdata, 0x220, &[base + 0x2098]);
+    let data = Data {
+        blocks: vec![(base + 0x2000, rdata)],
+        relative: HashMap::new(),
+        bound: HashMap::new(),
+        defined: HashMap::new(),
+        fixups: None,
+        word: 8,
+        rebased: None,
+        merged: Vec::new(),
+        code: vec![(base + 0x1000, base + 0x1020)],
+        complete: true,
+    };
+    let (found, truncated) = itanium::defined_typeinfos(&data);
+    assert!(!truncated);
+    assert_eq!(found.get(&(base + 0x20a0)), Some(&"class"), "Shape");
+    assert_eq!(found.get(&(base + 0x20b0)), Some(&"si_class"), "Circle");
+    assert_eq!(
+        found.get(&(base + 0x20e8)),
+        Some(&"class"),
+        "std::type_info"
+    );
+    assert_eq!(found.get(&(base + 0x2138)), Some(&"vmi_class"), "Widget");
+    // The typeinfo classes' own objects describe classes derived from the
+    // ones they name (std::type_info's typeinfo, for one), so libstdc++
+    // gives them the si_class vtable.
+    assert_eq!(found.get(&(base + 0x2060)), Some(&"si_class"));
+    assert_eq!(found.get(&(base + 0x2080)), Some(&"si_class"));
+    assert_eq!(found.get(&(base + 0x20f8)), Some(&"si_class"));
+    assert!(
+        !found.contains_key(&(base + 0x2220)),
+        "base field is no vtable"
+    );
+    // A base word that resolves is the object it points at; a zero word is
+    // unreadable, not a class at address zero.
+    assert!(matches!(
+        itanium::base_ref(&data, base + 0x2070),
+        Some(itanium::BaseRef::Local(address)) if address == base + 0x20e8
+    ));
+    assert!(itanium::base_ref(&data, base + 0x2098).is_none());
+    // Without the names, no typeinfo is claimed.
+    let unnamed = Data {
+        blocks: Vec::new(),
+        ..data
+    };
+    assert!(itanium::defined_typeinfos(&unnamed).0.is_empty());
+}
+
+/// A bound on the typeinfo classes' names is reported, not silently
+/// dropped: 65 words name a typeinfo-class string, one more than is read.
+#[test]
+fn static_mingw_typeinfos_report_a_name_scan_bound() {
+    let base = 0x1_4000_0000_u64;
+    let mut rdata = vec![0_u8; 0x300];
+    for index in 0..65 {
+        let at = 8 * index;
+        rdata[at..at + 8].copy_from_slice(&(base + 0x2280).to_le_bytes());
+    }
+    rdata[0x280..0x280 + 34].copy_from_slice(b"N10__cxxabiv117__class_type_infoE\0");
+    let data = Data {
+        blocks: vec![(base + 0x2000, rdata)],
+        relative: HashMap::new(),
+        bound: HashMap::new(),
+        defined: HashMap::new(),
+        fixups: None,
+        word: 8,
+        rebased: None,
+        merged: Vec::new(),
+        code: Vec::new(),
+        complete: true,
+    };
+    let (found, truncated) = itanium::defined_typeinfos(&data);
+    assert!(found.is_empty());
+    assert!(truncated);
+}
+
+// ---------------------------------------------------------------------------
+// PE32 i386: MSVC RTTI with absolute addresses, Itanium typeinfo with 4-byte
+// words. The images are hand-built (`tests/common/pe32_rtti.rs`).
+// ---------------------------------------------------------------------------
+
+#[path = "../../tests/common/pe32_rtti.rs"]
+mod pe32;
+
+/// The class model of a PE32 image held in memory, read as [`build`] reads
+/// it but without a function index (no symbol or import names).
+fn read_pe32(bytes: Vec<u8>) -> ClassModel {
+    let image =
+        Image::open_snapshot_bytes(std::path::Path::new("pe32-rtti.bin"), bytes.into()).unwrap();
+    assert_eq!(image.info.format, "pe");
+    assert_eq!(image.info.architecture, "i386");
+    let mut model = ClassModel::empty(&image);
+    let data = Data::read(&image);
+    assert_eq!(data.word, 4);
+    let symbols = Symbols {
+        data: HashMap::new(),
+        imports: HashMap::new(),
+        functions: Vec::new(),
+    };
+    msvc::read(&image, &data, u64::from(pe32::IMAGE_BASE), &mut model);
+    if model.classes.is_empty() {
+        model.vtables.clear();
+        itanium::read(&image, &data, &symbols, &mut model);
+    }
+    model.finish();
+    model
+}
+
+fn class_names(model: &ClassModel) -> Vec<&str> {
+    let mut names: Vec<&str> = model.classes.iter().map(|c| c.name.as_str()).collect();
+    names.sort_unstable();
+    names
+}
+
+/// What every model must satisfy, whatever the image held.
+fn assert_bounded(model: &ClassModel) {
+    let text = u64::from(pe32::function(0))..u64::from(pe32::function(0)) + 0x200;
+    assert!(model.classes.len() <= MAX_CLASSES);
+    assert!(model.vtables.len() <= MAX_VTABLES);
+    for class in &model.classes {
+        assert!(class.bases.len() <= MAX_BASES + 1, "{}", class.name);
+        for &table in &class.vtables {
+            assert!(table < model.vtables.len());
+        }
+        for base in &class.bases {
+            assert!(base.class.is_none_or(|index| index < model.classes.len()));
+        }
+        // Derived classes are walked without revisiting, cycles or not.
+        let index = model.class(&class.name).unwrap();
+        assert!(model.descendants(index, 1 << 20).len() <= model.classes.len());
+    }
+    for table in &model.vtables {
+        assert!(table.slots.len() <= MAX_SLOTS);
+        assert!(table.class.is_none_or(|index| index < model.classes.len()));
+        for slot in &table.slots {
+            if let SlotTarget::Code(target) = slot {
+                assert!(text.contains(target), "slot target {target:#x} is code");
+            }
+        }
+    }
+}
+
+#[test]
+fn pe32_msvc_rtti_states_absolute_addresses() {
+    for relocations in [true, false] {
+        let model = read_pe32(pe32::msvc_rtti().finish(relocations));
+        assert_eq!(model.abi, Abi::Msvc);
+        assert!(
+            model.partial_reasons.is_empty(),
+            "{:?}",
+            model.partial_reasons
+        );
+        assert_eq!(
+            class_names(&model),
+            [
+                "Base",
+                "Circle",
+                "Left",
+                "Named",
+                "Printable",
+                "Shape",
+                "Widget"
+            ]
+        );
+        assert_eq!(model.vtables.len(), 8);
+        assert_eq!(model.word(), 4);
+        let widget = &model.classes[model.class("Widget").unwrap()];
+        assert_eq!(widget.kind, Some("multiple"));
+        assert_eq!(widget.type_info, Some(0x40_3080));
+        assert_eq!(widget.hierarchy, Some(0x40_2100));
+        let bases: Vec<(&str, i64, bool, bool)> = widget
+            .bases
+            .iter()
+            .map(|base| {
+                (
+                    base.name.as_str(),
+                    base.offset,
+                    base.virtual_base,
+                    base.direct,
+                )
+            })
+            .collect();
+        assert_eq!(
+            bases,
+            [("Named", 0, false, true), ("Printable", 8, false, true)]
+        );
+        let tables: Vec<(u64, i64, Option<u64>)> = widget
+            .vtables
+            .iter()
+            .map(|&table| &model.vtables[table])
+            .map(|table| (table.address, table.offset, table.header))
+            .collect();
+        assert_eq!(
+            tables,
+            [
+                (0x40_2334, 0, Some(0x40_2280)),
+                (0x40_233c, 8, Some(0x40_22a0))
+            ]
+        );
+        // An address inside a table names its class, slots being 4 bytes.
+        let shape = model.class("Shape").unwrap();
+        assert_eq!(model.class_at(0x40_2304 + 8), Some(shape));
+        assert_eq!(
+            model.class_at(0x40_2304 + 12),
+            None,
+            "the next table's header"
+        );
+        assert_bounded(&model);
+    }
+}
+
+#[test]
+fn pe32_static_itanium_typeinfo_uses_four_byte_words() {
+    for relocations in [true, false] {
+        let model = read_pe32(pe32::itanium_static_rtti().finish(relocations));
+        assert_eq!(model.abi, Abi::Itanium);
+        assert!(
+            model.partial_reasons.is_empty(),
+            "{:?}",
+            model.partial_reasons
+        );
+        for class in [
+            "Shape",
+            "Circle",
+            "Named",
+            "Printable",
+            "Widget",
+            "Base",
+            "Left",
+        ] {
+            assert!(model.class(class).is_some(), "{class}");
+        }
+        let left = &model.classes[model.class("Left").unwrap()];
+        assert_eq!(left.kind, Some("vmi_class"));
+        assert_eq!(left.bases.len(), 1);
+        assert_eq!(
+            (left.bases[0].name.as_str(), left.bases[0].offset),
+            ("Base", -12)
+        );
+        assert!(left.bases[0].virtual_base && left.bases[0].public);
+        assert_bounded(&model);
+    }
+}
+
+/// Where the image lists its relocations, a table whose references are not
+/// listed is not RTTI, however well formed its numbers are.
+#[test]
+fn pe32_rtti_references_must_be_relocated_where_relocations_exist() {
+    // Shape's locator loses the relocation of its hierarchy reference: the
+    // image is rebuilt with that one word written as a plain number.
+    let build = |relocations: bool| {
+        let mut pe = pe32::Pe32::new();
+        pe.pointers(
+            pe32::MSVC_TYPE_INFO_VFTABLE,
+            &[pe32::function(11), pe32::function(12)],
+        );
+        pe32::type_descriptor(&mut pe, 0x3000, b".?AUShape@@\0");
+        pe32::hierarchy(&mut pe, 0x2000, 0, 0x2010, &[0x2020]);
+        pe32::base_class(&mut pe, 0x2020, 0x3000, 0, (0, -1, 0), 0x40, 0x2000);
+        // The locator, with its hierarchy word not relocated.
+        pe.u32(0x2200, 0);
+        pe.u32(0x2204, 0);
+        pe.u32(0x2208, 0);
+        pe.pointer(0x220c, pe32::va(0x3000));
+        pe.u32(0x2210, pe32::va(0x2000));
+        pe32::vftable(&mut pe, 0x2300, 0x2200, &[pe32::function(0)]);
+        pe.finish(relocations)
+    };
+    let model = read_pe32(build(true));
+    assert!(model.classes.is_empty(), "{:?}", class_names(&model));
+    assert!(model.vtables.is_empty());
+    let model = read_pe32(build(false));
+    assert_eq!(class_names(&model), ["Shape"]);
+    assert_eq!(model.vtables.len(), 1);
+}
+
+/// Tables that state impossible things are bounded: a base count of four
+/// thousand million, a base array that is its own entry, a class that is its
+/// own base, references to the top of the address space.
+#[test]
+fn pe32_adversarial_msvc_tables_are_bounded() {
+    // Circle's hierarchy claims 0xffffffff bases.
+    let mut pe = pe32::msvc_rtti();
+    pe.u32(0x2048, u32::MAX);
+    let model = read_pe32(pe.finish(true));
+    let circle = &model.classes[model.class("Circle").unwrap()];
+    assert!(circle.bases_partial);
+    assert!(circle.bases.len() <= MAX_BASES);
+    assert_bounded(&model);
+
+    // Circle's base array is 64 references to Circle's own base class
+    // descriptor: the class is its own base, many times.
+    let mut pe = pe32::msvc_rtti();
+    pe.u32(0x2048, 64);
+    for slot in 0..64 {
+        pe.pointer(0x2400 + 4 * slot, pe32::va(0x2060));
+    }
+    pe.pointer(0x204c, pe32::va(0x2400));
+    let model = read_pe32(pe.finish(true));
+    let circle = model.class("Circle").unwrap();
+    assert!(model.classes[circle].bases.len() <= MAX_BASES);
+    assert!(!model.classes[circle].derived.contains(&circle));
+    assert_bounded(&model);
+
+    // References to the last words of the address space.
+    for target in [0xffff_fffc_u32, 0xffff_ffff, 0x7fff_fffc, 0] {
+        for field in [0x220c_u32, 0x2210, 0x200c, 0x2010, 0x2020, 0x2038] {
+            let mut pe = pe32::msvc_rtti();
+            pe.u32(field, target);
+            let model = read_pe32(pe.finish(false));
+            assert_bounded(&model);
+        }
+    }
+
+    // A hierarchy whose base array is the hierarchy itself.
+    let mut pe = pe32::msvc_rtti();
+    pe.pointer(0x200c, pe32::va(0x2000));
+    let model = read_pe32(pe.finish(true));
+    assert!(
+        model
+            .class("Shape")
+            .is_none_or(|shape| model.classes[shape].vtables.is_empty())
+    );
+    assert_bounded(&model);
+}
+
+/// Fuzz-style: both hand-built images with random damage to their tables
+/// (random words, zeros, all-ones, addresses of other table words, the
+/// word's own address). The readers answer within their bounds every time.
+#[test]
+fn corrupted_pe32_rtti_tables_never_panic_or_loop() {
+    let mut seed = 0x243f_6a88_85a3_08d3_u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let range = pe32::TABLES_FILE_RANGE;
+    let mut classes_seen = 0usize;
+    for relocations in [true, false] {
+        for original in [
+            pe32::msvc_rtti().finish(relocations),
+            pe32::itanium_static_rtti().finish(relocations),
+        ] {
+            for _ in 0..200 {
+                let mut bytes = original.clone();
+                let writes = 1 + next() % 12;
+                for _ in 0..writes {
+                    let at = range.start + (next() as usize % (range.len() / 4)) * 4;
+                    // File offsets 0x600.. map to RVA 0x2000..; the word's
+                    // own address is where it is loaded.
+                    let own = pe32::IMAGE_BASE + 0x2000 + (at - range.start) as u32;
+                    let value = match next() % 8 {
+                        0 => next() as u32,
+                        1 => 0,
+                        2 => u32::MAX,
+                        3 => 0xffff_fffc,
+                        4 => own,
+                        5 => pe32::IMAGE_BASE + 0x2000 + (next() as u32 % 0x200) * 4,
+                        6 => pe32::IMAGE_BASE + 0x3000 + (next() as u32 % 0x80) * 4,
+                        _ => pe32::function(next() as u32 % 16),
+                    };
+                    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                }
+                let model = read_pe32(bytes);
+                assert_bounded(&model);
+                classes_seen += model.classes.len();
+            }
+        }
+    }
+    // The damage is small: most rounds still state classes, so the readers
+    // were exercised on tables and not only on rejections.
+    assert!(classes_seen > 1000, "{classes_seen}");
+}
+
+/// An exception table of a MinGW i686 image lists caught types as absolute
+/// typeinfo addresses, a zero word standing for a catch-all: the same two
+/// words as a vtable header with no slot. Such a pair is not a vtable.
+#[test]
+fn pe32_exception_type_tables_are_not_vtables() {
+    for relocations in [true, false] {
+        let mut pe = pe32::itanium_static_rtti();
+        // { catch (...), catch (Shape), catch (Circle) }
+        pe.u32(0x2400, 0);
+        pe.pointers(0x2404, &[pe32::va(0x2080), pe32::va(0x2088)]);
+        let model = read_pe32(pe.finish(relocations));
+        let shape = &model.classes[model.class("Shape").unwrap()];
+        let tables: Vec<u64> = shape
+            .vtables
+            .iter()
+            .map(|&table| model.vtables[table].address)
+            .collect();
+        assert_eq!(tables, [0x40_2108]);
+        assert!(!model.by_address.contains_key(&0x40_2408));
+    }
+}

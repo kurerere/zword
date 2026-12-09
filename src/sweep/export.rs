@@ -53,13 +53,13 @@ impl MacExportParent {
             crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
             false,
         )
-        .context("export parent path is not trusted")?;
+        .with_context(|| crate::macos_path_trust::refusal("sweep export directory", &requested))?;
         let path = fs::canonicalize(&requested)?;
         let directory = crate::macos_path_trust::admit_open_path(
             &path,
             crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
         )
-        .context("export parent directory is not trusted")?;
+        .with_context(|| crate::macos_path_trust::refusal("sweep export directory", &path))?;
         let metadata = directory.metadata()?;
         ensure!(
             metadata.uid() == unsafe { libc::geteuid() }
@@ -90,7 +90,10 @@ impl MacExportParent {
             &self.requested,
             crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
             false,
-        )?;
+        )
+        .with_context(|| {
+            crate::macos_path_trust::refusal("sweep export directory", &self.requested)
+        })?;
         ensure!(
             fs::canonicalize(&self.requested)? == self.path,
             "export parent alias changed"
@@ -98,7 +101,8 @@ impl MacExportParent {
         crate::macos_path_trust::admit_fd(
             self.directory.as_raw_fd(),
             crate::macos_path_trust::ObjectKind::ContainerForConfidentialFile,
-        )?;
+        )
+        .with_context(|| crate::macos_path_trust::refusal("sweep export directory", &self.path))?;
         let held = self.directory.metadata()?;
         let named = fs::symlink_metadata(&self.path)?;
         ensure!(
@@ -175,7 +179,8 @@ impl MacExportParent {
             crate::macos_path_trust::admit_fd(
                 file.as_raw_fd(),
                 crate::macos_path_trust::ObjectKind::ConfidentialFile,
-            )?;
+            )
+            .with_context(|| crate::macos_path_trust::refusal("sweep export staging file", path))?;
             let metadata = file.metadata()?;
             ensure!(
                 metadata.uid() == unsafe { libc::geteuid() }
@@ -227,7 +232,10 @@ impl MacExportParent {
         crate::macos_path_trust::admit_fd(
             file.as_raw_fd(),
             crate::macos_path_trust::ObjectKind::ConfidentialFile,
-        )?;
+        )
+        .with_context(|| {
+            crate::macos_path_trust::refusal("sweep export staging file", temporary)
+        })?;
         let identity = Self::file_id(file)?;
         ensure!(
             self.entry_id(temporary)? == Some(identity),
@@ -1014,6 +1022,7 @@ pub(super) struct FreshText {
     line_count: usize,
     body: Option<Vec<u8>>,
     library_types: Option<crate::decompile::library_types::TypeCounts>,
+    return_value: Option<DroppedReturn>,
 }
 
 impl FreshText {
@@ -1047,6 +1056,7 @@ impl FreshText {
             line_count: artifact.line_count,
             body,
             library_types: artifact.library_types.as_ref().map(|types| types.counts),
+            return_value: dropped_return(artifact.library_types.as_ref()),
         })
     }
 
@@ -1127,6 +1137,37 @@ struct TextDetails<'a> {
     /// Counts of the library types the text prints (`decompile::library_types`).
     #[serde(skip_serializing_if = "Option::is_none")]
     library_types: Option<crate::decompile::library_types::TypeCounts>,
+    /// The result the return-types layer dropped because every caller in the
+    /// image ignores it (`return_uses`): the row says the value is missing
+    /// from the text, and why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    return_value: Option<DroppedReturn>,
+}
+
+/// The return-types layer's `void`, with the call sites that ignore the
+/// result.
+#[derive(Clone, Serialize)]
+struct DroppedReturn {
+    #[serde(rename = "type")]
+    ty: String,
+    source: String,
+    dropped: bool,
+    via: Vec<String>,
+    note: String,
+}
+
+fn dropped_return(
+    types: Option<&crate::decompile::library_types::LibraryTypes>,
+) -> Option<DroppedReturn> {
+    let returns = types?.returns.as_ref()?;
+    (returns.source == "callers").then(|| DroppedReturn {
+        ty: returns.ty.clone(),
+        source: returns.source.clone(),
+        dropped: true,
+        via: returns.via.clone(),
+        note: "every call in the image overwrites the result registers before reading them"
+            .to_owned(),
+    })
 }
 
 fn write_row(
@@ -1188,6 +1229,7 @@ fn write_verified_row<'a>(
             line_count: artifact.line_count,
             decompilation_artifact_id: pin,
             library_types: artifact.library_types.as_ref().map(|types| types.counts),
+            return_value: dropped_return(artifact.library_types.as_ref()),
         })
     })
 }
@@ -1207,6 +1249,7 @@ fn write_fresh_row(writer: &mut impl Write, result: &SweepResult, text: &FreshTe
             line_count: text.line_count,
             decompilation_artifact_id: pin,
             library_types: text.library_types,
+            return_value: text.return_value.clone(),
         })
     })
 }
@@ -1364,6 +1407,65 @@ mod tests {
         assert!(PendingSpool::open(&output).is_err());
         assert_eq!(fs::read_dir(&scratch.0)?.count(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn a_dropped_return_reaches_the_sweep_row() {
+        use crate::decompile::library_types::{LibraryTypes, TypedName};
+        let returns = |source: &str| TypedName {
+            name: "return".to_owned(),
+            kind: "return".to_owned(),
+            ty: "void".to_owned(),
+            c_type: "void".to_owned(),
+            source: source.to_owned(),
+            via: vec!["0x1000".to_owned()],
+            role: "test".to_owned(),
+        };
+        let types = LibraryTypes {
+            basis: "inferred".to_owned(),
+            returns: Some(returns("callers")),
+            ..LibraryTypes::default()
+        };
+        let row = dropped_return(Some(&types)).expect("the dropped return");
+        assert_eq!(row.ty, "void");
+        assert_eq!(row.source, "callers");
+        assert!(row.dropped);
+        assert_eq!(row.via, ["0x1000"]);
+        // A fresh sweep row carries it in the JSON details it writes.
+        let result = SweepResult {
+            address: 0x1000,
+            status: SweepResultStatus::Partial,
+            graph_status: None,
+            graph_artifact_id: Some("c".repeat(64)),
+            decompilation_status: Some(DecompilationStatus::Partial),
+            decompilation_artifact_id: Some("b".repeat(64)),
+            error: None,
+            assumptions: None,
+        };
+        let text = FreshText {
+            artifact_id: "b".repeat(64),
+            graph_artifact_id: "c".repeat(64),
+            address: 0x1000,
+            status: DecompilationStatus::Partial,
+            coverage: Coverage::default(),
+            line_count: 1,
+            body: Some(b"void sub_1000() {}".to_vec()),
+            library_types: None,
+            return_value: dropped_return(Some(&types)),
+        };
+        let mut written = Vec::new();
+        write_fresh_row(&mut written, &result, &text).expect("the fresh row");
+        let written = String::from_utf8(written).expect("UTF-8 row");
+        assert!(written.contains("\"return_value\""), "{written}");
+        assert!(written.contains("\"dropped\":true"), "{written}");
+        assert!(written.contains("\"via\":[\"0x1000\"]"), "{written}");
+        // A return type another layer printed is no dropped result.
+        let types = LibraryTypes {
+            basis: "inferred".to_owned(),
+            returns: Some(returns("built_in_table")),
+            ..LibraryTypes::default()
+        };
+        assert!(dropped_return(Some(&types)).is_none());
     }
 
     #[cfg(target_os = "macos")]

@@ -237,6 +237,12 @@ pub(crate) fn start_pool(cli: &Cli, state: &Arc<State>, bootstrap: bool) -> Resu
     for root in &cli.import_root {
         worker_args.extend(["--import-root".into(), root.clone().into()]);
     }
+    for sid in &cli.trust_windows_sid {
+        worker_args.extend(["--trust-windows-sid".into(), sid.clone().into()]);
+    }
+    if zword::windows_path_trust::strict_path_trust() {
+        worker_args.push("--strict-path-trust".into());
+    }
     if cli.hydrate_received {
         worker_args.push("--hydrate-received".into());
     }

@@ -489,25 +489,34 @@ fn the_annotation_twin_is_selected_for_mach_o_graphs_only() {
     // format.
     assert_eq!(
         elf,
-        profile::with_return_types(profile::with_names(profile::with_cast_types(
-            profile::with_array_types(profile::with_callee_types(profile::with_propagated_types(
-                profile::with_struct_types(profile::with_exact_casts(profile::with_named_types(
-                    profile::with_readable_declarations(profile::with_readable_structure(
-                        profile::with_inferred_types(profile::with_readable_text(
-                            profile::with_library_types(profile::with_constant_literals(
-                                profile::for_graph(profile::before_objc_messages(), &graph)
+        profile::with_mba_add(profile::with_use_types(profile::with_return_types(
+            profile::with_names(profile::with_cast_types(profile::with_array_types(
+                profile::with_callee_types(profile::with_propagated_types(
+                    profile::with_struct_types(profile::with_exact_casts(
+                        profile::with_named_types(profile::with_readable_declarations(
+                            profile::with_readable_structure(profile::with_inferred_types(
+                                profile::with_readable_text(profile::with_library_types(
+                                    profile::with_constant_literals(profile::for_graph(
+                                        profile::before_objc_messages(),
+                                        &graph
+                                    ))
+                                ))
                             ))
                         ))
                     ))
-                )))
+                ))
             )))
         )))
     );
-    // Every published profile keeps its id and passes.
-    assert_eq!(profile::before_objc_messages().id, 0x1fb052);
+    // Every published profile keeps its id and passes: the dispatcher id
+    // published before semantic rows 83 and 84 still resolves, and the
+    // dispatcher now names the next row.
+    assert_eq!(profile::profile(0x1fb052).map(|row| row.id), Some(0x1fb052));
+    assert_eq!(profile::profile(0x1fb053).map(|row| row.id), Some(0x1fb053));
+    assert_eq!(profile::before_objc_messages().id, 0x1fb054);
     assert_eq!(
         profile::with_objc_messages(profile::before_objc_messages()).id,
-        0x3fb052
+        0x3fb054
     );
     for id in [
         0x3046, 0xb046, 0x1b046, 0x1fb048, 0x1fb049, 0x1fb04b, 0x1fb050,

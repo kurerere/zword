@@ -32,6 +32,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
     sync::Arc,
+    time::SystemTime,
 };
 
 use anyhow::{Context, Result, bail};
@@ -50,7 +51,7 @@ use crate::{
     function_index::{FunctionIndex, NameKind},
     nav_format::{self, Details, Layout, Opened},
     onecall::{Session, hex},
-    store,
+    pe_resource_links, store,
     types::{model::DefKind, store as type_store},
 };
 
@@ -75,6 +76,12 @@ const MAX_TYPE_BYTES: usize = 4096;
 const MIN_COMPARED_NAMES: u64 = 8;
 /// Times a batch is retried without the edits the store refused.
 const MAX_APPLY_ROUNDS: usize = 3;
+/// Bytes of one path-cache record read to find the input's file name.
+const MAX_PATH_RECORD_BYTES: u64 = 16 * 1024;
+/// Path-cache records examined for the input's file name.
+const MAX_PATH_RECORDS: usize = 65_536;
+/// Bytes of path-cache records read for the input's file name.
+const MAX_PATH_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The binary's image as an import or export places addresses in it.
 pub struct ImageFacts {
@@ -268,23 +275,41 @@ pub fn detect(head: &[u8]) -> Option<Format> {
     None
 }
 
-/// Read a file of a known format.
-pub fn parse(format: Format, input: impl Read, limit: u64) -> Result<Parsed> {
+/// Read a file of a known format, keeping the program name a Ghidra export
+/// states (no other format has one).
+fn parse_stating(format: Format, input: impl Read, limit: u64) -> Result<(Parsed, Option<String>)> {
     let mut parsed = Parsed::default();
-    match format {
-        Format::Idc => idc::read(input, limit, &mut parsed)?,
-        Format::Map => map::read(input, limit, &mut parsed)?,
-        Format::GhidraXml => ghidra_xml::read(input, limit, &mut parsed)?,
-        Format::Symbols => symbols::read_nm(input, limit, &mut parsed)?,
-        Format::Csv => symbols::read_csv(input, limit, &mut parsed)?,
+    let stated_name = match format {
+        Format::Idc => {
+            idc::read(input, limit, &mut parsed)?;
+            None
+        }
+        Format::Map => {
+            map::read(input, limit, &mut parsed)?;
+            None
+        }
+        Format::GhidraXml => ghidra_xml::read_stating(input, limit, &mut parsed)?,
+        Format::Symbols => {
+            symbols::read_nm(input, limit, &mut parsed)?;
+            None
+        }
+        Format::Csv => {
+            symbols::read_csv(input, limit, &mut parsed)?;
+            None
+        }
         Format::IdaPython | Format::GhidraScript => {
             bail!(
                 "{} is an export format; import reads idc, map, ghidra_xml, symbols or csv",
                 format.id()
             )
         }
-    }
-    Ok(parsed)
+    };
+    Ok((parsed, stated_name))
+}
+
+/// Read a file of a known format.
+pub fn parse(format: Format, input: impl Read, limit: u64) -> Result<Parsed> {
+    Ok(parse_stating(format, input, limit)?.0)
 }
 
 /// Names another tool makes itself, which zword makes its own way.
@@ -357,6 +382,8 @@ pub struct Origin {
     pub format: Format,
     pub detected: bool,
     pub file_name: String,
+    /// The program name a Ghidra XML export states in its root element.
+    pub stated_name: Option<String>,
     pub size: u64,
     pub sha256: String,
 }
@@ -481,7 +508,7 @@ pub fn read_input(input: &Input<'_>, format: Option<Format>) -> Result<(Origin, 
                 ),
             };
             file.seek(SeekFrom::Start(0))?;
-            let parsed = parse(format, file, size)?;
+            let (parsed, stated_name) = parse_stating(format, file, size)?;
             let file_name = match input {
                 Input::PinnedFile { file_name, .. } => file_name.chars().take(256).collect(),
                 _ => path
@@ -494,6 +521,7 @@ pub fn read_input(input: &Input<'_>, format: Option<Format>) -> Result<(Origin, 
                     format,
                     detected,
                     file_name,
+                    stated_name,
                     size,
                     sha256,
                 },
@@ -513,12 +541,13 @@ pub fn read_input(input: &Input<'_>, format: Option<Format>) -> Result<(Origin, 
                     true,
                 ),
             };
-            let parsed = parse(format, *bytes, MAX_FILE_BYTES)?;
+            let (parsed, stated_name) = parse_stating(format, *bytes, MAX_FILE_BYTES)?;
             Ok((
                 Origin {
                     format,
                     detected,
                     file_name: name.chars().take(256).collect(),
+                    stated_name,
                     size: bytes.len() as u64,
                     sha256: format!("{:x}", Sha256::digest(bytes)),
                 },
@@ -567,6 +596,217 @@ fn names_agree(imported: &str, observed: &[(&str, Option<&str>)]) -> bool {
         forms.iter().any(|form| wanted.contains(form))
             || detail.is_some_and(|detail| wanted.iter().any(|form| form == detail))
     })
+}
+
+/// The form of a program or input file name compared with the other: its
+/// last path component, lowercased, without a `.exe`, `.dll` or `.bin`
+/// extension. `None` when nothing is left.
+fn program_name_form(name: &str) -> Option<String> {
+    let name = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
+    let lower = name.to_lowercase();
+    let stem = [".exe", ".dll", ".bin"]
+        .into_iter()
+        .find_map(|extension| lower.strip_suffix(extension))
+        .unwrap_or(lower.as_str());
+    (!stem.is_empty()).then(|| stem.to_owned())
+}
+
+/// Whether a file's stated program name names the same program as the
+/// input's file name, or `None` when one of them is empty after
+/// normalization.
+fn program_names_match(stated: &str, input: &str) -> Option<bool> {
+    Some(program_name_form(stated)? == program_name_form(input)?)
+}
+
+/// What the one-call path cache records of a local file.
+#[derive(serde::Deserialize)]
+struct PathRecordName {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    binary_id: String,
+}
+
+/// What the store records of the names this binary was imported under.
+#[derive(Default)]
+struct InputNames {
+    /// The newest recorded name, for the reply.
+    newest: Option<String>,
+    /// The first recorded name that names the same program, for the reply.
+    matched_name: Option<String>,
+    /// A recorded name names the same program as the file states.
+    matched: bool,
+    /// At least one recorded name could be compared with the stated one.
+    comparable: bool,
+    /// The scan reached a conclusion: a recorded name matched, or every
+    /// record was examined. Only then can a non-match refuse the file.
+    complete: bool,
+}
+
+/// Compare the stated program name with the names the store ties to this
+/// binary: the PE resource link record an image's first import from a path
+/// kept, and the path cache's records. A binary imported only by content
+/// or by ID has neither, so there is nothing to compare.
+fn recorded_input_names(root: &Path, binary_id: &str, stated: &str) -> InputNames {
+    let loaded = pe_resource_links::load(root, binary_id);
+    let pe_name = match &loaded {
+        Ok(Some(record)) => record.file_name.as_deref().filter(|name| !name.is_empty()),
+        _ => None,
+    };
+    // The PE record answers with one small read: a match needs no scan.
+    if let Some(name) = pe_name
+        && program_names_match(stated, name) == Some(true)
+    {
+        return InputNames {
+            newest: Some(name.chars().take(256).collect()),
+            matched_name: Some(name.chars().take(256).collect()),
+            matched: true,
+            comparable: true,
+            complete: true,
+        };
+    }
+    let mut evidence = path_recorded_input_names(root, binary_id, stated);
+    if let Some(name) = pe_name {
+        if evidence.newest.is_none() {
+            evidence.newest = Some(name.chars().take(256).collect());
+        }
+        match program_names_match(stated, name) {
+            Some(true) => {
+                evidence.comparable = true;
+                evidence.matched = true;
+                if evidence.matched_name.is_none() {
+                    evidence.matched_name = Some(name.chars().take(256).collect());
+                }
+            }
+            Some(false) => evidence.comparable = true,
+            None => {}
+        }
+    }
+    if loaded.is_err() {
+        // A record the store will not vouch for adds no evidence either
+        // way, and leaves the record set incomplete.
+        evidence.complete = false;
+    }
+    evidence
+}
+
+/// The names the store's path cache ties to this binary.
+fn path_recorded_input_names(root: &Path, binary_id: &str, stated: &str) -> InputNames {
+    let mut evidence = InputNames {
+        complete: true,
+        ..InputNames::default()
+    };
+    let directory = root.join("path-cache");
+    match std::fs::symlink_metadata(&directory) {
+        // A binary imported by content has no path cache: no names.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return evidence,
+        Err(_) => {
+            evidence.complete = false;
+            return evidence;
+        }
+        Ok(metadata) if !metadata.is_dir() || store::is_redirect(&metadata) => {
+            evidence.complete = false;
+            return evidence;
+        }
+        Ok(_) => {}
+    }
+    // The cache holds paths; only read it when the store vouches for the
+    // directory (a local store whose directories are private).
+    if store::trust::admit_local_cached_directory(root, &directory).is_err() {
+        evidence.complete = false;
+        return evidence;
+    }
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        evidence.complete = false;
+        return evidence;
+    };
+    let mut newest: Option<(SystemTime, String)> = None;
+    let mut examined = 0usize;
+    let mut bytes_read = 0u64;
+    for entry in entries {
+        if examined == MAX_PATH_RECORDS {
+            // Records this scan did not see could name another program.
+            evidence.complete = false;
+            break;
+        }
+        examined += 1;
+        let Ok(entry) = entry else {
+            evidence.complete = false;
+            continue;
+        };
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        // A record this scan cannot read could be this binary's.
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            evidence.complete = false;
+            continue;
+        };
+        if !metadata.is_file() || store::is_redirect(&metadata) {
+            evidence.complete = false;
+            continue;
+        }
+        if metadata.len() > MAX_PATH_RECORD_BYTES {
+            evidence.complete = false;
+            continue;
+        }
+        if bytes_read.saturating_add(metadata.len()) > MAX_PATH_CACHE_BYTES {
+            // Records past the read bound could name another program.
+            evidence.complete = false;
+            break;
+        }
+        bytes_read += metadata.len();
+        let Ok(file) = File::open(&path) else {
+            evidence.complete = false;
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_PATH_RECORD_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_PATH_RECORD_BYTES
+        {
+            evidence.complete = false;
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<PathRecordName>(&bytes) else {
+            evidence.complete = false;
+            continue;
+        };
+        if !record.binary_id.eq_ignore_ascii_case(binary_id) {
+            continue;
+        }
+        let Some(name) = Path::new(&record.path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if newest
+            .as_ref()
+            .is_none_or(|(newest, _)| modified >= *newest)
+        {
+            newest = Some((modified, name.chars().take(256).collect()));
+        }
+        // A copy of the same bytes under another name is the same binary.
+        match program_names_match(stated, name) {
+            Some(true) => {
+                evidence.comparable = true;
+                evidence.matched = true;
+                evidence.matched_name = Some(name.chars().take(256).collect());
+                // The match decides the file: later records do not matter.
+                break;
+            }
+            Some(false) => evidence.comparable = true,
+            None => {}
+        }
+    }
+    evidence.newest = newest.map(|(_, name)| name);
+    evidence
 }
 
 /// Clean a comment for the annotation rules: line ends as `\n`, other
@@ -625,6 +865,17 @@ struct Plan {
     promoted: u64,
     /// Typedefs of the file written for them.
     typedefs: u64,
+    /// Names another address already has, stored with a suffix: address
+    /// key, the file's name, the name stored.
+    renamed: BTreeMap<String, (String, String)>,
+}
+
+/// `name_2`, `name_3`, ...: the first that is not `blocked`.
+fn suffixed(name: &str, blocked: impl Fn(&str) -> bool) -> String {
+    (2u64..)
+        .map(|n| format!("{name}_{n}"))
+        .find(|candidate| !blocked(candidate))
+        .expect("a free suffix")
 }
 
 /// What the file and the binary's earlier imports say about type names.
@@ -902,6 +1153,48 @@ pub fn import_parsed(
             "only {agree} of {compared} names agree with the names the image's tables give the same addresses"
         ));
     }
+    // The program name a Ghidra export states is the file's own statement
+    // of which binary it describes. It decides only a file nothing else
+    // decides: no matching hash, not enough agreeing names for
+    // same_binary, and no reason above to refuse it. Addresses inside the
+    // image alone did not decide the verdict before and do not here.
+    let stated_name = origin.stated_name.clone();
+    let decided_same = sha_check == "match" || (compared >= MIN_COMPARED_NAMES && placed_total > 0);
+    let checked = stated_name.is_some() && reasons.is_empty() && !decided_same;
+    let names = if checked {
+        recorded_input_names(root, &binary_id, stated_name.as_deref().unwrap_or_default())
+    } else {
+        InputNames::default()
+    };
+    // A recorded name that names the same program is evidence of it. A
+    // non-match decides only when every record was read; a binary with no
+    // recorded name, or a bounded scan, leaves the check unmade.
+    let name_match = if names.matched {
+        Some(true)
+    } else if names.comparable && names.complete {
+        Some(false)
+    } else {
+        None
+    };
+    let input_name = names.matched_name.or(names.newest);
+    if name_match == Some(false) {
+        reasons.push(format!(
+            "the file states program name {:?} and the input binary's recorded file name is {:?}",
+            stated_name.as_deref().unwrap_or_default(),
+            input_name.as_deref().unwrap_or_default()
+        ));
+    }
+    let name_note = if !checked {
+        stated_name.as_ref().map(
+            |_| "Other evidence decided the verdict, so the stated program name was not checked.",
+        )
+    } else if !names.complete {
+        Some(
+            "Some of the store's recorded input names could not be examined, so the stated program name does not refuse the file.",
+        )
+    } else {
+        None
+    };
     let verdict = if !reasons.is_empty() {
         "wrong_binary"
     } else if sha_check == "match" || (compared >= MIN_COMPARED_NAMES && placed_total > 0) {
@@ -909,10 +1202,26 @@ pub fn import_parsed(
     } else {
         "unverified"
     };
+    let rejection_message = if reasons.is_empty() {
+        "The file does not look like it belongs to this binary; nothing was imported. Check the binary and image_base, or pass allow_other_binary to import anyway.".to_owned()
+    } else {
+        format!(
+            "The file does not look like it belongs to this binary: {}. Nothing was imported; check the binary and image_base, or pass allow_other_binary to import anyway.",
+            reasons.join("; ")
+        )
+    };
     let verification = json!({
         "verdict": verdict,
         "recorded_sha256": sha_check,
         "recorded_md5": parsed.stated_md5.as_ref().map(|_| "not_checked"),
+        "program_name": {
+            "stated": stated_name.as_deref(),
+            "input": input_name.as_deref(),
+            "match": name_match,
+            "checked": checked,
+            "complete": checked.then_some(names.complete),
+            "note": name_note,
+        },
         "addresses_in_image": in_image,
         "addresses_outside_image": outside,
         "observed_names": {"compared": compared, "agree": agree, "disagree": compared - agree, "examples": disagreements},
@@ -935,7 +1244,7 @@ pub fn import_parsed(
             "addresses": addresses,
             "verification": verification,
             "read": read_json,
-            "message": "The file does not look like it belongs to this binary; nothing was imported. Check the binary and image_base, or pass allow_other_binary to import anyway.",
+            "message": rejection_message,
         }));
     }
     let current = annotations::load(root, &binary_id)?;
@@ -1007,6 +1316,9 @@ pub fn import_parsed(
         "warnings": parsed.warnings,
         "author": origin.author(),
     });
+    if !plan.renamed.is_empty() {
+        answer["renamed_duplicates"] = renamed_json(&plan.renamed);
+    }
     let changing = plan.created + plan.changed;
     if options.dry_run {
         answer["status"] = json!("dry_run");
@@ -1052,6 +1364,7 @@ pub fn import_parsed(
         json!({
             "format": origin.format.id(),
             "file_name": origin.file_name,
+            "stated_name": origin.stated_name,
             "size": origin.size,
             "sha256": origin.sha256,
             "stated_image_base": parsed.stated_base.map(hex),
@@ -1124,6 +1437,34 @@ pub fn import_parsed(
     answer["refused_examples"] = refused.examples_json();
     answer["message"] = json!("The annotation store kept refusing entries; nothing was imported.");
     Ok(answer)
+}
+
+/// The names stored with a suffix, as the reply lists them: every one up
+/// to a bound, with the count.
+fn renamed_json(renamed: &BTreeMap<String, (String, String)>) -> Value {
+    const SHOWN: usize = 64;
+    let mut rows: Vec<(u64, &str, &str)> = renamed
+        .iter()
+        .map(|(key, (name, stored))| {
+            let address = u64::from_str_radix(key.trim_start_matches("0x"), 16).unwrap_or(0);
+            (address, name.as_str(), stored.as_str())
+        })
+        .collect();
+    rows.sort();
+    json!({
+        "count": rows.len(),
+        "complete": rows.len() <= SHOWN,
+        "entries": rows
+            .iter()
+            .take(SHOWN)
+            .map(|(address, name, stored)| json!({
+                "address": hex(*address),
+                "name": name,
+                "stored_as": stored,
+            }))
+            .collect::<Vec<_>>(),
+        "note": "Another address already has these names (in the file or the annotations): each is stored with the suffix shown, so every address keeps a name. `annotations` lists them all.",
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1201,10 +1542,26 @@ fn plan(
             );
         }
     }
-    // Names: one per address, one address per name.
+    // Names: one per address, one address per name. A name the file gives
+    // more addresses (C++ overloads) is kept: the lowest address keeps it,
+    // the others get a suffix no name in the file has.
     let mut taken_by_file: HashMap<String, u64> = HashMap::new();
     let mut named: HashSet<u64> = HashSet::new();
-    for (address, item) in &placed_items {
+    let mut renamed: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut name_items: Vec<(u64, &Item)> = placed_items
+        .iter()
+        .filter(|(_, item)| matches!(item, Item::Name { .. }))
+        .copied()
+        .collect();
+    name_items.sort_by_key(|(address, _)| *address);
+    let file_names: HashSet<&str> = name_items
+        .iter()
+        .filter_map(|(_, item)| match item {
+            Item::Name { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    for (address, item) in &name_items {
         let Item::Name {
             name,
             function,
@@ -1239,14 +1596,21 @@ fn plan(
             skipped.add("alias", example);
             continue;
         }
+        let mut stored = name.clone();
         if let Some(&other) = taken_by_file.get(name.as_str())
             && other != address
         {
-            skipped.add(
-                "name_taken",
-                || json!({"address": hex(address), "name": name, "taken_by": hex(other)}),
-            );
-            continue;
+            stored = suffixed(name, |candidate| {
+                file_names.contains(candidate) || taken_by_file.contains_key(candidate)
+            });
+            if let Err(message) = annotations::validate_name(&stored) {
+                skipped.add(
+                    "invalid",
+                    || json!({"address": hex(address), "name": stored, "why": message}),
+                );
+                continue;
+            }
+            renamed.insert(address_key(address), (name.clone(), stored.clone()));
         }
         let kind = match function {
             Some(true) => FUNCTION_NAME,
@@ -1255,8 +1619,8 @@ fn plan(
             _ => GLOBAL_NAME,
         };
         named.insert(address);
-        taken_by_file.insert(name.clone(), address);
-        desired.insert((kind, address_key(address)), json!(name));
+        taken_by_file.insert(stored.clone(), address);
+        desired.insert((kind, address_key(address)), json!(stored));
     }
     // Comments: joined per address in place order.
     let mut comments: BTreeMap<(bool, u64), Vec<(Place, String)>> = BTreeMap::new();
@@ -1423,7 +1787,58 @@ fn plan(
     } else {
         HashSet::new()
     };
+    // Names the file or this import gives: a suffix chosen below is none of
+    // them.
+    let mut desired_names: HashMap<String, String> = desired
+        .iter()
+        .filter(|((kind, _), _)| *kind == FUNCTION_NAME || *kind == GLOBAL_NAME)
+        .filter_map(|((_, key), value)| Some((value.as_str()?.to_owned(), key.clone())))
+        .collect();
+    let file_names: HashSet<&str> = parsed
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Name { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut renamed = renamed;
     for ((kind, key), value) in &desired {
+        // A name another address has in the set is stored with a suffix.
+        let taken = |name: &str| {
+            set_names.get(name).is_some_and(|&(owner_kind, owner_key)| {
+                owner_key != key && !replaced.contains(&(owner_kind, owner_key))
+            })
+        };
+        let mut value = value.clone();
+        if (*kind == FUNCTION_NAME || *kind == GLOBAL_NAME)
+            && let Some(name) = value.as_str()
+            && taken(name)
+        {
+            let original = renamed
+                .get(key)
+                .map_or(name, |(original, _)| original.as_str())
+                .to_owned();
+            let stored = suffixed(&original, |candidate| {
+                file_names.contains(candidate)
+                    || taken(candidate)
+                    || desired_names
+                        .get(candidate)
+                        .is_some_and(|owner| owner != key)
+            });
+            if let Err(message) = annotations::validate_name(&stored) {
+                skipped.add(
+                    "invalid",
+                    || json!({"key": key, "name": stored, "why": message}),
+                );
+                renamed.remove(key);
+                continue;
+            }
+            desired_names.insert(stored.clone(), key.clone());
+            renamed.insert(key.clone(), (original, stored.clone()));
+            value = json!(stored);
+        }
+        let value = &value;
         // A name may also sit under the other name kind at this address.
         let other_kind = match *kind {
             FUNCTION_NAME => Some(GLOBAL_NAME),
@@ -1443,21 +1858,11 @@ fn plan(
                     "conflict",
                     || json!({"kind": kind, "key": key, "kept": entry.value, "file": value}),
                 );
+                // Nothing is stored under the suffix either.
+                renamed.remove(key);
                 continue;
             }
             _ => {}
-        }
-        if let Some(name) = value.as_str()
-            && (*kind == FUNCTION_NAME || *kind == GLOBAL_NAME)
-            && let Some(&(owner_kind, owner_key)) = set_names.get(name)
-            && owner_key != key
-            && !replaced.contains(&(owner_kind, owner_key))
-        {
-            skipped.add(
-                "name_taken",
-                || json!({"key": key, "name": name, "taken_by": owner_key}),
-            );
-            continue;
         }
         if existing.is_some() {
             changed += 1;
@@ -1487,5 +1892,6 @@ fn plan(
         prototypes,
         promoted,
         typedefs,
+        renamed,
     }
 }

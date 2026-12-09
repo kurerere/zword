@@ -20,6 +20,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 #[cfg(windows)]
 use zword::windows_path_trust::windows_profile;
 use zword::{debugger::Endpoint, store};
@@ -42,7 +43,65 @@ const MAX_PROFILE_NAME_BYTES: usize = 32;
 const MAX_OUTPUT_NAME_BYTES: usize = 128;
 const MIN_TOKEN_BYTES: usize = 32;
 const MAX_TOKEN_BYTES: usize = 512;
-pub(crate) const MAX_HTTP_BODY_BYTES: usize = 16 * 1024;
+/// The largest HTTP request body. It matches the 16 MiB line limit of the
+/// stdio transport (rmcp's `DEFAULT_MAX_LINE_LENGTH`), so a JSON-RPC
+/// message that works over stdio also fits over HTTP. That leaves room for
+/// the documented inline interop text of
+/// `zword::interop::MAX_INLINE_BYTES` (4 MiB) plus the JSON-RPC envelope
+/// and typical JSON escaping; text whose encoded request is larger is
+/// imported from a file. Each body is buffered whole, and bodies share the
+/// server's buffer budget (`BODY_BUDGET_BYTES`), so the bodies at once stay
+/// bounded even when every connection sends the largest body; the MCP
+/// service can hold a second copy of each while it parses. The bearer token
+/// is checked before a body is read, and a body whose declared length is
+/// over the cap is refused after a small bounded drain, before an MCP
+/// request is built from it. A message over 16 MiB is dropped by the stdio
+/// transport as well, so larger calls are split, not sent.
+pub(crate) const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+const _: () = assert!(
+    MAX_HTTP_BODY_BYTES >= 2 * zword::interop::MAX_INLINE_BYTES,
+    "the HTTP body cap must leave room for the largest inline text and its JSON encoding"
+);
+
+/// The request-body bytes the server buffers at once, across every
+/// connection. A request reserves its declared size (or the whole cap when
+/// the body has framing but no usable length, as with a chunked body)
+/// before its body is read, and holds the reservation while the MCP service
+/// handles it, so the bodies alive at once stay within this budget even
+/// when every connection sends the largest body the cap allows. The service
+/// can hold a second copy of each while it parses. A body of at most one
+/// unit does not take the budget: the connection cap bounds those bodies on
+/// its own, and they never queue behind a large request.
+const BODY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+/// The unit a body reservation is rounded up to; a smaller request reserves
+/// one unit.
+const BODY_BUDGET_UNIT: usize = 64 * 1024;
+const _: () = assert!(
+    MAX_HTTP_BODY_BYTES <= BODY_BUDGET_BYTES,
+    "a request body must fit in the server's body budget"
+);
+
+/// The budget a request reserves: its declared body size, or the whole cap
+/// when the body has framing but no usable length (a chunked body), rounded
+/// up to a unit and never more than the budget itself. A request with no
+/// body framing has no body to buffer and reserves one unit.
+fn body_budget_units(declared: Option<u64>, framed: bool, body_limit: usize) -> u32 {
+    let bytes = match declared {
+        Some(bytes) => usize::try_from(bytes).ok().unwrap_or(body_limit),
+        None if framed => body_limit,
+        None => 0,
+    }
+    .min(body_limit);
+    let units = bytes.div_ceil(BODY_BUDGET_UNIT).max(1);
+    u32::try_from(units.min(BODY_BUDGET_BYTES / BODY_BUDGET_UNIT)).unwrap_or(u32::MAX)
+}
+
+/// Whether a request states body framing at all: a `Content-Length`, which
+/// may be unusable, or a `Transfer-Encoding`.
+fn has_body_framing(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::CONTENT_LENGTH) || headers.contains_key(header::TRANSFER_ENCODING)
+}
 
 /// Where `patch_write` may create files.
 pub(crate) struct PatchOutput {
@@ -333,7 +392,8 @@ fn trusted_debug_path(path: &Path, directory: bool) -> Result<()> {
             } else {
                 zword::macos_path_trust::ObjectKind::MutationProtectedDirectory
             },
-        )?;
+        )
+        .with_context(|| zword::macos_path_trust::refusal("debug path", &current))?;
         if let Some(parent) = &parent {
             ensure!(
                 parent.mode() & 0o022 == 0 || parent.mode() & 0o1000 != 0,
@@ -581,6 +641,9 @@ pub(crate) struct HttpGuard {
     token: String,
     /// `host:port` forms a client may address this server by.
     hosts: Vec<String>,
+    /// Units of `BODY_BUDGET_UNIT` bytes that request bodies may occupy at
+    /// once; see `BODY_BUDGET_BYTES`.
+    body_budget: Arc<Semaphore>,
 }
 
 impl HttpGuard {
@@ -591,7 +654,11 @@ impl HttpGuard {
             std::net::IpAddr::V4(ip) => hosts.push(format!("{ip}:{port}")),
             std::net::IpAddr::V6(ip) => hosts.push(format!("[{ip}]:{port}")),
         }
-        Self { token, hosts }
+        Self {
+            token,
+            hosts,
+            body_budget: Arc::new(Semaphore::new(BODY_BUDGET_BYTES / BODY_BUDGET_UNIT)),
+        }
     }
 
     /// Why a request is refused, if it is.
@@ -682,7 +749,7 @@ pub(crate) async fn guard(
     request: Request,
     next: Next,
 ) -> Response {
-    guard_with_timeout(guard, request, next, BODY_READ_TIMEOUT).await
+    guard_with_timeout(guard, request, next, BODY_READ_TIMEOUT, MAX_HTTP_BODY_BYTES).await
 }
 
 async fn guard_with_timeout(
@@ -690,52 +757,112 @@ async fn guard_with_timeout(
     request: Request,
     next: Next,
     body_timeout: std::time::Duration,
+    body_limit: usize,
 ) -> Response {
     let authority = request
         .uri()
         .authority()
         .map(|authority| authority.as_str().to_owned());
     if let Some(refusal) = guard.refusal(request.headers(), authority.as_deref()) {
-        // Read what is left of a refused request (at most the body cap, for
-        // at most a second) before answering. The answer closes the
+        // Read what is left of a refused request (at most REFUSAL_DRAIN_BYTES,
+        // for at most a second) before answering. The answer closes the
         // connection; closing with unread bytes makes the kernel reset it,
         // and on macOS the reset can discard the answer before the client
         // reads it, so the client would never see its 401 or 403.
         let (_, body) = request.into_parts();
         let _ = tokio::time::timeout(
             REFUSAL_DRAIN_TIMEOUT,
-            axum::body::to_bytes(body, MAX_HTTP_BODY_BYTES),
+            axum::body::to_bytes(body, REFUSAL_DRAIN_BYTES),
         )
         .await;
         return refusal_response(refusal);
     }
-    let (parts, body) = request.into_parts();
-    let bytes = match tokio::time::timeout(
-        body_timeout,
-        axum::body::to_bytes(body, MAX_HTTP_BODY_BYTES),
-    )
-    .await
+    let declared = declared_body_bytes(request.headers());
+    let framed = has_body_framing(request.headers());
+    // The declared length is checked before the body is dispatched, so a
+    // client that announces an over-cap body is refused without an MCP
+    // request being built from it and without buffering the body: an
+    // over-cap body cannot be drained whole, so a small best-effort drain
+    // only keeps the connection from resetting before the answer is read.
+    if let Some(declared) = declared
+        && declared > body_limit as u64
     {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(_)) => {
-            return (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                [(header::CONNECTION, "close")],
-                "the request body could not be read within 16 KiB",
-            )
-                .into_response();
-        }
-        Err(_) => {
-            return (
-                StatusCode::REQUEST_TIMEOUT,
-                [(header::CONNECTION, "close")],
-                "the request body did not arrive in time",
-            )
-                .into_response();
-        }
+        let (_, body) = request.into_parts();
+        let _ = tokio::time::timeout(
+            REFUSAL_DRAIN_TIMEOUT,
+            axum::body::to_bytes(body, OVER_CAP_DRAIN_BYTES),
+        )
+        .await;
+        return body_too_large(Some(declared), body_limit);
+    }
+    // Reserve this body's share of the server's buffering budget before it
+    // is read, and hold it while the service handles the request, so the
+    // bodies buffered at once stay bounded however many clients connect. A
+    // body of at most one unit skips the budget: the connection cap keeps
+    // those bodies bounded, and they never queue behind a large request.
+    let units = body_budget_units(declared, framed, body_limit);
+    let _budget = if units > 1 {
+        Some(
+            guard
+                .body_budget
+                .clone()
+                .acquire_many_owned(units)
+                .await
+                .expect("the request body budget is never closed"),
+        )
+    } else {
+        None
     };
+    let (parts, body) = request.into_parts();
+    let bytes =
+        match tokio::time::timeout(body_timeout, axum::body::to_bytes(body, body_limit)).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) => return body_too_large(None, body_limit),
+            Err(_) => {
+                return (
+                    StatusCode::REQUEST_TIMEOUT,
+                    [(header::CONNECTION, "close")],
+                    "the request body did not arrive in time",
+                )
+                    .into_response();
+            }
+        };
     next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
         .await
+}
+
+/// The body length a request declares, if it states exactly one numeric
+/// `Content-Length`.
+fn declared_body_bytes(headers: &HeaderMap) -> Option<u64> {
+    let mut values = headers.get_all(header::CONTENT_LENGTH).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    std::str::from_utf8(value.as_bytes())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The answer to a request body over the cap; it closes the connection and
+/// names the limit.
+fn body_too_large(declared: Option<u64>, limit: usize) -> Response {
+    let message = match declared {
+        Some(bytes) => format!(
+            "the request body declares {bytes} bytes, over this server's limit of {limit} bytes; nothing was processed"
+        ),
+        None => format!(
+            "the request body exceeds this server's limit of {limit} bytes, or the connection ended before it was complete"
+        ),
+    };
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        [(header::CONNECTION, "close")],
+        message,
+    )
+        .into_response()
 }
 
 /// The answer to a refused request; it closes the connection.
@@ -756,6 +883,16 @@ fn refusal_response((status, message): (StatusCode, &'static str)) -> Response {
 
 /// How long a refused request may take to send the rest of its body.
 pub(crate) const REFUSAL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+/// The part of a refused request's body that is read and discarded before
+/// its 401 or 403. A refused request has no valid token, so this stays
+/// small: it only keeps the connection from resetting before the answer is
+/// read, and no larger body is buffered for it.
+const REFUSAL_DRAIN_BYTES: usize = 16 * 1024;
+/// The part of an over-cap request's body that is read and discarded before
+/// its 413. Such a body cannot be drained whole, but reading a small one
+/// completely keeps the answer from being lost to a reset; no more than
+/// this is buffered for a request already refused.
+const OVER_CAP_DRAIN_BYTES: usize = 64 * 1024;
 
 /// Connections the HTTP transport serves at once. Further ones wait in the
 /// listen queue until one ends.
@@ -889,7 +1026,11 @@ enum ReadPhase {
 
 /// One accepted connection: its slot, and the deadline of the phase it is
 /// in. The header phase ends at the first blank line (`\r\n\r\n`); the
-/// first byte written of an answer starts a new idle phase.
+/// first byte written of an answer starts a new idle phase, and every
+/// later byte written starts its deadline again. The idle deadline so
+/// measures silence, no byte moving in either direction: an answer may
+/// take longer than the idle limit to write as long as the client keeps
+/// reading it. A client that stops reading is ended by the write deadline.
 pub(crate) struct LimitedStream {
     stream: tokio::net::TcpStream,
     _slot: tokio::sync::OwnedSemaphorePermit,
@@ -937,6 +1078,31 @@ impl LimitedStream {
         self.deadline
             .as_mut()
             .reset(tokio::time::Instant::now() + after);
+    }
+
+    /// Bytes of an answer went out: the next request starts from idle, and
+    /// the idle deadline starts again from now.
+    ///
+    /// It starts again at every write, not only the first of an answer. The
+    /// server looks for the end of the connection while it writes, and such
+    /// a read reports the deadline once it has passed: counted from the
+    /// first byte alone, it cut every answer that took longer than the idle
+    /// limit to write, also for a client that was reading all of it.
+    ///
+    /// The idle deadline is polled here, so that its timer wakes this
+    /// connection's task. Nothing else is sure to: the server reads again
+    /// right after the headers of a request, and that read waits in the
+    /// request phase without looking at the deadline, so the server does not
+    /// read again after the answer. Without this poll the deadline had a
+    /// waker only if an earlier read had waited before the request came, and
+    /// no timer had run out since; otherwise a silent client kept its
+    /// connection and its slot for good.
+    fn answer_written(&mut self, context: &mut std::task::Context<'_>) {
+        self.phase = ReadPhase::Idle;
+        self.rearm(self.idle_timeout);
+        // Just rearmed, so this only stores the waker; the next read
+        // reports the deadline once it has passed.
+        let _ = self.deadline.as_mut().poll(context);
     }
 
     fn write_timed_out(&mut self, context: &mut std::task::Context<'_>) -> bool {
@@ -1045,13 +1211,8 @@ impl tokio::io::AsyncWrite for LimitedStream {
                 "the response was not written in time",
             )));
         }
-        if matches!(result, std::task::Poll::Ready(Ok(written)) if written > 0)
-            && !matches!(this.phase, ReadPhase::Idle)
-        {
-            // An answer is going out: the next request starts from idle.
-            this.phase = ReadPhase::Idle;
-            let idle = this.idle_timeout;
-            this.rearm(idle);
+        if matches!(result, std::task::Poll::Ready(Ok(written)) if written > 0) {
+            this.answer_written(context);
         }
         result
     }
@@ -1111,12 +1272,8 @@ impl tokio::io::AsyncWrite for LimitedStream {
                 "the response was not written in time",
             )));
         }
-        if matches!(result, std::task::Poll::Ready(Ok(written)) if written > 0)
-            && !matches!(this.phase, ReadPhase::Idle)
-        {
-            this.phase = ReadPhase::Idle;
-            let idle = this.idle_timeout;
-            this.rearm(idle);
+        if matches!(result, std::task::Poll::Ready(Ok(written)) if written > 0) {
+            this.answer_written(context);
         }
         result
     }
@@ -1196,6 +1353,32 @@ mod tests {
             );
         }
         map
+    }
+
+    /// M8: bodies reserve a share of the server's buffer budget before they
+    /// are read, so concurrent large bodies cannot aggregate past it.
+    #[test]
+    fn request_bodies_reserve_a_bounded_share_of_the_buffer_budget() {
+        let limit = 1024 * 1024;
+        assert_eq!(body_budget_units(Some(0), true, limit), 1);
+        assert_eq!(body_budget_units(Some(1), true, limit), 1);
+        assert_eq!(
+            body_budget_units(Some(BODY_BUDGET_UNIT as u64), true, limit),
+            1
+        );
+        assert_eq!(
+            body_budget_units(Some(BODY_BUDGET_UNIT as u64 + 1), true, limit),
+            2
+        );
+        assert_eq!(body_budget_units(Some(limit as u64), true, limit), 16);
+        // A chunked body reserves the whole cap; a request with no framing
+        // has no body and reserves one unit.
+        assert_eq!(body_budget_units(None, true, limit), 16);
+        assert_eq!(body_budget_units(None, false, limit), 1);
+        assert_eq!(body_budget_units(Some(u64::MAX), true, limit), 16);
+        // No reservation is larger than the whole budget.
+        let budget = (BODY_BUDGET_BYTES / BODY_BUDGET_UNIT) as u32;
+        assert_eq!(body_budget_units(Some(u64::MAX), true, usize::MAX), budget);
     }
 
     /// M4: without the token, with a wrong one, from a web page or under a
@@ -1394,6 +1577,155 @@ mod tests {
         server.abort();
     }
 
+    /// M8: an HTTP request must carry the inline text tools document. A
+    /// 20 KB `interop_import` text is small; the body cap matches the stdio
+    /// transport's 16 MiB line limit and leaves room for the 4 MiB inline
+    /// text limit plus the JSON-RPC envelope and JSON escaping. A body over
+    /// the cap, declared or streamed, is still refused with 413, and the
+    /// answer names the limit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_body_carries_documented_inline_text_and_refuses_oversize() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn post(address: std::net::SocketAddr, headers: &str, body: &[u8]) -> (u16, String) {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let request = format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\n{headers}\r\n\r\n",
+                address.port(),
+                "a".repeat(64)
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+            let mut reply = Vec::new();
+            // A reset after the answer does not change what the client
+            // already received; only an empty answer is a failure.
+            if let Err(error) = stream.read_to_end(&mut reply).await {
+                assert!(!reply.is_empty(), "reading the answer: {error}");
+            }
+            let text = String::from_utf8_lossy(&reply).into_owned();
+            let status = text
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|code| code.parse().ok())
+                .expect("an HTTP status line");
+            (status, text)
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limited = LimitedListener::with_limits(
+            listener,
+            1,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(2),
+        );
+        let http_guard = Arc::new(HttpGuard::new("a".repeat(64), address));
+        let router = axum::Router::new()
+            .route(
+                "/mcp",
+                axum::routing::post(|body: String| async move { body.len().to_string() }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                http_guard,
+                super::guard,
+            ));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(limited, router).await;
+        });
+
+        // `interop_import` accepts inline text up to MAX_INLINE_BYTES; the
+        // const assertion above keeps the HTTP body roomy enough for it, its
+        // JSON encoding and the envelope.
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "interop_import",
+                "arguments": {
+                    "binary_id": "a".repeat(64),
+                    "text": "A".repeat(20 * 1024),
+                    "format": "ghidra_xml",
+                }
+            }
+        })
+        .to_string();
+        assert!(body.len() > 20 * 1024, "{}", body.len());
+        let headers = format!("Content-Length: {}\r\nConnection: close", body.len());
+        let (status, reply) = post(address, &headers, body.as_bytes()).await;
+        assert_eq!(status, 200, "{reply}");
+        assert!(
+            reply.ends_with(&body.len().to_string()),
+            "the whole 20 KB tool request must reach the service: {reply}"
+        );
+
+        // A body that declares more than the cap is refused with 413 before
+        // an MCP request is built from it. The client sends only the start of
+        // the body and keeps the connection open, so the drain ends at its
+        // deadline with every sent byte read and the answer is not lost to a
+        // reset. The "declares" wording comes only from the declared-length
+        // check, so the test fails if that check is removed.
+        let declared = MAX_HTTP_BODY_BYTES + 1;
+        let headers = format!("Content-Length: {declared}\r\nConnection: close");
+        let (status, reply) = post(address, &headers, b"{\"jsonrpc\":").await;
+        assert_eq!(status, 413, "{reply}");
+        assert!(
+            reply.contains(&format!("declares {declared} bytes"))
+                && reply.contains(&format!("limit of {MAX_HTTP_BODY_BYTES} bytes")),
+            "the 413 must name the declared length and the limit: {reply}"
+        );
+        server.abort();
+
+        // A body with no declared length is bounded while it is read: a
+        // chunked body over an injected cap is refused with the read limit
+        // in the answer. The cap is over one budget unit, so this also
+        // exercises the body budget's reservation.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let small_address = listener.local_addr().unwrap();
+        let limited = LimitedListener::with_limits(
+            listener,
+            1,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(2),
+        );
+        let http_guard = Arc::new(HttpGuard::new("a".repeat(64), small_address));
+        let small_limit = 128 * 1024;
+        let router = axum::Router::new()
+            .route(
+                "/mcp",
+                axum::routing::post(|body: String| async move { body.len().to_string() }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                http_guard,
+                move |State(guard): State<Arc<HttpGuard>>, request: Request, next: Next| async move {
+                    super::guard_with_timeout(
+                        guard,
+                        request,
+                        next,
+                        std::time::Duration::from_secs(2),
+                        small_limit,
+                    )
+                    .await
+                },
+            ));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(limited, router).await;
+        });
+        let data = "A".repeat(small_limit + 1);
+        let chunked = format!("{:x}\r\n{data}\r\n0\r\n\r\n", data.len());
+        let headers = "Transfer-Encoding: chunked\r\nConnection: close";
+        let (status, reply) = post(small_address, headers, chunked.as_bytes()).await;
+        assert_eq!(status, 413, "{reply}");
+        assert!(
+            reply.contains(&format!("limit of {small_limit} bytes")),
+            "the 413 must name the cap enforced while reading: {reply}"
+        );
+        server.abort();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn incomplete_request_body_releases_connection_slot() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1417,6 +1749,7 @@ mod tests {
                         request,
                         next,
                         std::time::Duration::from_millis(250),
+                        MAX_HTTP_BODY_BYTES,
                     )
                     .await
                 },
@@ -1539,6 +1872,7 @@ mod tests {
                         request,
                         next,
                         std::time::Duration::from_millis(250),
+                        MAX_HTTP_BODY_BYTES,
                     )
                     .await
                 },
@@ -1630,6 +1964,241 @@ mod tests {
         });
         received.unwrap();
         assert!(String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 200"));
+        server.abort();
+    }
+
+    /// Sends one keep-alive request on `client`, reads its answer and leaves
+    /// the connection open and silent.
+    async fn answered_and_left_open(client: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut reply = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        while !reply.ends_with(b"ok") {
+            let read =
+                tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut buffer))
+                    .await
+                    .expect("the first request is answered")
+                    .unwrap();
+            assert!(read > 0, "the connection closed before its answer");
+            reply.extend_from_slice(&buffer[..read]);
+        }
+        assert!(String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 200"));
+    }
+
+    /// Asks for `/ok` on a new connection and returns how long the answer
+    /// took, or panics when the only slot is not free within five seconds.
+    async fn next_client_is_served(
+        address: std::net::SocketAddr,
+        slots: &tokio::sync::Semaphore,
+    ) -> std::time::Duration {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let started = std::time::Instant::now();
+        let mut next = tokio::net::TcpStream::connect(address).await.unwrap();
+        next.write_all(b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            next.read_to_end(&mut reply),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "an answered, silent connection held its slot past the idle deadline: free_slots={}, reply_bytes={}",
+                slots.available_permits(),
+                reply.len()
+            )
+        })
+        .unwrap();
+        assert!(String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 200"));
+        started.elapsed()
+    }
+
+    /// The idle deadline holds when no read ever waited before the answer:
+    /// the whole request is in the socket before the server first reads, so
+    /// the server reads it at once, answers, and only then waits. The
+    /// connection must still end at the idle deadline and free its slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_deadline_holds_when_the_request_was_waiting_at_the_first_read() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        // The connection completes in the listen queue; nothing accepts yet.
+        let mut first = tokio::net::TcpStream::connect(address).await.unwrap();
+        first
+            .write_all(b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let limited = LimitedListener::with_limits(
+            listener,
+            1,
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_millis(500),
+        );
+        let slots = limited.slots.clone();
+        let router = axum::Router::new().route("/ok", axum::routing::get(|| async { "ok" }));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(limited, router).await;
+        });
+        answered_and_left_open(&mut first).await;
+        next_client_is_served(address, &slots).await;
+        drop(first);
+        server.abort();
+    }
+
+    /// The idle deadline holds after a handler that outlives the header
+    /// deadline. The header deadline's timer runs out while the handler
+    /// works, which must not end the request, and the idle deadline that
+    /// starts with the answer must still end the silent connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_deadline_holds_after_a_handler_slower_than_the_header_deadline() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limited = LimitedListener::with_limits(
+            listener,
+            1,
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_millis(500),
+        );
+        let slots = limited.slots.clone();
+        let router = axum::Router::new()
+            .route(
+                "/slow",
+                axum::routing::get(|| async {
+                    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                    "ok"
+                }),
+            )
+            .route("/ok", axum::routing::get(|| async { "ok" }));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(limited, router).await;
+        });
+        let mut first = tokio::net::TcpStream::connect(address).await.unwrap();
+        // The server waits for the request first, inside the header deadline.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        first
+            .write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        answered_and_left_open(&mut first).await;
+        next_client_is_served(address, &slots).await;
+        drop(first);
+        server.abort();
+    }
+
+    /// A body of `left` pieces of 1024 bytes, one every `pause`.
+    struct PacedBody {
+        left: usize,
+        pause: std::time::Duration,
+        next: std::pin::Pin<Box<tokio::time::Sleep>>,
+    }
+
+    impl axum::body::HttpBody for PacedBody {
+        type Data = axum::body::Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            if self.left == 0 {
+                return std::task::Poll::Ready(None);
+            }
+            if self.next.as_mut().poll(context).is_pending() {
+                return std::task::Poll::Pending;
+            }
+            self.left -= 1;
+            let at = tokio::time::Instant::now() + self.pause;
+            self.next.as_mut().reset(at);
+            let piece = axum::body::Bytes::from(vec![b'x'; 1024]);
+            std::task::Poll::Ready(Some(Ok(http_body::Frame::data(piece))))
+        }
+    }
+
+    /// The idle deadline measures silence, not the time since an answer
+    /// began: an answer that takes three times the idle limit to write, a
+    /// piece every 100 ms to a client that reads each one, arrives whole.
+    /// The connection is kept alive, so that the server goes on reading
+    /// while it writes, and still ends at the idle deadline once the answer
+    /// is out and the client says nothing more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn long_answer_to_a_reading_client_outlives_the_idle_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const PIECES: usize = 15;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let limited = LimitedListener::with_limits(
+            listener,
+            1,
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(500),
+        );
+        let slots = limited.slots.clone();
+        let router = axum::Router::new()
+            .route(
+                "/long",
+                axum::routing::get(|| async {
+                    let pause = std::time::Duration::from_millis(100);
+                    axum::body::Body::new(PacedBody {
+                        left: PIECES,
+                        pause,
+                        next: Box::pin(tokio::time::sleep(pause)),
+                    })
+                }),
+            )
+            .route("/ok", axum::routing::get(|| async { "ok" }));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(limited, router).await;
+        });
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(b"GET /long HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let mut reply = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        // The bytes of the body received so far (the headers hold no `x`
+        // that is counted: they end at the first blank line).
+        let body_bytes = |reply: &[u8]| {
+            let headers = reply
+                .windows(4)
+                .position(|four| four == b"\r\n\r\n")
+                .map_or(reply.len(), |at| at + 4);
+            reply[headers..]
+                .iter()
+                .filter(|&&byte| byte == b'x')
+                .count()
+        };
+        // The last chunk of a chunked answer.
+        while !reply.ends_with(b"\r\n0\r\n\r\n") {
+            let read =
+                tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut buffer))
+                    .await
+                    .expect("the answer keeps arriving")
+                    .unwrap();
+            assert!(
+                read > 0,
+                "the answer was cut after {} of {} body bytes, {} ms after the request",
+                body_bytes(&reply),
+                PIECES * 1024,
+                started.elapsed().as_millis()
+            );
+            reply.extend_from_slice(&buffer[..read]);
+        }
+        assert!(String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 200"));
+        assert_eq!(body_bytes(&reply), PIECES * 1024);
+        // Three times the idle limit, so the limit ran out during the answer.
+        assert!(started.elapsed() >= std::time::Duration::from_millis(1400));
+        // The answered connection is silent now: the idle deadline ends it.
+        next_client_is_served(address, &slots).await;
+        drop(client);
         server.abort();
     }
 

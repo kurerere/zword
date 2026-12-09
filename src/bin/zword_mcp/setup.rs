@@ -52,6 +52,16 @@ pub struct SetupArgs {
     /// current directory.
     #[arg(long)]
     pub project_dir: Option<PathBuf>,
+    /// Windows: a SID the access-control check of the store and output
+    /// folders treats as trusted (see docs/install.md). Setup checks the
+    /// store with it and writes it into the entry. Repeatable.
+    #[arg(long = "trust-windows-sid", value_name = "SID")]
+    pub trust_windows_sid: Vec<String>,
+    /// Windows: refuse a store whose parents other accounts can change
+    /// (see docs/install.md). Setup checks the store with it and writes it
+    /// into the entry.
+    #[arg(long = "strict-path-trust")]
+    pub strict_path_trust: bool,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +96,9 @@ pub struct Environment {
     pub current_dir: PathBuf,
     /// The zword-mcp executable the entry launches.
     pub executable: PathBuf,
+    /// Whether the server will accept the store location: the error it
+    /// would give, or the notes it would print.
+    pub store_check: fn(&Path) -> Result<Vec<String>>,
 }
 
 impl Environment {
@@ -103,6 +116,7 @@ impl Environment {
             os: std::env::consts::OS,
             current_dir: std::env::current_dir()?,
             executable: std::env::current_exe().context("finding the zword-mcp executable")?,
+            store_check: |_| Ok(Vec::new()),
         })
     }
 
@@ -340,6 +354,12 @@ pub fn run(
         import_root.to_string_lossy().into_owned(),
     ];
     arguments.extend(["--tools".to_owned(), selection.to_owned()]);
+    for sid in &args.trust_windows_sid {
+        arguments.extend(["--trust-windows-sid".to_owned(), sid.clone()]);
+    }
+    if args.strict_path_trust {
+        arguments.push("--strict-path-trust".to_owned());
+    }
     let created = if args.print {
         "would be created"
     } else {
@@ -364,6 +384,27 @@ pub fn run(
                     .with_context(|| format!("creating {}", directory.display()))?;
             }
             writeln!(out, "  {label:<12} {} ({created})", directory.display())?;
+        }
+    }
+    // A store the server would refuse is said here, with the folder, the
+    // principal and the commands, before any client is configured.
+    match (environment.store_check)(&store) {
+        Ok(notes) => {
+            for note in notes {
+                writeln!(out, "  note: {note}")?;
+            }
+        }
+        Err(error) if args.print => {
+            writeln!(
+                out,
+                "  The server would refuse this store location:\n{error:#}"
+            )?;
+        }
+        Err(error) => {
+            return Err(error.context(format!(
+                "zword-mcp would refuse the store location {}; no client was configured",
+                store.display()
+            )));
         }
     }
     writeln!(out, "  {:<12} {selection}: {}", "tools", selected.summary())?;
@@ -492,6 +533,7 @@ mod tests {
             os,
             current_dir: root.join("project"),
             executable: root.join("bin").join("zword-mcp"),
+            store_check: |_| Ok(Vec::new()),
         }
     }
 
@@ -505,6 +547,8 @@ mod tests {
             import_root: None,
             tools: None,
             project_dir: None,
+            trust_windows_sid: Vec::new(),
+            strict_path_trust: false,
         }
     }
 
@@ -727,6 +771,67 @@ mod tests {
         assert!(!scratch.0.join("home").exists(), "{report}");
         assert!(!scratch.0.join("appdata").exists());
         assert!(!scratch.0.join("project").join(".mcp.json").exists());
+    }
+
+    /// A store location the server would refuse stops setup with the
+    /// server's own message before any client file is written; --print
+    /// shows it and goes on. Notes of the check are printed, and a trusted
+    /// SID given to setup is written into the entry.
+    #[test]
+    fn a_refused_store_location_is_reported_before_any_client_is_configured() {
+        let scratch = Scratch::new("store-check");
+        let mut environment = environment(&scratch.0, "windows");
+        environment.store_check =
+            |store| anyhow::bail!("REFUSED {} icacls /remove", store.display());
+        let wanted = args(&[Client::Cursor]);
+        let mut report = Vec::new();
+        let error = run(&wanted, &environment, &catalog, &mut report).unwrap_err();
+        let message = format!("{error:#}");
+        let store = scratch.0.join("home").join("zword").join("store");
+        assert!(
+            message.contains(&format!("REFUSED {} icacls /remove", store.display())),
+            "{message}"
+        );
+        assert!(message.contains("no client was configured"), "{message}");
+        assert!(
+            !scratch
+                .0
+                .join("home")
+                .join(".cursor")
+                .join("mcp.json")
+                .exists()
+        );
+
+        let mut dry = wanted.clone();
+        dry.print = true;
+        let (_, report) = run_quiet(&dry, &environment);
+        assert!(
+            report.contains("would refuse this store location"),
+            "{report}"
+        );
+        assert!(report.contains("icacls /remove"), "{report}");
+
+        environment.store_check = |_| Ok(vec!["entry for S-1-5-21-1-2-3-4 ignored".to_owned()]);
+        let mut trusted = wanted.clone();
+        trusted.strict_path_trust = true;
+        trusted.trust_windows_sid = vec!["S-1-5-21-9-8-7-1001".to_owned()];
+        let (outcomes, report) = run_quiet(&trusted, &environment);
+        assert_eq!(outcomes, [(Client::Cursor, Outcome::Written)]);
+        assert!(
+            report.contains("note: entry for S-1-5-21-1-2-3-4 ignored"),
+            "{report}"
+        );
+        let entry = read(&scratch.0.join("home").join(".cursor").join("mcp.json"));
+        let arguments = entry["mcpServers"]["zword"]["args"].to_string();
+        assert!(
+            arguments.contains(r#""--trust-windows-sid","S-1-5-21-9-8-7-1001""#),
+            "{arguments}"
+        );
+        // The entry starts the server in the mode setup checked with.
+        assert!(
+            arguments.contains(r#""--strict-path-trust""#),
+            "{arguments}"
+        );
     }
 
     /// A file that is not JSON, or whose mcpServers is not an object, is

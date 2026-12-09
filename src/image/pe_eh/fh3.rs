@@ -458,7 +458,7 @@ pub(super) fn parse_general<'a>(
 mod tests {
     use super::*;
 
-    const BASE: u64 = 0x1400_0000_0;
+    const BASE: u64 = 0x0001_4000_0000;
     const CATCH: usize = 0x400;
     const PROTECTED: usize = 0x314;
     const CONTINUATION: usize = PROTECTED + 7;

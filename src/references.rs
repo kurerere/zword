@@ -735,9 +735,14 @@ fn build_with_limits(
                         }
                         rows.extend(table_rows);
                         resolved_tables += 1;
-                    } else if let Some(row) =
-                        import_reference(&graph.format, block, index, isa, graph_index)
-                    {
+                    } else if let Some(row) = import_reference(
+                        &graph.format,
+                        &graph.blocks,
+                        block,
+                        index,
+                        isa,
+                        graph_index,
+                    ) {
                         if runs.received + rows.len() == limits.references {
                             coverage.budget_limited = true;
                             break;
@@ -912,6 +917,7 @@ pub fn page_from(
 
 fn import_reference(
     format: &str,
+    blocks: &[Block],
     block: &Block,
     index: usize,
     isa: InstructionSet,
@@ -928,6 +934,11 @@ fn import_reference(
     };
     let (_, bytes) = decode_source(record, isa, flow)?;
     let slot_address = match format {
+        // A PE i386 annotation may come from a register loaded on every
+        // path (`crate::x86_32_abi`), so its load is looked up in the graph.
+        "pe" if isa == InstructionSet::X86_32 => {
+            crate::x86_32_abi::witnessed_import_slot(blocks, record)?
+        }
         "pe" => {
             let annotation = record.pe_import.as_ref()?;
             let found = pe_import_calls::find_slot(isa, block, index)?;
@@ -1898,7 +1909,16 @@ mod tests {
                 })),
             }],
         };
-        let read = |block: &Block| import_reference("pe", block, 0, InstructionSet::X86, 0);
+        let read = |block: &Block| {
+            import_reference(
+                "pe",
+                std::slice::from_ref(block),
+                block,
+                0,
+                InstructionSet::X86,
+                0,
+            )
+        };
         let row = read(&block).unwrap();
         assert_eq!(
             (row.target, row.source, row.kind),
@@ -1947,15 +1967,44 @@ mod tests {
                 })),
             }],
         };
-        let read = |block: &Block| import_reference(FORMAT, block, 0, InstructionSet::X86_32, 0);
+        let read = |block: &Block| {
+            import_reference(
+                FORMAT,
+                std::slice::from_ref(block),
+                block,
+                0,
+                InstructionSet::X86_32,
+                0,
+            )
+        };
         let row = read(&block).unwrap();
         assert_eq!(
             (row.target, row.source, row.kind),
             (0x1f40e4, 0x11414, ReferenceKind::ImportCall)
         );
         assert_eq!(&row.bytes[..6], &[0xff, 0x15, 0xe4, 0x40, 0x1f, 0]);
-        assert!(import_reference("pe", &block, 0, InstructionSet::X86_32, 0).is_none());
-        assert!(import_reference(FORMAT, &block, 0, InstructionSet::X86, 0).is_none());
+        assert!(
+            import_reference(
+                "pe",
+                std::slice::from_ref(&block),
+                &block,
+                0,
+                InstructionSet::X86_32,
+                0
+            )
+            .is_none()
+        );
+        assert!(
+            import_reference(
+                FORMAT,
+                std::slice::from_ref(&block),
+                &block,
+                0,
+                InstructionSet::X86,
+                0
+            )
+            .is_none()
+        );
         block.instructions[0].bytes = "ff25e4401f00".to_owned();
         assert!(read(&block).is_none());
         block.instructions[0].flow = "indirect_branch".to_owned();

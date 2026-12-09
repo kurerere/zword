@@ -538,6 +538,11 @@ pub fn run(graph: &FunctionGraph, context: &Context) -> Output {
 pub fn run_with(graph: &FunctionGraph, context: &Context, callees: &dyn CalleeSource) -> Output {
     super::cancel::scoped(context.token(), || {
         let profile = profile::for_graph_with_callees(context.profile, graph, callees);
+        let thunks = super::pe32_thunks::Pe32ImportThunks::for_profile(profile, callees);
+        let callees: &dyn CalleeSource = match &thunks {
+            Some(thunks) => thunks,
+            None => callees,
+        };
         let ir = lift_function_for_schema(graph, profile.ir_schema);
         let side = GraphSideInfo::for_semantics(graph, profile, callees);
         let expected =
@@ -577,6 +582,12 @@ pub fn run_owned_with(
 ) -> Output {
     super::cancel::scoped(context.token(), || {
         let profile = profile::for_graph_with_callees(context.profile, &graph, callees);
+        // Row 84 names the PE32 import thunks a direct call reaches.
+        let thunks = super::pe32_thunks::Pe32ImportThunks::for_profile(profile, callees);
+        let callees: &dyn CalleeSource = match &thunks {
+            Some(thunks) => thunks,
+            None => callees,
+        };
         let ir = lift_function_for_schema(&graph, profile.ir_schema);
         let side = GraphSideInfo::for_semantics(&graph, profile, callees);
         let expected =
@@ -821,6 +832,8 @@ pub fn cached_current_for_pin(
         .map(profile::with_cast_types)
         .map(profile::with_names)
         .map(profile::with_return_types)
+        .map(profile::with_use_types)
+        .map(profile::with_mba_add)
     })
 }
 
@@ -1036,9 +1049,10 @@ fn call_shapes(
     callees: &dyn CalleeSource,
     objc_arc_calls: &std::collections::BTreeMap<u64, calls::ObjcArcRegister>,
     arc_contracts: bool,
+    use_types: bool,
 ) {
     calls::prepare(function, side);
-    super::structure_tail::indirect_tail_calls(function, side);
+    super::structure_tail::indirect_tail_calls(function, side, use_types);
     super::structure_tail::fragment_exits(function, side);
     calls::complete_tail_inputs(function);
     calls::keep_go_runtime_registers(function, callees);
@@ -1047,6 +1061,38 @@ fn call_shapes(
     if arc_contracts {
         calls::forget_void_results(function, callees);
     }
+}
+
+/// The floating-point registers this profile reports under, when it has
+/// such a pass for the function.
+///
+/// Rows 72 to 82 select only PE32+ x86-64 graphs and use the Microsoft x64
+/// registers. Row 83 selects the System V AMD64 and AAPCS64 graphs. A
+/// function of such a graph that follows Go's register convention returns
+/// its floating-point result in XMM0 (amd64) or V0 (arm64): row 83 reads
+/// that return register only, since Go assigns argument registers by its
+/// own signature.
+fn float_convention(
+    profile: &'static SemanticProfile,
+    ir: &FunctionIr,
+    side: Option<&GraphSideInfo>,
+) -> Option<super::xmm_results::FloatConvention> {
+    let base = profile::base_profile_id(profile.id);
+    if profile.renders_xmm_values()
+        || matches!(
+            base,
+            profile::X86_PACKED_CONVERT_PROFILE | profile::PE_CATCH_CONTINUATION_PROFILE
+        )
+    {
+        return Some(super::xmm_results::FloatConvention::MicrosoftX64);
+    }
+    if base != profile::SYSTEM_FLOAT_VALUES_PROFILE {
+        return None;
+    }
+    let side = side?;
+    let convention = calls::function_convention(ir, Some(side))?;
+    super::xmm_results::FloatConvention::of(convention)
+        .filter(|convention| *convention != super::xmm_results::FloatConvention::MicrosoftX64)
 }
 
 /// The native pipeline with explicit build options. Tests use it to reach
@@ -1082,6 +1128,9 @@ pub(crate) fn native(
         if let Some(side) = side.as_ref() {
             crate::callee_effects::keep_across_calls(&mut ir, &side.kept_across_calls);
         }
+        if profile.has_use_types() {
+            super::pe_stack_probe::keep_registers(&mut ir, callees);
+        }
     }
     let stack_checks = side
         .as_ref()
@@ -1090,17 +1139,58 @@ pub(crate) fn native(
             side.darwin_stack_checks.clone()
         });
     let keeps_stack_check_x12 = profile::keeps_darwin_stack_check_x12(profile.id);
-    // The places that need a floating-point value the text would not show:
-    // the builder observes the value there, so that it can be rendered.
-    let renders_xmm_values = profile.renders_xmm_values();
-    let float_sites = |ir: &FunctionIr| {
-        if renders_xmm_values {
-            super::xmm_results::sites(ir)
-        } else {
-            super::xmm_results::Sites::default()
-        }
+    // The floating-point registers whose values the text will show: the
+    // Microsoft x64 rows render arguments and returns (row 74), row 83
+    // renders only the return values of the System V AMD64 and AAPCS64
+    // conventions.
+    let float_convention = float_convention(profile, &ir, side.as_ref());
+    // Row 83 also observes the value the function received in its
+    // floating-point return register and the value a call leaves there;
+    // the Microsoft x64 rows report only values an instruction wrote.
+    // Row 83's entry and call-result observation reads effects the schema
+    // 60 lift records. An older IR (a stored legacy graph or a synthetic
+    // test IR) has no such evidence: only what its instructions wrote is
+    // observed, as under the Microsoft rows.
+    let observed = if profile::base_profile_id(profile.id) == profile::SYSTEM_FLOAT_VALUES_PROFILE
+        && ir.schema_version >= profile.ir_schema
+    {
+        super::xmm_results::Observed::EntryAndResults
+    } else {
+        super::xmm_results::Observed::Definitions
     };
-    let sites = float_sites(&ir);
+    let renders_float_returns = profile.renders_float_returns();
+    let float_sites_from =
+        |ir: &FunctionIr, entries: &[super::xmm_results::Hidden]| match float_convention {
+            Some(_) if renders_float_returns && profile.renders_xmm_values() => {
+                super::xmm_results::sites_from(entries)
+            }
+            // Row 83 places no argument: the positional rule its calls
+            // would use does not hold for these conventions. The values are
+            // reported instead (see `xmm_results::report`). The places
+            // observe the entry value and call results even where the
+            // report falls back to definitions for an older IR.
+            Some(convention) if renders_float_returns => {
+                if observed == super::xmm_results::Observed::EntryAndResults {
+                    super::xmm_results::return_sites_from(entries)
+                } else {
+                    super::xmm_results::return_sites_from(&super::xmm_results::hidden(
+                        ir,
+                        &super::xmm_results::Sites::NONE,
+                        convention,
+                        super::xmm_results::Observed::EntryAndResults,
+                    ))
+                }
+            }
+            _ => super::xmm_results::Sites::default(),
+        };
+    // One analysis serves the sites, the report and the discharge of this
+    // function; only the discharge's shown-place merge needs a second one.
+    let mut float_hidden = float_convention
+        .map(|convention| {
+            super::xmm_results::hidden(&ir, &super::xmm_results::Sites::NONE, convention, observed)
+        })
+        .unwrap_or_default();
+    let sites = float_sites_from(&ir, &float_hidden);
     if let Some(side) = side.as_mut() {
         side.float_sites = sites.clone();
     }
@@ -1124,6 +1214,7 @@ pub(crate) fn native(
             callees,
             &objc_arc_calls,
             profile.has_objc_arc_contracts(),
+            profile.has_use_types(),
         );
         // A start left out whose jump is not in tail position is no tail
         // call: decompile its blocks as part of the function again. Putting
@@ -1180,11 +1271,24 @@ pub(crate) fn native(
                     &mut again,
                     &trimmed_side.kept_across_calls,
                 );
+                if profile.has_use_types() {
+                    super::pe_stack_probe::keep_registers(&mut again, callees);
+                }
                 let retry_options = BuildOptions {
                     work_budget: options.work_budget.saturating_sub(earlier),
                     ..options.clone()
                 };
-                let retry_sites = float_sites(&again);
+                let retry_hidden = float_convention
+                    .map(|convention| {
+                        super::xmm_results::hidden(
+                            &again,
+                            &super::xmm_results::Sites::NONE,
+                            convention,
+                            observed,
+                        )
+                    })
+                    .unwrap_or_default();
+                let retry_sites = float_sites_from(&again, &retry_hidden);
                 trimmed_side.float_sites = retry_sites.clone();
                 let Ok(mut retried) = ssa_build::build_with_float_sites(
                     &again,
@@ -1206,10 +1310,12 @@ pub(crate) fn native(
                     callees,
                     &objc_arc_calls,
                     profile.has_objc_arc_contracts(),
+                    profile.has_use_types(),
                 );
                 discarded_work = earlier;
                 *side = trimmed_side;
                 ir = again;
+                float_hidden = retry_hidden;
                 built = Ok(retried);
             }
         }
@@ -1226,8 +1332,8 @@ pub(crate) fn native(
             }
             // A floating-point result the text will not show makes the
             // function partial, with the instruction that left it.
-            if profile.reports_unrendered_xmm_results() {
-                super::xmm_results::report(&ir, &mut function);
+            if float_convention.is_some() {
+                super::xmm_results::report_from(&float_hidden, &mut function);
             }
             // Simplification spends what construction left of the
             // function's budget. At a cap it stops with a valid, partially
@@ -1244,14 +1350,38 @@ pub(crate) fn native(
                     constants: true,
                     conditions: profile.passes.contains(PassSet::CONDITIONS),
                     aarch64_signed_add: profile.passes.contains(PassSet::AARCH64_SIGNED_ADD),
+                    mba_add: profile.has_mba_add(),
                 };
-                let stats = simplify::run(&mut function, &options);
+                let mut stats = simplify::run(&mut function, &options);
+                // The use-types layer also folds the loads of constant data
+                // and Darwin's stack canary, which the image's own tables
+                // decide (`LiteralSource`). Both fold here, where every
+                // address simplification can make a constant is one, so
+                // that the simplification after pointer-authentication
+                // cleanup propagates them when it runs; the canary pass
+                // runs one when it did not.
+                let layer = callees
+                    .constant_literals()
+                    .filter(|_| profile.has_use_types());
+                let (folded, canary) = match layer {
+                    Some(source) if stats.limit.is_none() => (
+                        super::sccp::fold_read_only(&mut function, &|address, bits| {
+                            source.read_only_value(address, bits)
+                        }),
+                        super::condense_canary::run_darwin(&mut function, source),
+                    ),
+                    _ => (0, false),
+                };
+                stats.constants += folded;
+                let rounds = stats.rounds;
                 let stats = super::pac::run_and_simplify(&mut function, &ir, &options, stats);
-                super::condense_canary::run_and_simplify(&mut function, &options, stats)
+                let pending = (folded > 0 || canary) && stats.rounds == rounds;
+                super::condense_canary::run_and_simplify(&mut function, &options, stats, pending)
             });
             let mut fallback = None;
             let mut emitted = None;
             let mut provenance = None;
+            let mut mixed_parameters = false;
             cancelled = cancelled || super::cancel::requested();
             let decompilation = if profile.passes.contains(PassSet::EMIT) && !cancelled {
                 if profile.has_terminal_noreturn_abi()
@@ -1272,12 +1402,26 @@ pub(crate) fn native(
                     profile.has_objc_arc_contracts(),
                     profile.carries_registers_through_loads(),
                     profile.dispatches_guard_targets(),
+                    side.as_ref()
+                        .filter(|_| profile.has_use_types())
+                        .map(|side| side.format.as_str()),
                 );
                 // The floating-point values the recovered calls and
                 // returns show are no longer missing from the text.
-                if renders_xmm_values {
-                    super::xmm_results::discharge(&ir, &mut function, &table);
-                }
+                let float_kept = if profile.renders_float_returns()
+                    && let Some(convention) = float_convention
+                {
+                    super::xmm_results::discharge(
+                        &ir,
+                        &mut function,
+                        &table,
+                        convention,
+                        observed,
+                        &float_hidden,
+                    )
+                } else {
+                    None
+                };
                 if profile.renders_constant_literals() {
                     table.constants = if profile.has_names() {
                         super::names::resolve(
@@ -1323,8 +1467,13 @@ pub(crate) fn native(
                     .then(|| super::return_uses::forget_unread_result(&ir, &mut function, callees))
                     .flatten();
                 let convention = calls::function_convention(&ir, side.as_ref());
-                let mut summary =
-                    summary::summarize(&function, &table, convention, renders_xmm_values);
+                let mut summary = summary::summarize(
+                    &function,
+                    &table,
+                    convention,
+                    profile.renders_float_parameters(),
+                    profile.has_use_types(),
+                );
                 if unread.is_some() {
                     // Its tail calls hand on no result either.
                     summary.returns = summary::Returns::Nothing;
@@ -1332,6 +1481,50 @@ pub(crate) fn native(
                 summary.name = callees
                     .name(function.entry)
                     .map(|name| super::callees::c_identifier(&name));
+                // Row 83: a floating-point argument register that only a
+                // variadic prologue's save-area store reads is spilled for
+                // `va_arg`, not a parameter the body uses
+                // (`xmm_results::variadic_spill`).
+                if observed == super::xmm_results::Observed::EntryAndResults
+                    && float_convention == Some(super::xmm_results::FloatConvention::SysVAmd64)
+                    && let Some(spill) = super::xmm_results::variadic_spill(&ir)
+                {
+                    let spilled = super::xmm_results::spilled_only(&ir, &spill);
+                    summary.params.retain(|param| {
+                        !matches!(param.place, summary::ParamPlace::Register(_))
+                            || super::xmm_results::argument_register(
+                                super::xmm_results::FloatConvention::SysVAmd64,
+                                &param.name,
+                            )
+                            .is_none_or(|register| spilled & (1 << register) == 0)
+                    });
+                }
+                // The two register classes the body reads, with no order
+                // between them: the signature lists a parameter order the
+                // body does not establish.
+                mixed_parameters = summary.mixed_parameter_classes();
+                // Row 83: an entry value or a call's result the function
+                // never touched stays reported only where evidence says it
+                // is a floating-point value of the function's.
+                if observed == super::xmm_results::Observed::EntryAndResults
+                    && let (Some(convention), Some(kept)) = (float_convention, float_kept.as_ref())
+                {
+                    let float_parameter = summary.params.iter().any(|param| {
+                        matches!(param.place, summary::ParamPlace::Register(var) if var != super::hir::VarId::MAX)
+                            && super::xmm_results::argument_register(convention, &param.name)
+                                .is_some()
+                    });
+                    super::xmm_results::excuse(
+                        &ir,
+                        &mut function,
+                        &table,
+                        convention,
+                        kept,
+                        float_parameter,
+                        callees,
+                        profile.has_explicit_call_arguments(),
+                    );
+                }
                 let spent = discarded_work
                     .saturating_add(build.stats.work)
                     .saturating_add(simplify.as_ref().map_or(0, |stats| stats.work));
@@ -1359,6 +1552,7 @@ pub(crate) fn native(
                             profile.has_propagated_types(),
                             callee_types,
                             profile.has_array_types(),
+                            profile.has_use_types(),
                         );
                         typing.forgot_void_results(forgotten.clone());
                         typing.unread_by_callers(unread.clone());
@@ -1433,6 +1627,29 @@ pub(crate) fn native(
                         // Previous completed stage: the flat listing of the
                         // simplified function.
                         let mut decompilation = listing::render(&ir, &function, profile);
+                        // The flat listing prints no return type and no
+                        // assumes line: the dropped result stays in the reply
+                        // metadata and is named in an unknown, so the
+                        // fallback does not hide what the typed text would
+                        // disclose.
+                        if let Some(returns) =
+                            unread.as_ref().map(super::library_types::callers_return)
+                        {
+                            let sites = unread.as_ref().map_or(0, |unread| unread.calls.len());
+                            decompilation.library_types =
+                                Some(super::library_types::LibraryTypes {
+                                    basis: "inferred".to_owned(),
+                                    returns: Some(returns),
+                                    ..Default::default()
+                                });
+                            decompilation.unknown(
+                                None,
+                                format!(
+                                    "the return value is not shown: every call in the image ({sites} site{}) overwrites the result registers before reading them (the flat listing shows no return type)",
+                                    if sites == 1 { "" } else { "s" }
+                                ),
+                            );
+                        }
                         decompilation.unknown(
                             None,
                             match error {
@@ -1471,6 +1688,19 @@ pub(crate) fn native(
             } else {
                 listing::render(&ir, &function, profile)
             };
+            let mut decompilation = decompilation;
+            if mixed_parameters {
+                // The parameters of the two register classes are known, the
+                // order between them is not: the signature states a C
+                // parameter order the body does not show.
+                decompilation.unknown(
+                    None,
+                    "the order between integer and floating-point parameters is not determined by the registers the body reads",
+                );
+                if function.status == Status::Complete {
+                    function.status = Status::Partial;
+                }
+            }
             let ssa = PrunedSsa {
                 schema_version: profile.ssa_schema,
                 source_schema_version: ir.schema_version,

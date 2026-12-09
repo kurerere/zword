@@ -468,10 +468,7 @@ fn valid_pointer(pointer: &str) -> bool {
 }
 
 fn run(args: Args) -> Result<bool> {
-    ensure!(
-        cfg!(target_os = "linux"),
-        "this harness requires Linux or WSL"
-    );
+    ensure!(cfg!(zword_linux), "this harness requires Linux or WSL");
     let file =
         File::open(&args.case).with_context(|| format!("opening {}", args.case.display()))?;
     let case: Case = serde_json::from_reader(file).context("parsing case JSON")?;
@@ -569,7 +566,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, zword_linux))]
 mod tests {
     use super::*;
 

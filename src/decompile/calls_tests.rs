@@ -533,7 +533,7 @@ fn summary_tells_a_returned_value_from_an_untouched_register() {
 
 #[test]
 fn a_call_through_an_import_slot_is_named_and_a_jump_through_one_is_a_tail_call() {
-    let slot = 0x14000_3000;
+    let slot = 0x0001_4000_3000;
     let named = |effect: Effect, address: u64| {
         let status = match effect {
             Effect::AbiCall { .. } => LiftStatus::Partial,
@@ -691,6 +691,45 @@ fn a_jump_to_another_function_with_the_entry_stack_is_a_tail_call() {
         output.decompilation.status,
         crate::decompile::DecompilationStatus::Complete
     );
+}
+
+#[test]
+fn a_tail_call_to_an_unknown_callee_forwards_the_function_own_parameters() {
+    use crate::decompile::ssa_build::tests::{block, branch, function};
+    // The function's documented signature says it takes two parameters; the
+    // tail jump to 0x9000, a callee with no code in the image, hands them on
+    // as they arrived. Before the fix the call printed `sub_9000(?)` under
+    // the current profile.
+    struct Own;
+    impl CalleeSource for Own {
+        fn prototype(&self, callee: &Callee<'_>) -> Option<Prototype> {
+            matches!(callee, Callee::Address(0)).then_some(Prototype {
+                parameters: 2,
+                variadic: false,
+                row: 4,
+            })
+        }
+    }
+    let ir = function(vec![block(0, &[0x9000], vec![branch(0x9000, None)])]);
+    let mut side = side("elf", "x86_64");
+    side.tail_jumps = vec![0];
+    let options = crate::decompile::ssa_build::BuildOptions {
+        call_results: true,
+        ..Default::default()
+    };
+    let output = crate::decompile::pipeline::native(
+        ir,
+        Some(side),
+        crate::decompile::profile::current(),
+        &options,
+        &Own,
+    );
+    let printed = text(&output);
+    assert!(
+        printed.contains("sub_9000(/*?*/ rdi, /*?*/ rsi)"),
+        "{printed}"
+    );
+    assert!(!printed.contains("sub_9000(?)"), "{printed}");
 }
 
 #[test]

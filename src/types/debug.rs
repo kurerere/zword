@@ -901,9 +901,20 @@ pub fn load_debug_info_with_display(
         return Ok(answer);
     }
     // The debug model is not needed to write the import.
+    let info_format = info.format;
     drop(info);
     let mut edits = import.edits;
     edits.push(Edit::set(store::DEBUG_FILE, sha256.clone(), file_entry));
+    if own {
+        // The binary's own DWARF was imported once: a decompile does not
+        // import it again after its entries are removed (see
+        // super::embedded).
+        edits.push(Edit::set(
+            store::CONFIG,
+            super::embedded::MARKER_KEY,
+            json!({"format": info_format, "path": "(the binary itself)"}),
+        ));
+    }
     edits.push(Edit::set(
         store::CONFIG,
         store::CONFIG_KEY,

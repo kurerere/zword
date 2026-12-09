@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,9 +22,11 @@ use sha2::{Digest, Sha256};
 use crate::{
     dyld_reader::{self, DyldFiles, ImportRoot},
     dyld_sparse::{self, SourceStamp},
-    dyld_view::{self, DyldView, OpenedSparseCacheImage, SparseSourceRef},
-    native_view, store,
+    dyld_view::{DyldView, OpenedSparseCacheImage, SparseSourceRef},
+    store,
 };
+#[cfg(unix)]
+use crate::{dyld_view, native_view};
 
 // Bump when the sparse range planner changes: an old warm descriptor must not
 // mask ranges that a newer planner would capture for the same source image.

@@ -44,6 +44,10 @@ pub const RETRIES_EXHAUSTED_DIAGNOSTIC_PREFIX: &str = "retries_exhausted: ";
 /// Diagnostic prefix of a durable failed row recorded when a candidate ran
 /// past the caller's wall-clock deadline.
 pub const DEADLINE_DIAGNOSTIC_PREFIX: &str = "deadline: ";
+/// Diagnostic prefix of a durable failed row recorded for a candidate that
+/// was being analyzed when its sweep process ended (a stack overflow or
+/// another abort that isolation cannot catch). It is not analyzed again.
+pub const ABORTED_DIAGNOSTIC_PREFIX: &str = "aborted: ";
 /// Attempts, counted across slices and processes, that may end in a transient
 /// store or I/O error before the candidate is recorded as failed.
 pub const MAX_TRANSIENT_ATTEMPTS: u32 = 5;
@@ -683,6 +687,7 @@ const COMPACT_SUFFIX: &str = ".cbatch";
 /// adds at most five bytes per 16 KiB stored block.
 pub(crate) const MAX_COMPRESSED_BATCH_BYTES: usize = MAX_BATCH_BYTES + MAX_BATCH_BYTES / 1024 + 64;
 
+#[cfg(test)]
 pub(crate) fn scan(results: &Path, candidate_count: usize) -> Result<ResultIndex> {
     scan_from(None, results, candidate_count, 0, ScanMode::Legacy)
 }
@@ -695,6 +700,7 @@ pub(crate) fn scan_for_store(
     scan_from(Some(root), results, candidate_count, 0, ScanMode::Legacy)
 }
 
+#[cfg(test)]
 pub(crate) fn scan_batches(results: &Path, count: usize, first_body: usize) -> Result<ResultIndex> {
     scan_from(None, results, count, first_body, ScanMode::Batches)
 }
@@ -708,6 +714,7 @@ pub(crate) fn scan_batches_for_store(
     scan_from(Some(root), results, count, first_body, ScanMode::Batches)
 }
 
+#[cfg(test)]
 pub(crate) fn scan_dex_bundles(results: &Path, count: usize) -> Result<ResultIndex> {
     scan_from(None, results, count, 0, ScanMode::DexBundles)
 }
@@ -751,15 +758,25 @@ fn scan_from(
         first_body,
         mode,
         Some(&mut index),
+        None,
     )?;
     Ok(index)
 }
 
+#[cfg(test)]
 pub(crate) fn scan_statuses(
     results: &Path,
     candidate_count: usize,
 ) -> Result<Vec<Option<SweepResultStatus>>> {
-    scan_directory(None, results, candidate_count, 0, ScanMode::Legacy, None)
+    scan_directory(
+        None,
+        results,
+        candidate_count,
+        0,
+        ScanMode::Legacy,
+        None,
+        None,
+    )
 }
 
 pub(crate) fn scan_statuses_for_store(
@@ -774,15 +791,107 @@ pub(crate) fn scan_statuses_for_store(
         0,
         ScanMode::Legacy,
         None,
+        None,
     )
 }
 
+/// [`scan_statuses_for_store`] for a caller that scans the same directory
+/// again and again, as a sweep runner does before every claim: a result
+/// file `admitted` already holds is not opened and checked a second time.
+pub(crate) fn scan_statuses_for_runner(
+    root: &Path,
+    results: &Path,
+    candidate_count: usize,
+    admitted: &mut AdmittedResults,
+) -> Result<Vec<Option<SweepResultStatus>>> {
+    scan_directory(
+        Some(root),
+        results,
+        candidate_count,
+        0,
+        ScanMode::Legacy,
+        None,
+        Some(admitted),
+    )
+}
+
+/// The result files of one results directory that a runner has admitted
+/// ([`crate::store::trust::admit_local_cached_file`]), by name and by the
+/// file index their volume gives them.
+///
+/// On Windows a scan of a store this installation produced admits every
+/// result file: it opens the file and checks that the file and the path to
+/// it let no untrusted principal read, replace or rewrite them. A runner
+/// scans before every claim, so without this record a sweep repeats the
+/// check of every published file for every later claim, and its cost grows
+/// with the square of the candidate count.
+///
+/// Skipping the repeat does not let a file in that the repeat would have
+/// refused, short of a trusted principal changing it. Every scan still
+/// checks the directory and its ancestors first, so nobody else can add,
+/// remove or replace a name in it; the admitted file's own access list lets
+/// nobody else rewrite or re-permission it; and the scan lists the
+/// directory with the file index of each name, so a name that now stands
+/// for another object, or for a reparse point, is opened and checked as a
+/// new file. A listing of another directory under the same path forgets
+/// every admitted file.
+#[derive(Default)]
+pub(crate) struct AdmittedResults {
+    #[cfg(windows)]
+    directory: Option<crate::windows_path_trust::windows_profile::DirectoryIdentity>,
+    #[cfg(windows)]
+    files: std::collections::HashMap<std::ffi::OsString, u64>,
+}
+
+#[cfg(all(test, windows))]
+impl AdmittedResults {
+    /// How many result files are remembered as admitted.
+    pub(crate) fn len(&self) -> usize {
+        self.files.len()
+    }
+}
+
+/// One name of a results directory.
+enum Listed {
+    Entry(fs::DirEntry),
+    /// A name listed with its file index, for [`AdmittedResults`].
+    #[cfg(windows)]
+    Indexed(crate::windows_path_trust::windows_profile::ListedName),
+}
+
+impl Listed {
+    fn file_name(&self) -> std::ffi::OsString {
+        match self {
+            Self::Entry(entry) => entry.file_name(),
+            #[cfg(windows)]
+            Self::Indexed(listed) => listed.name.clone(),
+        }
+    }
+
+    fn is_file(&self) -> std::io::Result<bool> {
+        match self {
+            Self::Entry(entry) => Ok(entry.file_type()?.is_file()),
+            #[cfg(windows)]
+            Self::Indexed(listed) => Ok(listed.is_file()),
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn scan_batch_statuses(
     results: &Path,
     count: usize,
     first_body: usize,
 ) -> Result<Vec<Option<SweepResultStatus>>> {
-    scan_directory(None, results, count, first_body, ScanMode::Batches, None)
+    scan_directory(
+        None,
+        results,
+        count,
+        first_body,
+        ScanMode::Batches,
+        None,
+        None,
+    )
 }
 
 pub(crate) fn scan_batch_statuses_for_store(
@@ -798,14 +907,16 @@ pub(crate) fn scan_batch_statuses_for_store(
         first_body,
         ScanMode::Batches,
         None,
+        None,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn scan_dex_bundle_statuses(
     results: &Path,
     count: usize,
 ) -> Result<Vec<Option<SweepResultStatus>>> {
-    scan_directory(None, results, count, 0, ScanMode::DexBundles, None)
+    scan_directory(None, results, count, 0, ScanMode::DexBundles, None, None)
 }
 
 pub(crate) fn scan_dex_bundle_statuses_for_store(
@@ -813,7 +924,15 @@ pub(crate) fn scan_dex_bundle_statuses_for_store(
     results: &Path,
     count: usize,
 ) -> Result<Vec<Option<SweepResultStatus>>> {
-    scan_directory(Some(root), results, count, 0, ScanMode::DexBundles, None)
+    scan_directory(
+        Some(root),
+        results,
+        count,
+        0,
+        ScanMode::DexBundles,
+        None,
+        None,
+    )
 }
 
 pub(crate) fn checked_directory(parent: &Path, name: &str, create: bool) -> Result<PathBuf> {
@@ -967,10 +1086,48 @@ fn scan_directory(
     first_body: usize,
     mode: ScanMode,
     mut index: Option<&mut ResultIndex>,
+    admitted: Option<&mut AdmittedResults>,
 ) -> Result<Vec<Option<SweepResultStatus>>> {
-    if let Some(root) = root {
-        crate::store::trust::admit_local_cached_directory(root, results)?;
+    #[cfg(not(windows))]
+    {
+        if let Some(root) = root {
+            crate::store::trust::admit_local_cached_directory(root, results)?;
+        }
+        let _ = admitted;
     }
+    // The root of a store this installation produced: its results
+    // directory is checked here, once for this listing, and each file below.
+    #[cfg(windows)]
+    let local_root = match root {
+        Some(root) if crate::store::trust::admit_local_cached_listing(root, results)? => Some(root),
+        _ => None,
+    };
+    // The admitted files of this directory, and those this scan finds
+    // admitted: the names that are gone are forgotten with the old record.
+    #[cfg(windows)]
+    let mut admitted = admitted.filter(|_| local_root.is_some());
+    #[cfg(windows)]
+    let mut still_admitted = std::collections::HashMap::new();
+    #[cfg(windows)]
+    let listing: Box<dyn Iterator<Item = std::io::Result<Listed>>> = match admitted.as_deref_mut() {
+        Some(admitted) => {
+            let (directory, names) = io_stats::timed(Op::ReadDir, || {
+                crate::windows_path_trust::windows_profile::list_directory(results)
+            })?;
+            if admitted.directory != Some(directory) {
+                admitted.files.clear();
+                admitted.directory = Some(directory);
+            }
+            Box::new(names.into_iter().map(|name| Ok(Listed::Indexed(name))))
+        }
+        None => Box::new(
+            io_stats::timed(Op::ReadDir, || fs::read_dir(results))?
+                .map(|entry| entry.map(Listed::Entry)),
+        ),
+    };
+    #[cfg(not(windows))]
+    let listing = io_stats::timed(Op::ReadDir, || fs::read_dir(results))?
+        .map(|entry| entry.map(Listed::Entry));
     let mut statuses = vec![None; candidate_count];
     let mut batch_members = [(0, SweepResultStatus::Complete); MAX_BATCH_ROWS];
     let mut run_members = [(0, SweepResultStatus::Complete); MAX_DEX_RUN_ROWS];
@@ -979,10 +1136,10 @@ fn scan_directory(
     // checking paths, and Windows still checks reparse attributes.
     let check_path_metadata = !matches!(mode, ScanMode::Legacy)
         && !(cfg!(unix) && matches!(mode, ScanMode::DexBundles) && index.is_none());
-    for entry in io_stats::timed(Op::ReadDir, || fs::read_dir(results))? {
+    for entry in listing {
         let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
         if name.ends_with(".tmp") {
             continue;
         }
@@ -1022,19 +1179,43 @@ fn scan_directory(
         } else {
             continue;
         };
-        ensure!(entry.file_type()?.is_file(), "invalid sweep result file");
+        ensure!(entry.is_file()?, "invalid sweep result file");
         if check_path_metadata {
-            let metadata = fs::symlink_metadata(entry.path())?;
+            let metadata = fs::symlink_metadata(results.join(&file_name))?;
             ensure!(
                 !crate::store::is_redirect(&metadata) && metadata.is_file(),
                 "invalid sweep result file"
             );
         }
         #[cfg(windows)]
-        if let Some(root) = root {
-            let path = entry.path();
-            let opened = File::open(&path)?;
-            crate::store::trust::admit_local_cached_file(root, &path, &opened)?;
+        if let Some(root) = local_root {
+            // The file index this listing gives the name, when the name can
+            // be recognized again by it.
+            let listed = match &entry {
+                Listed::Indexed(listed) if !listed.is_reparse_point() => Some(listed.file_index),
+                _ => None,
+            };
+            let known = listed.is_some()
+                && admitted
+                    .as_deref()
+                    .and_then(|admitted| admitted.files.get(&file_name))
+                    .copied()
+                    == listed;
+            if !known {
+                let path = results.join(&file_name);
+                let opened = File::open(&path)?;
+                crate::store::trust::admit_local_cached_listed_file(root, &path, &opened)?;
+                // Remember the file only under the index of the object that
+                // was admitted, and only when the listing names that object.
+                let opened_index = crate::store::trust::object_identity(&opened)
+                    .ok()
+                    .map(|identity| identity.inode);
+                if listed.is_some() && opened_index == listed {
+                    still_admitted.insert(file_name.clone(), opened_index.unwrap_or_default());
+                }
+            } else if let Some(index) = listed {
+                still_admitted.insert(file_name.clone(), index);
+            }
         }
         for &(candidate, status) in entries {
             ensure!(
@@ -1060,6 +1241,10 @@ fn scan_directory(
                 name: name.into_owned(),
             });
         }
+    }
+    #[cfg(windows)]
+    if let Some(admitted) = admitted {
+        admitted.files = still_admitted;
     }
     Ok(statuses)
 }
@@ -1104,11 +1289,20 @@ impl ResultIndex {
     /// Authenticate the exact stored bodies staged by this export. The known
     /// filenames bind their member indices, statuses, and compressed bytes.
     pub(crate) fn verify_export_batches(&self, directory: &Path, names: &[String]) -> Result<()> {
+        // One check of the directory for all of its files below.
+        #[cfg(windows)]
+        let local_root = match self.local_root.as_deref() {
+            Some(root) if crate::store::trust::admit_local_cached_listing(root, directory)? => {
+                Some(root)
+            }
+            _ => None,
+        };
         for record in self.export_files(names)? {
             let path = directory.join(&record.name);
             let file = crate::source_index::open_checked(&path, false)?;
-            if let Some(root) = self.local_root.as_deref() {
-                crate::store::trust::admit_local_cached_file(root, &path, &file)?;
+            #[cfg(windows)]
+            if let Some(root) = local_root {
+                crate::store::trust::admit_local_cached_listed_file(root, &path, &file)?;
             }
             let mut hash = Sha256::new();
             let bytes = std::io::copy(
@@ -1608,6 +1802,24 @@ pub(crate) fn stage_compressed_batch(
     stage_batch(results, rows, true)
 }
 
+/// [`stage_compressed_batch`] for the batches of one publication group, in
+/// order. The results directory is admitted for writing once, before the
+/// group's first file is created, instead of once more before each file.
+pub(crate) fn stage_compressed_batches<'a, R: BatchRecord + 'a>(
+    results: &Path,
+    batches: impl IntoIterator<Item = &'a [(usize, R)]>,
+) -> Result<Vec<StagedBatch>> {
+    let mut staged = Vec::new();
+    for rows in batches {
+        let encoded = encode_batch(results, rows, true)?;
+        if staged.is_empty() {
+            admit_private_write_directory(results)?;
+        }
+        staged.push(create_staged_batch(results, encoded)?);
+    }
+    Ok(staged)
+}
+
 fn encode_compact_rows<R: BatchRecord>(rows: &[(usize, R)], out: &mut Vec<u8>) -> bool {
     rows.iter().enumerate().all(|(ordinal, (_, row))| {
         let previous = ordinal.checked_sub(1).map(|index| &rows[index].1);
@@ -1762,6 +1974,13 @@ fn stage_batch(
 }
 
 fn stage_encoded_batch(results: &Path, encoded: EncodedBatch) -> Result<StagedBatch> {
+    admit_private_write_directory(results)?;
+    create_staged_batch(results, encoded)
+}
+
+/// Write an encoded batch to a new private file in `results`, which the
+/// caller has admitted for writing.
+fn create_staged_batch(results: &Path, encoded: EncodedBatch) -> Result<StagedBatch> {
     let EncodedBatch {
         destination, body, ..
     } = encoded;
@@ -1771,7 +1990,6 @@ fn stage_encoded_batch(results: &Path, encoded: EncodedBatch) -> Result<StagedBa
         ".sweep-batch-{}-{now}-{serial}.tmp",
         std::process::id()
     ));
-    admit_private_write_directory(results)?;
     let file = io_stats::timed(Op::Create, || create_private_sweep_file(&temporary))?;
     let mut staged = StagedBatch {
         temporary,
@@ -1896,6 +2114,55 @@ mod tests {
             &batch.temporary,
         )?)?;
         assert!(fs::metadata(&batch.temporary)?.len() > 0);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_group_of_batches_checks_a_public_results_directory_before_its_first_file() -> Result<()> {
+        let staging = test_materialization()?;
+        let results = checked_directory(staging.directory(), "results", true)?;
+        fs::write(results.join("existing"), b"fixture")?;
+        grant_world_read_directory(&results)?;
+        let rows = [(0, complete(7)), (1, complete(8))];
+        let error = stage_compressed_batches(&results, rows.chunks(1))
+            .err()
+            .context("public results directory was admitted for a group of batches")?;
+        assert!(
+            error
+                .to_string()
+                .contains("nonempty confidential directory"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read_dir(&results)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_group_of_batches_stages_what_each_batch_stages_alone() -> Result<()> {
+        let staging = test_materialization()?;
+        let results = checked_directory(staging.directory(), "results", true)?;
+        let rows: Vec<_> = (0..5)
+            .map(|index| (index, complete(0x1000 + index as u64)))
+            .collect();
+        let alone: Vec<String> = rows
+            .chunks(2)
+            .map(|batch| Ok(stage_compressed_batch(&results, batch)?.name().to_owned()))
+            .collect::<Result<_>>()?;
+        let group = stage_compressed_batches(&results, rows.chunks(2))?;
+        assert_eq!(
+            group.iter().map(StagedBatch::name).collect::<Vec<_>>(),
+            alone
+        );
+        for batch in &group {
+            batch.sync()?;
+        }
+        for batch in group {
+            batch.link()?;
+        }
+        let statuses = scan_batch_statuses(&results, rows.len(), 0)?;
+        assert!(statuses.iter().all(Option::is_some));
+        assert!(stage_compressed_batches::<SweepResult>(&results, [])?.is_empty());
         Ok(())
     }
 

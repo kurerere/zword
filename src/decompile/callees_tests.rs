@@ -978,3 +978,37 @@ fn list_identified_routines() {
         println!("libid {id} total {}", names.identified().len());
     }
 }
+
+/// Constant data answers a little-endian value at the width asked, inside
+/// a kept section only, and never a value that is an address of the image.
+#[test]
+fn constant_data_answers_only_what_no_rule_reads_as_an_address() {
+    let data = ConstantData {
+        blocks: vec![(
+            0x2a_8840,
+            vec![
+                0x00, 0x01, 0x00, 0x04, 0x44, 0x33, 0x22, 0x11, // 0x1122334404000100
+                0x50, 0x88, 0x2a, 0x00, 0x00, 0x00, 0x00, 0x00, // 0x2a8850: in the image
+                0x07, 0x00, 0x00, 0x00, // 7
+            ],
+        )],
+        image: vec![(0, 0x42_0000)],
+    };
+    assert_eq!(data.value(0x2a_8840, 64), Some(0x1122_3344_0400_0100));
+    assert_eq!(data.value(0x2a_8840, 32), Some(0x0400_0100));
+    assert_eq!(data.value(0x2a_8840, 16), Some(0x0100));
+    assert_eq!(data.value(0x2a_8841, 8), Some(1));
+    // Below the lowest address a literal rule reads: a number.
+    assert_eq!(data.value(0x2a_8850, 32), Some(7));
+    // An address of the image is not answered, at any width: a narrow
+    // value widened to 64 bits is a constant the names layer may read too.
+    assert_eq!(data.value(0x2a_8848, 64), None);
+    assert_eq!(data.value(0x2a_8848, 32), None);
+    assert_eq!(data.value(0x2a_8848, 16), None);
+    // Outside the section, across its end, and at another width.
+    assert_eq!(data.value(0x2a_883f, 8), None);
+    assert_eq!(data.value(0x2a_8852, 32), None);
+    assert_eq!(data.value(0x2a_8854, 8), None);
+    assert_eq!(data.value(0x2a_8840, 128), None);
+    assert_eq!(ConstantData::default().value(0x2a_8840, 32), None);
+}

@@ -312,6 +312,15 @@ fn a_stack_overflow_fails_only_its_call() {
 }
 
 #[test]
+// The worker aborts on the failed allocation. A Linux kernel with a pipe
+// core_pattern (WSL, systemd-coredump, apport) writes that core despite
+// RLIMIT_CORE=0, past the call's deadline, unless the worker cleared its
+// dumpable flag with prctl, a Linux-only call the generic Unix paths do not
+// make. The BSDs honour RLIMIT_CORE=0, so only this Linux build skips it.
+#[cfg_attr(
+    all(zword_generic_unix, target_os = "linux"),
+    ignore = "a Linux pipe core_pattern ignores RLIMIT_CORE=0; the generic Unix path has no PR_SET_DUMPABLE"
+)]
 fn an_allocation_past_the_memory_limit_fails_only_its_call() {
     contained("out_of_memory", "out_of_memory");
 }

@@ -14,6 +14,8 @@
 //! - [`dwarf`], [`pdb`]: the debug-info readers.
 //! - [`store`]: the JSON form of the model in annotation entries.
 //! - [`debug`]: loading a debug file for a binary (identity check, import).
+//! - [`embedded`]: loading the DWARF an ELF carries in its own sections
+//!   before a decompile (on by default; `--no-debug-info` skips it).
 //! - [`symbols`]: finding and matching a PE's PDB on local disk before a
 //!   decompile (symbol path, input directory; nothing is downloaded).
 //! - [`present`]: read-time application to `decompile`.
@@ -24,6 +26,7 @@ pub mod c;
 pub mod cli;
 pub mod debug;
 pub mod dwarf;
+pub mod embedded;
 pub mod layout;
 pub mod model;
 pub mod pdb;

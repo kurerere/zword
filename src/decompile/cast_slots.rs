@@ -41,7 +41,7 @@ impl Pass<'_> {
             _ => None,
         };
         let null = |id: ValueId| self.constant(id) == Some(0);
-        let mut slots: HashMap<usize, SlotUse> = HashMap::new();
+        let mut slots: super::IdMap<usize, SlotUse> = Default::default();
         for (index, value) in function.values.iter().enumerate() {
             let id = index as ValueId;
             let (address, stored) = match value.op {
@@ -87,7 +87,7 @@ impl Pass<'_> {
                         }
                         continue;
                     }
-                    let users = self.printed.get(&id).map_or(&[][..], Vec::as_slice);
+                    let users = self.printed.of(id);
                     if users.is_empty() {
                         entry.refused = true;
                     }

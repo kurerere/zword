@@ -41,7 +41,7 @@ mod ps3_ppu;
 pub(crate) mod r5900_unwind;
 use input::ImageInput;
 pub(crate) use pe_eh::{
-    OwnerEvidence as PeOwnerEvidence, ScopeEvidence as PeScopeByteEvidence,
+    GsRoutine, OwnerEvidence as PeOwnerEvidence, ScopeEvidence as PeScopeByteEvidence,
     ScopeTable as PeScopeTable,
 };
 pub use ps3_ppu::{PpuDescriptor, PpuElfPage};
@@ -49,6 +49,13 @@ pub use ps3_ppu::{PpuDescriptor, PpuElfPage};
 pub const MAX_MAPPED_BYTE_READ: usize = 4096;
 /// Largest static dispatch table read: 512 rows of 8 bytes.
 pub(crate) const MAX_STATIC_TABLE_BYTES: usize = 4096;
+/// The most functions a bounded Go pclntab can describe. The parser's own
+/// row and record checks already bound the count to about
+/// [`go_pclntab::MAX_TABLE_BYTES`] / 48 rows (eight bytes per row plus at
+/// least forty per record), so this limit binds nothing that the table
+/// checks accept. The former fixed 20,000 cap hid real functions from
+/// discovery and naming (H5).
+pub(crate) const MAX_GO_FUNCTIONS: usize = go_pclntab::MAX_TABLE_BYTES / 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MappedBytes {
@@ -176,6 +183,9 @@ struct ImageTables {
     /// handle that asks; each handle keeps its own reference to them.
     go_calls: GoCallIndex,
     pe_imports: PeImportCache,
+    /// Callee summaries computed from this image's bytes, shared by every
+    /// handle that reads the same capture.
+    callee_summaries: std::sync::Mutex<crate::callee_effects::Cache>,
     /// Set once a read of the capture failed: the tables above may then hold
     /// "nothing there" for what could not be read. See
     /// [`Image::capture_failure`]. Never set for a handle on a plain file.
@@ -357,6 +367,9 @@ struct ElfMetadata {
     has_interpreter: bool,
     arm32: bool,
     arm32_entry_mode: Option<ArmMode>,
+    /// The view declares a Thumb-only core (a raw Cortex-M flash view), so
+    /// every executable address runs in Thumb mode.
+    arm32_thumb_only: bool,
     arm32_modes: ArmModeCache,
     r5900_elf_flags: Option<u32>,
     r5900_code_ranges: Option<Vec<Range<u64>>>,
@@ -593,6 +606,12 @@ impl Image {
         // Kept with the capture's tables, not behind the input lock: a panic
         // that poisons the lock must not hide the mark.
         self.function_evidence.capture_failure.get().cloned()
+    }
+
+    /// The callee summaries computed from this image's bytes. Handles that
+    /// read one verified capture share them.
+    pub(crate) fn callee_summaries(&self) -> &std::sync::Mutex<crate::callee_effects::Cache> {
+        &self.function_evidence.tables.callee_summaries
     }
 
     fn open_input(path: &Path, mut source: ImageInput) -> Result<Self> {
@@ -1000,7 +1019,10 @@ impl Image {
             file: Mutex::new(source.into()),
             elf_metadata: ElfMetadata {
                 arm32,
-                arm32_entry_mode: arm32.then_some(ArmMode::Arm),
+                arm32_entry_mode: arm32.then_some(view.entry_mode.unwrap_or(ArmMode::Arm)),
+                arm32_thumb_only: arm32
+                    && view.entry_mode == Some(ArmMode::Thumb)
+                    && view.layout_state == "flat_flash",
                 ..ElfMetadata::default()
             },
             function_evidence: FunctionEvidence::default(),
@@ -2413,6 +2435,15 @@ impl Image {
         self.elf_metadata.arm32_entry_mode
     }
 
+    /// Thumb at any halfword-aligned executable address of a view that
+    /// declares a Thumb-only core (raw Cortex-M flash); `None` otherwise.
+    pub(crate) fn arm32_core_mode(&self, address: u64) -> Option<ArmMode> {
+        (self.elf_metadata.arm32_thumb_only
+            && address.is_multiple_of(2)
+            && self.is_executable_address(address))
+        .then_some(ArmMode::Thumb)
+    }
+
     pub(crate) fn arm32_location(&self, address: u64) -> Option<ArmLocation> {
         let index = self.arm32_mode_index().ok()?;
         let split = index.ranges.partition_point(|range| range.start <= address);
@@ -2522,6 +2553,19 @@ impl Image {
         pe_metadata::read_pe32_guard_check_slot(file.try_clone()?)
     }
 
+    /// The relocated 32-bit address words of a PE32 image (see
+    /// `pe_metadata::read_pe32_base_relocations`).
+    pub(crate) fn read_pe32_base_relocations(
+        &self,
+        limit: usize,
+    ) -> Result<Option<pe_metadata::Pe32Relocations>> {
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        pe_metadata::read_pe32_base_relocations(file.try_clone()?, limit)
+    }
+
     pub(crate) fn reuse_pe_import_index(&self, cache: &PeImportCache) {
         let local = self
             .pe_import_index
@@ -2580,7 +2624,6 @@ impl Image {
     }
 
     fn read_go_call_index(&self) -> Result<Option<GoImageFunctions>> {
-        const MAX_GO_FUNCTIONS: usize = 20_000;
         let architecture = self.info.architecture.as_str();
         let is_i386 = architecture == "i386" && matches!(self.info.format.as_str(), "elf" | "pe");
         if !(is_i386 || matches!(architecture, "x86_64" | "aarch64"))
@@ -3237,6 +3280,14 @@ impl Image {
         pe_eh::handler_owner(self, address, unwind_in_code)
     }
 
+    /// The routines of the stack-cookie language handlers a PE x64 image's
+    /// exception directory declares, identified by their code: each
+    /// handler, the helper it hands its cookie record to, and the cookie
+    /// comparison, by address.
+    pub(crate) fn pe_x64_gs_routines(&self) -> Vec<(u64, GsRoutine)> {
+        pe_eh::gs_routines(self)
+    }
+
     /// The end of the `.pdata` row that starts exactly at `address`, chained
     /// rows included: the address has unwind information of its own.
     pub(crate) fn pe_x64_unwind_row_end(&self, address: u64) -> Option<u64> {
@@ -3294,7 +3345,11 @@ impl Image {
                 else {
                     return Ok(None);
                 };
-                pe_function_starts(
+                // Attribute only refusals made by the owner reads below.
+                if read == RuntimeUnwindRead::VerifiedPeOwners {
+                    bounded.clear_budget_refused();
+                }
+                let starts = pe_function_starts(
                     &bounded,
                     &self.info.segments,
                     file.relative_address_base(),
@@ -3303,7 +3358,15 @@ impl Image {
                     self.info.architecture.as_str(),
                     limit,
                     read,
-                )
+                )?;
+                // The strict owner check spends up to two metadata reads per
+                // row and ignores a refused read as "not an owner". A table
+                // large enough to exhaust the read budget must not be cached
+                // as a complete owner map with later rows silently absent.
+                if read == RuntimeUnwindRead::VerifiedPeOwners && bounded.budget_refused() {
+                    bail!("PE exception owner evidence exceeds the metadata read budget");
+                }
+                Ok(starts)
             }
             _ => Ok(None),
         }
@@ -7498,20 +7561,54 @@ fn pe_function_starts<'data>(
         entries: Vec::with_capacity((read_size / stride) as usize),
         truncated: row_count > limit as u64,
     };
+    // The Windows loader sorts the exception directory by BeginAddress when
+    // it maps an image, so a table Go's linker wrote out of order is still
+    // what the process runs. Row order in the file carries no per-row
+    // meaning: restore the sorted order instead of refusing the table (H5).
+    let mut rows: Vec<&[u8]> = rows.chunks_exact(stride as usize).collect();
+    rows.sort_unstable_by_key(|row| u32::from_le_bytes(row[..4].try_into().unwrap()));
+    // A record is four bytes, but one metadata read per row exhausted the
+    // 65,536-operation budget on a table with more rows (H5). Read the
+    // containing file page once and answer every record in it from that
+    // page, so the budget counts bytes rather than rows.
+    let mut unwind_pages: BTreeMap<u64, &'data [u8]> = BTreeMap::new();
+    let mut read_unwind = |rva: u64| -> Result<&'data [u8]> {
+        let address = address(rva)?;
+        let offset = mapped_file_offset(segments, address, 4, false)
+            .context("PE unwind record has no file-backed mapping")?;
+        const PAGE_BYTES: u64 = 4096;
+        let page = offset & !(PAGE_BYTES - 1);
+        let bytes = match unwind_pages.get(&page) {
+            Some(bytes) => *bytes,
+            None => {
+                let length = data.len().map_err(|_| anyhow!("reading PE file length"))?;
+                let size = page
+                    .saturating_add(PAGE_BYTES)
+                    .min(length)
+                    .saturating_sub(page);
+                let bytes = data
+                    .read_bytes_at(page, size)
+                    .map_err(|_| anyhow!("reading PE unwind record within metadata budget"))?;
+                unwind_pages.insert(page, bytes);
+                bytes
+            }
+        };
+        let at = usize::try_from(offset - page).context("PE unwind record page offset overflow")?;
+        bytes
+            .get(at..at + 4)
+            .context("PE unwind record is truncated")
+    };
     let mut previous = None;
     let mut previous_end = 0;
-    for row in rows.chunks_exact(stride as usize) {
+    for row in rows {
         let begin_rva = u64::from(u32_at(row, 0, 1)?);
-        if begin_rva == 0 || previous.is_some_and(|old| begin_rva <= old) {
-            bail!("invalid or unsorted PE exception function address");
+        if begin_rva == 0 {
+            bail!("invalid PE exception function address");
+        }
+        if previous.is_some_and(|old| begin_rva <= old) {
+            bail!("duplicate PE exception function address");
         }
         previous = Some(begin_rva);
-        let read_unwind = |rva| {
-            let offset = mapped_file_offset(segments, address(rva)?, 4, false)
-                .context("PE unwind record has no file-backed mapping")?;
-            data.read_bytes_at(offset, 4)
-                .map_err(|_| anyhow!("reading PE unwind record within metadata budget"))
-        };
         let (size, fragment) = if stride == 12 {
             let end_rva = u64::from(u32_at(row, 4, 1)?);
             let unwind_rva = u64::from(u32_at(row, 8, 1)?);
@@ -8056,7 +8153,10 @@ pub fn object_layout_snapshot(
             crate::macos_path_trust::admit_fd(
                 file.as_raw_fd(),
                 crate::macos_path_trust::ObjectKind::ConfidentialFile,
-            )?;
+            )
+            .with_context(|| {
+                crate::macos_path_trust::refusal("materialized image staging file", &staged_path)
+            })?;
         }
         file.write_all(&layout.bytes)?;
         file.sync_all()?;
@@ -8790,6 +8890,14 @@ impl<'a> BoundedObjectRead<'a> {
         if inside {
             self.budget_refused.set(true);
         }
+    }
+
+    /// Clear the sticky refusal flag before a read whose own refusals are
+    /// inspected separately. Refusals from earlier reads of the same image
+    /// (for example a symbol table the object parser opened without) must
+    /// not be attributed to it.
+    fn clear_budget_refused(&self) {
+        self.budget_refused.set(false);
     }
 
     fn file_base(&self) -> u64 {
@@ -9595,6 +9703,131 @@ mod tests {
         Ok(())
     }
 
+    /// H5: Go's linker has emitted `.pdata` rows out of BeginAddress order.
+    /// The Windows loader repairs the order when it maps the image, so the
+    /// order in the file carries no per-row meaning; the table is sorted
+    /// rather than refused.
+    #[test]
+    fn pe_exception_rows_out_of_address_order_are_sorted_not_refused() -> Result<()> {
+        let code = Segment {
+            name: None,
+            address: 0x1000,
+            memory_size: 0x100,
+            file_offset: 0x1000,
+            file_size: 0x100,
+            readable: true,
+            writable: false,
+            executable: true,
+        };
+        let data = Segment {
+            name: None,
+            address: 0x2000,
+            memory_size: 0x100,
+            file_offset: 0,
+            file_size: 0x100,
+            readable: true,
+            writable: false,
+            executable: false,
+        };
+        let segments = [code, data];
+        let mut bytes = [0u8; 0x100];
+        // Four 0x10-byte functions at 0x1000, 0x1010, 0x1020 and 0x1030,
+        // written in the order a linker might have emitted them.
+        for (index, begin) in [0x1000u32, 0x1030, 0x1010, 0x1020].into_iter().enumerate() {
+            let at = index * 12;
+            bytes[at..at + 4].copy_from_slice(&begin.to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&(begin + 0x10).to_le_bytes());
+            bytes[at + 8..at + 12].copy_from_slice(&0x2040u32.to_le_bytes());
+        }
+        bytes[0x40] = 1; // V1 UNWIND_INFO without flags: a complete owner record.
+        for read in [
+            RuntimeUnwindRead::Fragments,
+            RuntimeUnwindRead::VerifiedPeOwners,
+        ] {
+            let starts =
+                pe_function_starts(&bytes[..], &segments, 0, 0x2000, 48, "x86_64", 4, read)?
+                    .context("missing x86-64 entries")?;
+            assert!(!starts.truncated);
+            let rows: Vec<_> = starts
+                .entries
+                .iter()
+                .map(|row| (row.address, row.size, row.fragment))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    (0x1000, Some(0x10), false),
+                    (0x1010, Some(0x10), false),
+                    (0x1020, Some(0x10), false),
+                    (0x1030, Some(0x10), false),
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    /// H5: one unwind-record read per `.pdata` row exhausted the 65,536-read
+    /// metadata budget at 65,536 rows, which dropped every row of the table.
+    #[test]
+    fn pe_exception_rows_beyond_the_unwind_read_budget_keep_the_table() -> Result<()> {
+        const ROWS: u64 = 65_537;
+        let directory_bytes = ROWS * 12;
+        let unwind_rva = 0x5_0000 + directory_bytes;
+        let mut bytes = vec![0u8; (directory_bytes + 4) as usize];
+        for row in 0..ROWS {
+            let begin = 0x1000 + (row as u32) * 4;
+            let at = (row * 12) as usize;
+            bytes[at..at + 4].copy_from_slice(&begin.to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&(begin + 4).to_le_bytes());
+            bytes[at + 8..at + 12].copy_from_slice(&(unwind_rva as u32).to_le_bytes());
+        }
+        bytes[directory_bytes as usize] = 1;
+        let code = Segment {
+            name: None,
+            address: 0x1000,
+            memory_size: 0x4_0004,
+            file_offset: 0x80_0000,
+            file_size: 0x4_0004,
+            readable: true,
+            writable: false,
+            executable: true,
+        };
+        let data = Segment {
+            name: None,
+            address: 0x5_0000,
+            memory_size: directory_bytes + 4,
+            file_offset: 0,
+            file_size: directory_bytes + 4,
+            readable: true,
+            writable: false,
+            executable: false,
+        };
+        let cache =
+            object::read::ReadCache::new(ImageInput::from_bytes(std::sync::Arc::from(bytes)));
+        let bounded = BoundedObjectRead::new(&cache, None);
+        let starts = pe_function_starts(
+            &bounded,
+            &[code, data],
+            0,
+            0x5_0000,
+            directory_bytes,
+            "x86_64",
+            ROWS as usize,
+            RuntimeUnwindRead::Fragments,
+        )?
+        .context("missing x86-64 entries")?;
+        assert!(!starts.truncated);
+        assert_eq!(starts.entries.len(), ROWS as usize);
+        assert_eq!(starts.entries[0].address, 0x1000);
+        assert_eq!(starts.entries[0].size, Some(4));
+        assert_eq!(
+            starts.entries.last().unwrap().address,
+            0x1000 + 4 * (ROWS - 1)
+        );
+        assert!(starts.entries.iter().all(|row| !row.fragment));
+        Ok(())
+    }
+
     #[test]
     fn pe_x64_owner_extent_requires_an_exact_verified_unwind_record() -> Result<()> {
         const OPTIONAL: usize = 0x98;
@@ -9684,6 +9917,98 @@ mod tests {
             check(&damaged, None)?;
             put16(&mut damaged, 0x84, pe::IMAGE_FILE_MACHINE_ARM64.0);
             check(&damaged, None)
+        })();
+        std::fs::remove_file(&path)?;
+        result
+    }
+
+    /// A metadata refusal observed by one read must not be attributed to a
+    /// later, independent read of the same image.
+    #[test]
+    fn budget_refused_flag_is_sticky_and_can_be_scoped() -> Result<()> {
+        let length = BoundedObjectRead::MAX_SINGLE_READ + 1;
+        let bytes = vec![0_u8; length as usize];
+        let cache =
+            object::read::ReadCache::new(ImageInput::from_bytes(std::sync::Arc::from(bytes)));
+        let bounded = BoundedObjectRead::new(&cache, None);
+        assert!(!bounded.budget_refused());
+        assert!((&bounded).read_bytes_at(0, length).is_err());
+        assert!(bounded.budget_refused());
+        bounded.clear_budget_refused();
+        assert!(!bounded.budget_refused());
+        assert!((&bounded).read_bytes_at(0, 4).is_ok());
+        assert!(!bounded.budget_refused());
+        Ok(())
+    }
+
+    /// H5: the strict owner check spends two metadata reads per row. Past
+    /// the operation budget the remaining rows cannot be verified, so no
+    /// owner extent may be reported: a partial map cached as complete would
+    /// silently extend per-function analysis limits from unverified rows.
+    #[test]
+    fn pe_owner_evidence_is_all_or_nothing_at_the_read_budget() -> Result<()> {
+        const OPTIONAL: usize = 0x98;
+        const DIRECTORIES: usize = OPTIONAL + 112;
+        const SECTIONS: usize = DIRECTORIES + 16 * 8;
+        const IMAGE_BASE: u64 = 0x140000000;
+        const ENTRY: u64 = IMAGE_BASE + 0x1000;
+        const ROWS: u32 = 33_000;
+        const UNWIND_RVA: u32 = 0xA2F00;
+        let mut bytes = vec![0_u8; 0xA2200];
+        let put16 = |buffer: &mut [u8], offset: usize, value: u16| {
+            buffer[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        };
+        let put32 = |buffer: &mut [u8], offset: usize, value: u32| {
+            buffer[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        bytes[..2].copy_from_slice(b"MZ");
+        put32(&mut bytes, 0x3c, 0x80);
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        put16(&mut bytes, 0x84, pe::IMAGE_FILE_MACHINE_AMD64.0);
+        put16(&mut bytes, 0x86, 2);
+        put16(&mut bytes, 0x94, 240);
+        put16(&mut bytes, 0x96, pe::IMAGE_FILE_EXECUTABLE_IMAGE.0);
+        put16(&mut bytes, OPTIONAL, pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        bytes[OPTIONAL + 24..OPTIONAL + 32].copy_from_slice(&IMAGE_BASE.to_le_bytes());
+        put32(&mut bytes, OPTIONAL + 32, 0x1000);
+        put32(&mut bytes, OPTIONAL + 36, 0x200);
+        put32(&mut bytes, OPTIONAL + 56, 0xA3000);
+        put32(&mut bytes, OPTIONAL + 60, 0x200);
+        put32(&mut bytes, OPTIONAL + 108, 16);
+        let exception = DIRECTORIES + 8 * pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION;
+        put32(&mut bytes, exception, 0x42000);
+        put32(&mut bytes, exception + 4, ROWS * 12);
+        let code = pe::IMAGE_SCN_CNT_CODE | pe::IMAGE_SCN_MEM_READ | pe::IMAGE_SCN_MEM_EXECUTE;
+        let data = pe::IMAGE_SCN_CNT_INITIALIZED_DATA | pe::IMAGE_SCN_MEM_READ;
+        for (header, rva, raw, size, flags) in [
+            (SECTIONS, 0x1000, 0x200, 0x41000, code),
+            (SECTIONS + 40, 0x42000, 0x41200, 0x61000, data),
+        ] {
+            put32(&mut bytes, header + 8, size);
+            put32(&mut bytes, header + 12, rva);
+            put32(&mut bytes, header + 16, size);
+            put32(&mut bytes, header + 20, raw);
+            put32(&mut bytes, header + 36, flags.0);
+        }
+        // Every row names the same valid V1 owner record at the end of
+        // .pdata, outside the exception directory itself.
+        for index in 0..ROWS {
+            let begin = 0x1000 + 8 * index;
+            let at = 0x41200 + index as usize * 12;
+            put32(&mut bytes, at, begin);
+            put32(&mut bytes, at + 4, begin + 8);
+            put32(&mut bytes, at + 8, UNWIND_RVA);
+        }
+        bytes[0x41200 + (UNWIND_RVA as usize - 0x42000)] = 1;
+        let path =
+            std::env::temp_dir().join(format!("zword-pe-owner-budget-{}", std::process::id()));
+        std::fs::write(&path, &bytes)?;
+        let result = (|| -> Result<()> {
+            let image = Image::open(&path)?;
+            // Two charged reads per row exceed the 65,536-operation budget
+            // before the last rows, so no owner extent is reported at all.
+            assert_eq!(image.pe_x64_unwind_owner_extent(ENTRY), None);
+            Ok(())
         })();
         std::fs::remove_file(&path)?;
         result

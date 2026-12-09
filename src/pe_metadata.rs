@@ -936,6 +936,91 @@ pub(crate) fn read_pe32_guard_check_slot(file: ImageInput) -> Result<Option<u64>
     Ok((slot != 0).then_some(u64::from(slot)))
 }
 
+/// What a PE32 image's base relocation directory says about its 32-bit
+/// address words.
+pub(crate) struct Pe32Relocations {
+    pub image_base: u64,
+    /// Virtual addresses of the `IMAGE_REL_BASED_HIGHLOW` words, ascending.
+    pub slots: Vec<u64>,
+    /// The directory was cut by `limit`, or a block could not be read: the
+    /// list is not every relocated word.
+    pub truncated: bool,
+}
+
+/// The `IMAGE_REL_BASED_HIGHLOW` words of a PE32 image (PE/COFF, "The
+/// .reloc Section": blocks of `PageRVA`, `BlockSize`, then 16-bit rows of a
+/// 4-bit type and a 12-bit page offset). `None` for an image that is not
+/// PE32 or has no base relocation directory: nothing in such an image says
+/// which words are addresses.
+pub(crate) fn read_pe32_base_relocations(
+    file: ImageInput,
+    limit: usize,
+) -> Result<Option<Pe32Relocations>> {
+    const HIGHLOW: u16 = 3;
+    let Some(mut pe) = Pe::parse(file)? else {
+        return Ok(None);
+    };
+    let directory = pe.directories[5];
+    if pe.thunk_size != 4 || directory.rva == 0 || directory.size < 8 {
+        return Ok(None);
+    }
+    let mut out = Pe32Relocations {
+        image_base: pe.image_base,
+        slots: Vec::new(),
+        truncated: false,
+    };
+    let Some((start, available)) = pe.mapped(directory.rva) else {
+        out.truncated = true;
+        return Ok(Some(out));
+    };
+    let size = u64::from(directory.size);
+    if size > available {
+        out.truncated = true;
+    }
+    let end = start + size.min(available);
+    let mut at = start;
+    let mut rows = Vec::new();
+    while at + 8 <= end {
+        let Ok(header) = pe.read::<8>(at) else {
+            out.truncated = true;
+            break;
+        };
+        let page = u64::from(dword(&header, 0));
+        let block = u64::from(dword(&header, 4));
+        // A block is at least its header, a multiple of four bytes, and
+        // inside the directory; anything else ends the table.
+        if block < 8 || block % 4 != 0 || block > end - at {
+            out.truncated = block != 0 || page != 0;
+            break;
+        }
+        rows.clear();
+        rows.resize((block - 8) as usize, 0);
+        if pe.read_into(at + 8, &mut rows).is_err() {
+            out.truncated = true;
+            break;
+        }
+        for row in rows.chunks_exact(2) {
+            let row = u16::from_le_bytes([row[0], row[1]]);
+            if row >> 12 != HIGHLOW {
+                continue;
+            }
+            if out.slots.len() >= limit {
+                out.truncated = true;
+                break;
+            }
+            out.slots
+                .push(out.image_base + page + u64::from(row & 0xfff));
+        }
+        if out.slots.len() >= limit && out.truncated {
+            break;
+        }
+        at += block;
+    }
+    out.slots.sort_unstable();
+    out.slots.dedup();
+    Ok(Some(out))
+}
+
 fn read_import_index_of_width(file: ImageInput, thunk_size: u32) -> Result<Option<PeImportIndex>> {
     let Some(mut pe) = Pe::parse(file)? else {
         return Ok(None);

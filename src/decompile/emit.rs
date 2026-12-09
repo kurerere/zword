@@ -46,6 +46,7 @@ use super::dom::{self, DomTree, NONE};
 use super::hir::{
     BlockId, Class, Function, IntrinsicDef, Op, RetLoc, Target, Terminator, ValueId, ValueOp, VarId,
 };
+use super::id_hash::IdMap;
 use super::limits::{Budget, LimitHit, Stage};
 use super::liveness::{self, BitMatrix};
 use super::summary::returned_value;
@@ -494,22 +495,24 @@ pub fn returned(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<Val
 
 /// [`returned`] with the register that holds the value.
 ///
-/// A return observes XMM0 only where a value reaches it that the function
-/// computed and nothing else shows (semantic row 74, `xmm_results`): a
-/// compiler leaves such a value there to return it. The Microsoft x64
-/// convention returns in RAX or in XMM0, so that value is what the return
-/// shows unless the function also made a value in RAX for this return
-/// alone. What RAX holds is no such value when it is a leftover
-/// (`calls::leftover`): the result an earlier call left there, the entry
-/// stack pointer, a value an instruction of the function reads. Where both
-/// registers hold a value made for the return, the two contend, the
-/// integer one is shown as before and the function keeps its
+/// A return observes a floating-point return register only where a value
+/// reaches it that the function computed and nothing else shows (semantic
+/// rows 74 and 83, `xmm_results`): a compiler leaves such a value there to
+/// return it. The Microsoft x64 and System V AMD64 conventions return it in
+/// XMM0, AAPCS64 in V0, so that value is what the return shows unless the
+/// function also made a value in the integer return register for this
+/// return alone. What the integer register holds is no such value when it
+/// is a leftover (`calls::leftover`): the result an earlier call left
+/// there, the entry stack pointer, a value an instruction of the function
+/// reads. Where both registers hold a value made for the return, the two
+/// contend, the integer one is shown as before and the function keeps its
 /// floating-point issue.
 ///
-/// A return that some path reaches with XMM0 as the function received it,
-/// or unknown, shows no floating-point value (`returned_value`): whether
-/// that path returns the function's first floating-point parameter or
-/// nothing is not known, and the function keeps its issue.
+/// A return that some path reaches with the floating-point register as the
+/// function received it, or unknown, shows no floating-point value
+/// (`returned_value`): whether that path returns the function's first
+/// floating-point parameter or nothing is not known, and the function
+/// keeps its issue.
 pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<(RetLoc, ValueId)> {
     let integer = values.iter().find_map(|&(loc, value)| match loc {
         RetLoc::Integer(var) if returned_value(function, var, value) => Some((loc, value)),
@@ -517,7 +520,8 @@ pub fn returned_at(function: &Function, values: &[(RetLoc, ValueId)]) -> Option<
     });
     let float = values.iter().find_map(|&(loc, value)| match loc {
         RetLoc::Vector(var)
-            if function.var_name(var) == "xmm0" && returned_value(function, var, value) =>
+            if (function.var_is(var, "xmm0") || function.var_is(var, "v0"))
+                && returned_value(function, var, value) =>
         {
             // The lane itself where the register holds it zero-extended;
             // nothing where it holds a vector.
@@ -554,6 +558,20 @@ pub fn float_returned_lane(
     float_returned(function, values)?;
     values.iter().find_map(|&(loc, value)| match loc {
         RetLoc::Vector(_) => super::calls::float_lane(function, value).map(|(_, lane)| lane),
+        _ => None,
+    })
+}
+
+/// The name of the floating-point return register a return statement
+/// shows: `xmm0` for the Microsoft x64 and System V AMD64 conventions,
+/// `v0` for AAPCS64.
+pub fn float_returned_register(
+    function: &Function,
+    values: &[(RetLoc, ValueId)],
+) -> Option<String> {
+    float_returned(function, values)?;
+    values.iter().find_map(|&(loc, _)| match loc {
+        RetLoc::Vector(var) => Some(function.var_name(var)),
         _ => None,
     })
 }
@@ -948,7 +966,7 @@ struct Plan {
     var_of: Vec<u32>,
     vars: Vec<VarInfo>,
     /// Results of each effect statement, in definition order.
-    binds: HashMap<ValueId, Vec<ValueId>>,
+    binds: IdMap<ValueId, Vec<ValueId>>,
     hidden_saves: Vec<String>,
 }
 
@@ -998,11 +1016,32 @@ pub(crate) fn big_endian_memory(convention: Option<CallConvention>) -> bool {
 /// out rests on two assumptions that the caller counts: no access through
 /// another pointer reaches the slot, and a caller does not read below its
 /// own frame after the return.
+/// Whether a tail call of the function passes the entry value of `var` on
+/// as an argument.
+fn passes_on_entry_value(function: &Function, var: VarId) -> bool {
+    function.blocks.iter().any(|block| match &block.term {
+        Terminator::TailCall { site, .. } => site.args.iter().any(|arg| {
+            arg.loc == super::hir::ArgLoc::Register(var)
+                && matches!(function.value(arg.value).op, Op::LiveIn(same) if same == var)
+        }),
+        _ => false,
+    })
+}
+
+/// `home_spills` is the use-types layer: under Microsoft x64 a spill of a
+/// register's entry value to the function's own home space (entry offsets
+/// 8 to 0x28, which the convention gives the callee and no caller reads)
+/// is hidden like a save when nothing printed reads its slot and its
+/// address is not taken: only the function itself can read those bytes. So
+/// is a spill below the entry stack pointer of a vector register whose
+/// entry value a tail call passes on (`passes_on_entry_value`), which the tail-call
+/// rule proved reloaded unchanged (`structure_tail::resolver_arguments`).
 fn hide_saves(
     function: &Function,
     convention: Option<CallConvention>,
     marked: &[bool],
     kind: &mut [Kind],
+    home_spills: bool,
 ) -> Vec<String> {
     let Some(convention) = convention else {
         return Vec::new();
@@ -1080,9 +1119,27 @@ fn hide_saves(
             // PowerPC's back chain: the entry stack pointer stored at the
             // new stack pointer by `stdu`/`stwu`, read only by unwinders.
             let back_chain = power && var == sp;
+            let home_spill = home_spills
+                && convention == CallConvention::MicrosoftX64
+                && offset >= 8
+                && end <= 0x28;
+            // A whole-register spill below the entry stack pointer of a
+            // vector register whose entry value a tail call passes on
+            // (`structure_tail`'s resolver thunks, which reload it before
+            // the jump). The convention passes no 128-bit value in a stack
+            // argument slot (it passes it by reference), so the slot is no
+            // callee's argument.
+            let bits = function.value(v).bits;
+            let spill_end = offset.saturating_add(i64::from(bits.div_ceil(8)));
+            let frame_spill = home_spills
+                && convention == CallConvention::MicrosoftX64
+                && bits == 128
+                && spill_end <= 0
+                && passes_on_entry_value(function, var);
+            let end = if frame_spill { spill_end } else { end };
             if (var == sp && !back_chain)
-                || function.value(v).bits != width
-                || !(convention.preserves_register(root) || link)
+                || (bits != width && !frame_spill)
+                || !(convention.preserves_register(root) || link || home_spill || frame_spill)
                 || frame.escapes(offset)
                 || read
                     .iter()
@@ -1116,6 +1173,7 @@ fn hide_saves(
 
 const LAST: i64 = i64::MAX;
 
+#[allow(clippy::too_many_arguments)]
 fn plan(
     function: &Function,
     calls: &CallTable,
@@ -1123,6 +1181,7 @@ fn plan(
     graph: &Graph,
     switches: &Switches,
     aliasing: Option<&super::condense_alias::Aliasing>,
+    home_spills: bool,
     budget: &mut Budget,
 ) -> Result<Plan, LimitHit> {
     let count = function.values.len();
@@ -1227,7 +1286,7 @@ fn plan(
     let mut kind = vec![Kind::Skip; count];
     let mut var_of = vec![NONE; count];
     let mut vars: Vec<VarInfo> = Vec::new();
-    let mut binds: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    let mut binds: IdMap<ValueId, Vec<ValueId>> = IdMap::default();
     for block in &function.blocks {
         for &id in block.phis.iter().chain(&block.body) {
             let value = function.value(id);
@@ -1296,7 +1355,7 @@ fn plan(
         aliasing.is_some(),
         budget,
     )?;
-    let hidden_saves = hide_saves(function, convention, &marked, &mut kind);
+    let hidden_saves = hide_saves(function, convention, &marked, &mut kind, home_spills);
     super::condense_loads::rematerialize(
         function,
         calls,
@@ -1668,15 +1727,15 @@ type EdgeCopy = (VarIx, ValueId, Vec<VarIx>);
 /// Readiness never ends, so taking the lowest ready index each time gives
 /// the same order as the search did.
 fn order_copies(copies: Vec<EdgeCopy>) -> (Vec<(VarIx, ValueId)>, Vec<(VarIx, ValueId)>) {
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::BTreeSet;
     #[cfg(test)]
     let step = || ORDER_STEPS.with(|steps| steps.set(steps.get() + 1));
     #[cfg(not(test))]
     let step = || {};
     // The distinct variables each copy reads, and per variable the copies
     // that read it and the copies that write it.
-    let mut reading: HashMap<VarIx, Vec<usize>> = HashMap::new();
-    let mut writing: HashMap<VarIx, Vec<usize>> = HashMap::new();
+    let mut reading: IdMap<VarIx, Vec<usize>> = IdMap::default();
+    let mut writing: IdMap<VarIx, Vec<usize>> = IdMap::default();
     let mut distinct = Vec::with_capacity(copies.len());
     for (index, (target, _, reads)) in copies.iter().enumerate() {
         let mut vars = reads.clone();
@@ -1689,7 +1748,7 @@ fn order_copies(copies: Vec<EdgeCopy>) -> (Vec<(VarIx, ValueId)>, Vec<(VarIx, Va
         writing.entry(*target).or_default().push(index);
         distinct.push(vars);
     }
-    let mut readers: HashMap<VarIx, usize> = reading
+    let mut readers: IdMap<VarIx, usize> = reading
         .iter()
         .map(|(&var, list)| (var, list.len()))
         .collect();
@@ -1874,6 +1933,10 @@ struct Builder<'a> {
     /// the most it may make (`region_copyable`).
     extra_copied: u32,
     extra_copy_budget: u32,
+    /// The blocks the region copies in progress have laid out, each with
+    /// the end it was copied towards (`copy_region`): a copy that comes
+    /// back to one of them would repeat itself without end.
+    copy_path: Vec<(BlockId, BlockId)>,
     /// The readable-structure layer: copied tails rejoin where their arms
     /// meet (`joins`), and each copied block starts with its label so that
     /// `structure_merge` can find the copies.
@@ -2593,7 +2656,31 @@ impl Builder<'_> {
     /// Lay out a copy of the region at `block` up to `end`, whose edge
     /// copies are already out. Paths that reach `end` fall out of the
     /// copy; the others leave explicitly.
+    ///
+    /// `region_copyable` bounds the paths of the region, but a copy also
+    /// goes on from where the arms of a branch meet (`region_join`), and a
+    /// branch's post-dominator can lie behind it on a cycle that no arm
+    /// takes. The copy would then lay out the same blocks again and again,
+    /// each time one call deeper, until the stack ran out (issue #4). What a
+    /// copy does next depends only on the block and the end it copies
+    /// towards, so a copy that reaches a pair already on its path stops
+    /// with an internal error. As for any layout the readable-structure
+    /// layer's builder rejects, `build_declared` then makes the tree again
+    /// without that layer (and only if every layout fails is the flat
+    /// listing printed, with the function partial and the reason noted).
     fn copy_region(
+        &mut self,
+        block: BlockId,
+        end: BlockId,
+        out: &mut Vec<Node>,
+    ) -> Result<(), EmitError> {
+        let base = self.copy_path.len();
+        let copied = self.copy_region_from(block, end, out);
+        self.copy_path.truncate(base);
+        copied
+    }
+
+    fn copy_region_from(
         &mut self,
         block: BlockId,
         end: BlockId,
@@ -2603,6 +2690,17 @@ impl Builder<'_> {
         let mut block = block;
         loop {
             self.budget.spend(1)?;
+            if self.copy_path.contains(&(block, end)) {
+                #[cfg(test)]
+                COPY_CYCLES.with(|cycles| cycles.set(cycles.get() + 1));
+                return Err(EmitError::Internal(
+                    "a copied region returns to a block it is already copying",
+                ));
+            }
+            if self.copy_path.len() >= MAX_COPY_PATH {
+                return Err(EmitError::Internal("a copied region is too long"));
+            }
+            self.copy_path.push((block, end));
             self.copied[block as usize] = true;
             if self.structured {
                 out.push(Node::Label(block | super::structure_merge::COPY_MARK));
@@ -4001,6 +4099,18 @@ const MAX_REGION_COST: u32 = 64;
 /// Measured on the gate's samples: 100 keeps most of the gotos 160 removes
 /// for a quarter of the extra lines.
 const READABLE_REGION_COST: u32 = 100;
+#[cfg(test)]
+thread_local! {
+    /// Region copies on this thread that came back to a block they were
+    /// already copying (`copy_region`).
+    pub(crate) static COPY_CYCLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Blocks the copies of one region may lay out along a single path
+/// (`copy_region`). A copyable region prints at most `READABLE_REGION_COST`
+/// lines, so a path this long only comes from a copy that does not end;
+/// the bound also keeps the copy's recursion far from the stack's end.
+const MAX_COPY_PATH: usize = 1024;
 
 /// Whether a terminator ends the function: see `Builder::exits_at`.
 fn ends_function(term: &Terminator, readable: bool) -> bool {
@@ -4384,13 +4494,18 @@ pub fn build_structured(
     structured: bool,
 ) -> Result<Tree, EmitError> {
     build_declared(
-        function, calls, convention, switches, budget, readable, structured, false,
+        function, calls, convention, switches, budget, readable, structured, false, false,
     )
 }
 
 /// As `build_structured`; `declared` is the readable-declarations layer
 /// (`PassSet::READABLE_DECLARATIONS`): a load read again at its readers
 /// (`condense_loads`) may be read past plain stores that provably miss it.
+/// `use_types` is the use-types layer (`PassSet::USE_TYPES`): over the
+/// readable-structure layer, copies of one tail that end both ways out of
+/// an `if` print once after it (`structure_merge::hoist_tails`), and
+/// Microsoft x64 spills to the home space nothing printed reads are hidden
+/// like saves (`hide_saves`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_declared(
     function: &Function,
@@ -4401,11 +4516,12 @@ pub fn build_declared(
     readable: bool,
     structured: bool,
     declared: bool,
+    use_types: bool,
 ) -> Result<Tree, EmitError> {
     let structured = structured && readable;
     if !readable {
         return build_inner(
-            function, calls, convention, switches, budget, false, false, false, declared,
+            function, calls, convention, switches, budget, false, false, false, declared, false,
         );
     }
     if structured {
@@ -4421,6 +4537,7 @@ pub fn build_declared(
             true,
             true,
             declared,
+            use_types,
         ) {
             Err(EmitError::Internal(_)) => {}
             result => return result,
@@ -4440,6 +4557,7 @@ pub fn build_declared(
         true,
         false,
         declared,
+        false,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
@@ -4454,12 +4572,13 @@ pub fn build_declared(
         false,
         false,
         declared,
+        false,
     ) {
         Err(EmitError::Internal(_)) => {}
         result => return result,
     }
     build_inner(
-        function, calls, convention, switches, budget, false, false, false, declared,
+        function, calls, convention, switches, budget, false, false, false, declared, false,
     )
 }
 
@@ -4474,6 +4593,7 @@ fn build_inner(
     cycles: bool,
     structured: bool,
     declared: bool,
+    use_types: bool,
 ) -> Result<Tree, EmitError> {
     let mut budget = budget;
     budget.enter(Stage::Emit);
@@ -4489,6 +4609,7 @@ fn build_inner(
         &graph,
         switches,
         declared.then_some(&aliasing),
+        use_types,
         &mut budget,
     )?;
     let blocks = function.blocks.len();
@@ -4629,6 +4750,7 @@ fn build_inner(
             readable,
             extra_copied: 0,
             extra_copy_budget,
+            copy_path: Vec::new(),
             structured,
             joins: if structured {
                 joins.clone()
@@ -4671,6 +4793,11 @@ fn build_inner(
         stats.merged_tails += merged;
     }
     super::condense_layout::guard_clauses(function, &mut nodes, &label_used);
+    // What the merges left copied that ends both ways out of an `if`,
+    // guard clauses included.
+    if structured && use_types {
+        super::structure_merge::hoist_tails(&mut nodes, &label_used);
+    }
     stats.variables = builder.plan.vars.len() as u32;
     stats.join_variables = builder.plan.vars.iter().filter(|var| var.web).count() as u32;
     let mut image: Vec<(u64, u8)> = switches

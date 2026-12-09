@@ -1,13 +1,23 @@
 // FFI: openat/fstatat/readlinkat on POSIX, NtCreateFile and handle queries on Windows, to resolve import paths without following links out of the root.
 #![allow(unsafe_code)]
+#[cfg(windows)]
+use std::ffi::OsStr;
 use std::{
-    ffi::{OsStr, OsString},
     fs::File,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 
+// The component walk below is shared by the handle-relative resolvers
+// (every Unix through openat, Windows through NtCreateFile).
+#[cfg(any(unix, windows))]
+use std::{ffi::OsString, path::Component};
+
+#[cfg(any(unix, windows))]
+use anyhow::Context;
+
+#[cfg(any(unix, windows))]
 const MAX_COMPONENTS: usize = 256;
 
 #[derive(Debug)]
@@ -21,13 +31,15 @@ impl std::fmt::Display for NonRegularImportFile {
 
 impl std::error::Error for NonRegularImportFile {}
 
+#[cfg(any(unix, windows))]
 enum Part {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(unix)]
     Current,
     Parent,
     Name(OsString),
 }
 
+#[cfg(any(unix, windows))]
 fn parts<'a>(components: impl Iterator<Item = Component<'a>>) -> Result<Vec<Part>> {
     let mut parts = Vec::new();
     for component in components {
@@ -45,7 +57,7 @@ fn parts<'a>(components: impl Iterator<Item = Component<'a>>) -> Result<Vec<Part
     Ok(parts)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 mod unix {
     use std::{
         collections::VecDeque,
@@ -69,10 +81,25 @@ mod unix {
     const MAX_LINK_BYTES: usize = 4096;
     const MAX_STEPS: usize = 1024;
     const OPEN_UNFOLLOWED: libc::c_int = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
-    #[cfg(target_os = "linux")]
+    // How an ancestor directory is held during the walk. Linux and Android
+    // pin it with O_PATH; macOS, FreeBSD and NetBSD open it search-only
+    // with POSIX O_SEARCH. Both work on a directory the user may search but
+    // not list. OpenBSD and other Unix systems have neither and open it
+    // O_RDONLY, which also needs read permission on every directory of the
+    // walk: an ancestor that is search-only there fails the import with
+    // EACCES rather than being skipped.
+    #[cfg(any(zword_linux, zword_android))]
     const DIRECTORY_TRAVERSE: libc::c_int = libc::O_PATH;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "netbsd"))]
     const DIRECTORY_TRAVERSE: libc::c_int = libc::O_SEARCH;
+    #[cfg(not(any(
+        zword_linux,
+        zword_android,
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd"
+    )))]
+    const DIRECTORY_TRAVERSE: libc::c_int = libc::O_RDONLY;
 
     pub(super) fn open_root(path: &Path) -> Result<File> {
         let relative = path
@@ -139,13 +166,26 @@ mod unix {
     fn open_at(parent: libc::c_int, name: &CStr, flags: libc::c_int) -> io::Result<File> {
         // Relative names are single components of an already open directory.
         let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
-        if fd < 0 {
+        if fd >= 0 {
+            return Ok(unsafe { File::from_raw_fd(fd) });
+        }
+        let error = io::Error::last_os_error();
+        // A FreeBSD or NetBSD kernel without O_SEARCH support refuses the
+        // flag with EINVAL: hold the directory O_RDONLY instead, with the
+        // same no-follow, close-on-exec and directory checks.
+        #[cfg(any(target_os = "freebsd", target_os = "netbsd"))]
+        if error.raw_os_error() == Some(libc::EINVAL) && flags & libc::O_SEARCH == libc::O_SEARCH {
+            let flags = (flags & !libc::O_SEARCH) | libc::O_RDONLY;
+            let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
+            if fd >= 0 {
+                return Ok(unsafe { File::from_raw_fd(fd) });
+            }
             return Err(io::Error::last_os_error());
         }
-        Ok(unsafe { File::from_raw_fd(fd) })
+        Err(error)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(zword_linux, zword_android))]
     fn open_leaf(parent: &File, name: &CStr) -> Result<File> {
         // O_PATH pins the object without opening a device or FIFO for I/O.
         let held = open_at(
@@ -206,13 +246,60 @@ mod unix {
         Ok(file)
     }
 
+    /// The portable leaf open (the BSDs and other Unix systems): POSIX has
+    /// no O_PATH, and a descriptor cannot be reopened without /proc. As on
+    /// macOS, the leaf is classified with fstatat without following a link,
+    /// opened no-follow and nonblocking (a FIFO or device swapped in cannot
+    /// block the walk), and admitted only if the opened object is the
+    /// regular file that was classified.
+    #[cfg(not(any(zword_linux, zword_android, target_os = "macos")))]
+    fn open_leaf(parent: &File, name: &CStr) -> Result<File> {
+        let mut before = std::mem::MaybeUninit::<libc::stat>::uninit();
+        let result = unsafe {
+            libc::fstatat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                before.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let before = unsafe { before.assume_init() };
+        match before.st_mode & libc::S_IFMT {
+            libc::S_IFLNK => return Err(io::Error::from_raw_os_error(libc::ELOOP).into()),
+            libc::S_IFREG => {}
+            _ => return Err(NonRegularImportFile.into()),
+        }
+        let file = open_at(parent.as_raw_fd(), name, OPEN_UNFOLLOWED | libc::O_RDONLY)?;
+        let after = file.metadata()?;
+        ensure!(
+            after.is_file()
+                && before.st_ino as u64 == after.ino()
+                && before.st_dev as u64 == after.dev(),
+            "import leaf changed while opening"
+        );
+        Ok(file)
+    }
+
+    /// Whether a failed no-follow open may have met a symbolic link. The
+    /// error for O_NOFOLLOW on a link differs: ELOOP on Linux, Android,
+    /// macOS and OpenBSD, EMLINK on FreeBSD, EFTYPE on NetBSD (ENOTDIR
+    /// where O_DIRECTORY is checked first).
     fn is_link_candidate(error: &anyhow::Error) -> bool {
-        matches!(
-            error
-                .downcast_ref::<io::Error>()
-                .and_then(io::Error::raw_os_error),
-            Some(libc::ELOOP | libc::ENOTDIR)
-        )
+        let code = error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error);
+        #[cfg(target_os = "freebsd")]
+        if code == Some(libc::EMLINK) {
+            return true;
+        }
+        #[cfg(target_os = "netbsd")]
+        if code == Some(libc::EFTYPE) {
+            return true;
+        }
+        matches!(code, Some(libc::ELOOP | libc::ENOTDIR))
     }
 
     fn read_link(parent: &File, name: &CString) -> io::Result<PathBuf> {
@@ -719,7 +806,7 @@ mod windows {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(unix)]
 use unix as platform;
 #[cfg(windows)]
 use windows as platform;
@@ -727,7 +814,7 @@ use windows as platform;
 #[cfg(windows)]
 pub(crate) use windows::open_windows_import_child;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(unix, windows)))]
 mod platform {
     use super::*;
 
@@ -841,7 +928,17 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(unix)]
+    #[cfg_attr(
+        not(any(
+            zword_linux,
+            zword_android,
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd"
+        )),
+        ignore = "search-only ancestors need O_PATH or O_SEARCH; this platform walks O_RDONLY"
+    )]
     #[test]
     fn unix_file_walk_accepts_search_only_ancestors() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
@@ -883,7 +980,7 @@ mod tests {
         result
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(unix)]
     #[test]
     fn unix_direct_file_admission_classifies_nonregular_leaves() -> Result<()> {
         use std::{ffi::CString, io, os::unix::ffi::OsStrExt};

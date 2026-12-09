@@ -106,7 +106,7 @@ fn audio_subheader(sector: &[u8], lba: u32) -> io::Result<[u8; 4]> {
 
 fn check_address(sector: &[u8], lba: u32) -> io::Result<()> {
     fn bcd(value: u64) -> u8 {
-        ((value / 10) << 4 | value % 10) as u8
+        (((value / 10) << 4) | (value % 10)) as u8
     }
 
     // The supported image starts at track index 1. Raw sector addresses

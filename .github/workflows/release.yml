@@ -796,6 +796,8 @@ jobs:
         with:
           artifact-ids: ${{ needs.stage.outputs.artifact_id }}
           path: staged
+          # One artifact by ID lands in staged/<name>/ unless merged into the path.
+          merge-multiple: true
       - name: Verify the staged archive and receipt digests before signing
         shell: bash
         env:
@@ -856,6 +858,8 @@ jobs:
         with:
           artifact-ids: ${{ needs.stage.outputs.artifact_id }}
           path: staged
+          # One artifact by ID lands in staged/<name>/ unless merged into the path.
+          merge-multiple: true
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: refs/tags/${{ inputs.tag }}

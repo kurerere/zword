@@ -103,6 +103,69 @@ fn a_parameter_read_only_at_32_bits_is_declared_at_32_bits() {
 }
 
 #[test]
+fn mixed_boolean_add_keeps_the_native_sum_and_its_citations() {
+    use super::pipeline::{Context, run};
+    use super::structure_check::{TextCheck, check};
+
+    // mov rax, rcx; and rax, rdx; or rdx, rcx; add rax, rdx; ret
+    let and = [0x48, 0x21, 0xd0];
+    let or = [0x48, 0x09, 0xca];
+    let add = [0x48, 0x01, 0xd0];
+    let other_or = [0x4c, 0x09, 0xc2]; // or rdx, r8
+    let reverse_add = [0x48, 0x01, 0xc2]; // add rdx, rax
+    let move_result = [0x48, 0x89, 0xd0]; // mov rax, rdx
+    let mov = [0x48, 0x89, 0xc8];
+    for (instructions, simplifies) in [
+        (&[&mov[..], &and, &or, &add, RET][..], true),
+        (
+            &[&mov[..], &and, &or, &reverse_add, &move_result, RET][..],
+            true,
+        ),
+        (&[&mov[..], &and, &other_or, &add, RET][..], false),
+        (&[&mov[..], &[0x21, 0xd0], &or, &add, RET][..], false),
+    ] {
+        let graph = block(instructions);
+        let before = run(&graph, &Context::for_profile(profile::before_mba_add()));
+        let after = run(&graph, &Context::for_profile(profile::current()));
+        let original = before.decompilation.text();
+        let simplified = after.decompilation.text();
+        assert!(
+            original.contains(" & ") && original.contains(" | "),
+            "{original}"
+        );
+        if simplifies {
+            has(&simplified, "return rcx + rdx;");
+            let provenance = after.provenance.as_ref().unwrap();
+            let plus = after
+                .decompilation
+                .lines
+                .iter()
+                .find_map(|line| {
+                    line.tokens.iter().find(|token| {
+                        let start = token.start as usize;
+                        line.text.get(start..start + usize::from(token.len)) == Some("+")
+                    })
+                })
+                .expect("the simplified addition cites its inputs");
+            let addresses: Vec<_> = provenance
+                .members(plus.origin)
+                .iter()
+                .map(|&index| provenance.instructions[index as usize].0)
+                .collect();
+            for offset in [3, 6, 9] {
+                assert!(addresses.contains(&(ENTRY + offset)), "{addresses:x?}");
+            }
+        } else {
+            assert_eq!(simplified, original);
+        }
+        assert_eq!(
+            check(&after.ir, &after, 1..65),
+            TextCheck::Passed { compared: 64 }
+        );
+    }
+}
+
+#[test]
 fn a_parameter_read_at_one_width_is_a_pointer_to_it() {
     // mov eax, [rcx+8]; add eax, [rcx+0xc]; ret
     let (before, after, _) = texts(&[&[0x8b, 0x41, 0x08], &[0x03, 0x41, 0x0c], RET]);
@@ -376,4 +439,46 @@ fn a_pointer_in_other_arithmetic_is_no_structure() {
     ]);
     assert_eq!(before, after);
     has(&after, "uint64_t sub_140001000(uint32_t *rcx) {");
+}
+
+/// The `g_<hex>` tokens of an output (text, entity), at least `least` of them.
+pub(super) fn global_tokens(
+    output: &Output,
+    least: usize,
+) -> Vec<(String, Option<super::tokens::EntityRef>)> {
+    let found: Vec<_> = output
+        .decompilation
+        .lines
+        .iter()
+        .flat_map(|line| {
+            line.tokens.iter().filter_map(move |token| {
+                let start = token.start as usize;
+                let text = line.text.get(start..start + usize::from(token.len))?;
+                (token.kind == super::tokens::TokenKind::Global && text.starts_with("g_"))
+                    .then(|| (text.to_owned(), token.entity))
+            })
+        })
+        .collect();
+    assert!(found.len() >= least, "{found:?}");
+    found
+}
+
+#[test]
+fn a_named_global_is_one_entity_at_its_address() {
+    // mov eax, [0x3000]; ret: the declaration and the use name the
+    // address, so a saved global name reaches both.
+    let graph = block(&[&[0x8b, 0x04, 0x25, 0x00, 0x30, 0x00, 0x00], RET]);
+    for dispatcher in [profile::before_struct_types(), profile::current()] {
+        let output = run_with(&graph, dispatcher);
+        let text = output.decompilation.text();
+        has(&text, "extern uint32_t g_3000;");
+        has(&text, "return g_3000;");
+        for (text, entity) in global_tokens(&output, 2) {
+            assert_eq!(text, "g_3000");
+            assert_eq!(
+                entity,
+                Some(super::tokens::EntityRef::Address { address: 0x3000 })
+            );
+        }
+    }
 }

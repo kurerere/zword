@@ -57,7 +57,9 @@ type ForeignTargets = Result<
 
 #[derive(Debug, Clone)]
 pub(crate) struct ForeignTargetIssue {
+    #[allow(dead_code)]
     pub target: u64,
+    #[allow(dead_code)]
     pub missing_range: Option<SparseReadError>,
     pub message: String,
 }

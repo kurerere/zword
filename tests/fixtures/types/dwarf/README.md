@@ -2,7 +2,7 @@
 
 Inputs for the tests in `src/types/dwarf.rs`. Built on Ubuntu 24.04 (WSL) with
 GCC 13.3.0, clang 18.1.3, ld.lld 18, GNU objcopy 2.42 and llvm-objcopy 18, in a
-directory holding `a.c`, `b.c`, `common.h`, `p.cpp` and `ranges.c` (all here).
+directory holding `a.c`, `b.c`, `common.h`, `p.cpp`, `ranges.c` and `locals.c` (all here).
 `--only-keep-debug` files keep the section headers and the debug sections; code
 sections are `SHT_NOBITS`. None of the debug sections is compressed.
 
@@ -40,9 +40,15 @@ use `clang-18` and `clang++-18` and add these target arguments.
 | `cpp_clang_dwarf5_types.debug` | `clang++ "$map" -gdwarf-5 -fdebug-types-section -O0 -o pc5t.elf p.cpp && objcopy --only-keep-debug pc5t.elf cpp_clang_dwarf5_types.debug` |
 | `ranges_gcc_dwarf4_O2.debug` | `gcc "$map" -gdwarf-4 -O2 -o r4.elf ranges.c && objcopy --only-keep-debug r4.elf ranges_gcc_dwarf4_O2.debug` |
 | `ranges_gcc_dwarf5_O2.debug` | `gcc "$map" -gdwarf-5 -O2 -o r5.elf ranges.c && objcopy --only-keep-debug r5.elf ranges_gcc_dwarf5_O2.debug` |
+| `locals_gcc_dwarf5_O0.elf` | `gcc "$map" -gdwarf-5 -O0 -o locals_gcc_dwarf5_O0.elf locals.c` |
+| `locals_gcc_O0_nodebug.elf` | `gcc "$map" -O0 -o locals_gcc_O0_nodebug.elf locals.c` |
 
 What each covers:
 
+- `locals.c`: whole executables (code included) for the automatic load of a
+  binary's own DWARF by `decompile` (`tests/types.rs`, the MCP decompile
+  test): frame-slot locals, a local array whose address and elements are
+  passed, and the same program without `-g`.
 - C fixtures: two compile units sharing `common.h` (structs, an anonymous union
   member, an anonymous struct type, bitfields, enums, typedefs, a 2-D array, a
   variadic function pointer, `const volatile`, globals through

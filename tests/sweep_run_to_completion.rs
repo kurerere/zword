@@ -278,6 +278,90 @@ fn baseline(leaves: usize) -> Result<(Plan, Vec<String>, BTreeMap<PathBuf, Vec<u
     Ok((plan, rows, packs))
 }
 
+/// Every `<version>+<suffix>` name in `bytes`, as the version found.
+fn versions_before(bytes: &[u8], suffix: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = bytes[from..]
+        .windows(suffix.len())
+        .position(|window| window == suffix.as_bytes())
+    {
+        let end = from + at;
+        let start = bytes[..end]
+            .iter()
+            .rposition(|byte| !(byte.is_ascii_digit() || *byte == b'.'))
+            .map_or(0, |index| index + 1);
+        found.push(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+        from = end + suffix.len();
+    }
+    found
+}
+
+/// A real build names what it stores after the package version: the sweep
+/// profile, the graph analyzer and the analyzer version of a decompilation
+/// manifest. The library's unit tests derive those names under the version
+/// their recorded artifact IDs were made with (`identity_version!` in
+/// `src/lib.rs`); this test links the library as a release does, so it
+/// fails if that test-only version ever reaches a real build, or if a real
+/// build stops following the package version.
+#[test]
+fn a_real_build_names_its_artifacts_after_the_package_version() -> Result<()> {
+    const PACKAGE: &str = env!("CARGO_PKG_VERSION");
+    let (plan, _rows, packs) = baseline(4)?;
+    let mut stored = Vec::new();
+    let mut pending = vec![plan.root.clone()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                stored.push(fs::read(&path)?);
+            }
+        }
+    }
+    let profiles: Vec<String> = stored
+        .iter()
+        .flat_map(|bytes| versions_before(bytes, "+image-sweep-v"))
+        .collect();
+    assert!(!profiles.is_empty(), "no sweep profile name in the store");
+    assert!(
+        profiles.iter().all(|version| version == PACKAGE),
+        "{profiles:?}"
+    );
+    let analyzers: Vec<String> = packs
+        .values()
+        .flat_map(|bytes| versions_before(bytes, "+reachable-disassembly-"))
+        .collect();
+    assert!(!analyzers.is_empty(), "no graph analyzer name in the packs");
+    assert!(
+        analyzers.iter().all(|version| version == PACKAGE),
+        "{analyzers:?}"
+    );
+    let manifests: Vec<String> = packs
+        .iter()
+        .filter(|(name, _)| name.to_string_lossy().contains("decompilation-"))
+        .flat_map(|(_, bytes)| {
+            let marker = b"\"analyzer_version\":\"";
+            let at = bytes
+                .windows(marker.len())
+                .position(|window| window == marker)?;
+            let rest = &bytes[at + marker.len()..];
+            let end = rest.iter().position(|byte| *byte == b'"')?;
+            Some(String::from_utf8_lossy(&rest[..end]).into_owned())
+        })
+        .collect();
+    assert!(
+        !manifests.is_empty(),
+        "no decompilation manifest in the packs"
+    );
+    assert!(
+        manifests.iter().all(|version| version == PACKAGE),
+        "{manifests:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn any_worker_count_matches_the_sequential_slice_loop() -> Result<()> {
     let (reference, rows, packs) = baseline(LEAVES)?;

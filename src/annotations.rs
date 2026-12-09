@@ -71,7 +71,8 @@ fn annotation_euid() -> u32 {
 
 #[cfg(target_os = "macos")]
 fn private_annotation_directory(path: &Path) -> Result<File> {
-    let file = macos_path_trust::admit_open_path(path, ObjectKind::ContainerForConfidentialFile)?;
+    let file = macos_path_trust::admit_open_path(path, ObjectKind::ContainerForConfidentialFile)
+        .with_context(|| macos_path_trust::refusal("annotation directory", path))?;
     let metadata = file.metadata()?;
     ensure!(
         metadata.uid() == annotation_euid() && metadata.mode() & 0o077 == 0,
@@ -83,7 +84,8 @@ fn private_annotation_directory(path: &Path) -> Result<File> {
 
 #[cfg(target_os = "macos")]
 fn private_annotation_file(file: &File) -> Result<()> {
-    macos_path_trust::admit_fd(file.as_raw_fd(), ObjectKind::ConfidentialFile)?;
+    macos_path_trust::admit_fd(file.as_raw_fd(), ObjectKind::ConfidentialFile)
+        .context("annotation file failed the macOS path trust check")?;
     let metadata = file.metadata()?;
     ensure!(
         metadata.uid() == annotation_euid() && metadata.mode() & 0o077 == 0,
@@ -94,7 +96,8 @@ fn private_annotation_file(file: &File) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn verify_annotation_directory(path: &Path, held: &File) -> Result<()> {
-    macos_path_trust::admit_fd(held.as_raw_fd(), ObjectKind::ContainerForConfidentialFile)?;
+    macos_path_trust::admit_fd(held.as_raw_fd(), ObjectKind::ContainerForConfidentialFile)
+        .with_context(|| macos_path_trust::refusal("annotation directory", path))?;
     let named = fs::symlink_metadata(path)?;
     let opened = held.metadata()?;
     ensure!(
@@ -988,7 +991,8 @@ fn set_directory(root: &Path, binary_id: &str, create: bool) -> Result<Option<Pa
             &requested,
             ObjectKind::ContainerForConfidentialFile,
             false,
-        )?;
+        )
+        .with_context(|| macos_path_trust::refusal("annotation set directory", &requested))?;
         let directory = store::store_directory(root, &names, false)?;
         #[cfg(windows)]
         {
@@ -1004,7 +1008,8 @@ fn set_directory(root: &Path, binary_id: &str, create: bool) -> Result<Option<Pa
         &requested,
         ObjectKind::ContainerForConfidentialFile,
         true,
-    )?;
+    )
+    .with_context(|| macos_path_trust::refusal("annotation set directory", &requested))?;
     // Annotations belong to a binary of this store.
     let object = store::object_directory(root, &binary_id, false)
         .ok()
@@ -1041,7 +1046,8 @@ fn admitted_set_directory(directory: PathBuf) -> Result<PathBuf> {
         &resolved,
         ObjectKind::ContainerForConfidentialFile,
         false,
-    )?;
+    )
+    .with_context(|| macos_path_trust::refusal("annotation set directory", &resolved))?;
     let _held = private_annotation_directory(&resolved)?;
     Ok(resolved)
 }
@@ -1281,7 +1287,10 @@ fn publish(directory: &Path, target: &Path, bytes: &[u8]) -> Result<bool> {
         match fs::hard_link(&staged, target) {
             Ok(()) => {
                 let published =
-                    macos_path_trust::admit_open_path(target, ObjectKind::ConfidentialFile)?;
+                    macos_path_trust::admit_open_path(target, ObjectKind::ConfidentialFile)
+                        .with_context(|| {
+                            macos_path_trust::refusal("published annotation file", target)
+                        })?;
                 private_annotation_file(&published)?;
                 let metadata = published.metadata()?;
                 ensure!(
@@ -1295,7 +1304,10 @@ fn publish(directory: &Path, target: &Path, bytes: &[u8]) -> Result<bool> {
             }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 let existing =
-                    macos_path_trust::admit_open_path(target, ObjectKind::ConfidentialFile)?;
+                    macos_path_trust::admit_open_path(target, ObjectKind::ConfidentialFile)
+                        .with_context(|| {
+                            macos_path_trust::refusal("existing annotation file", target)
+                        })?;
                 private_annotation_file(&existing)?;
                 Ok(false)
             }

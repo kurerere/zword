@@ -45,7 +45,7 @@ def confirm_upgrade(args, work):
     samples = work / "samples"
     store = work / "store"
     samples.mkdir()
-    store.mkdir()
+    archive_check.private_store_root(store)
     fixture = Path(__file__).resolve().parents[1] / archive_check.FIXTURE
     sample = samples / "sample.dylib"
     shutil.copyfile(fixture, sample)

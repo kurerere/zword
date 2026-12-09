@@ -461,6 +461,187 @@ fn drop_jumps_to_next(
     }
 }
 
+/// Rounds of `hoist_tails` over one list.
+const MAX_HOIST_ROUNDS: u32 = 64;
+/// Printed lines a tail must hold to move out of an `if` whose other way
+/// is the rest of the sequence: a shorter one (a lone `return;`) reads as
+/// well as a guard clause.
+const MIN_HOISTED_REST_COST: u32 = 2;
+
+/// Copies of one tail that end both ways out of an `if`, printed once
+/// after it (the use-types layer, `PassSet::USE_TYPES`):
+///
+/// * `if (c) { X; T } else { Z; T }` is `if (c) { X } else { Z } T`;
+/// * `if (c) { X; T } Y; T` where `T` never falls through is `if (c) { X }
+///   else { Y } T`: the rest runs exactly when `c` is false, as the arm
+///   never falls out of its `if`.
+///
+/// The two copies are the same code (`same_code`: the same blocks with the
+/// same values and variables), so either runs the same statements from
+/// the same state, and each path runs what it ran before, in the same
+/// order. No jump is added. The copy that goes holds no label a jump
+/// names, and the statements moved into the `else` arm hold none either.
+/// Lists are rewritten innermost first. Returns the copies removed.
+pub(crate) fn hoist_tails(nodes: &mut Vec<Node>, label_used: &[bool]) -> u32 {
+    let mut hoisted = 0;
+    hoist_list(nodes, label_used, 0, &mut hoisted);
+    hoisted
+}
+
+fn hoist_list(list: &mut Vec<Node>, label_used: &[bool], depth: usize, hoisted: &mut u32) {
+    if depth > MAX_FOLD_DEPTH {
+        return;
+    }
+    for node in list.iter_mut() {
+        for_each_list(node, |_, inner| {
+            hoist_list(inner, label_used, depth + 1, hoisted)
+        });
+    }
+    for _ in 0..MAX_HOIST_ROUNDS {
+        let mut changed = false;
+        let mut at = list.len();
+        while at > 0 {
+            at -= 1;
+            if hoist_at(list, at, label_used) {
+                *hoisted += 1;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// Whether a node prints nothing and changes no state the text shows: a
+/// label (a place) or a memory join (a name for the memory there).
+fn quiet(node: &Node) -> bool {
+    matches!(node, Node::Label(_) | Node::Stmt(Stmt::MemJoin { .. }))
+}
+
+/// Where the longest common tail of two lists starts in each: the same
+/// nodes, one by one, from the end, with quiet nodes left out of the
+/// comparison. Each start takes the quiet nodes just before it, so that a
+/// copy's labels go with it. `None` when no printed node is common.
+fn common_tail(a: &[Node], b: &[Node]) -> Option<(usize, usize)> {
+    let (mut i, mut j) = (a.len(), b.len());
+    let mut start = None;
+    loop {
+        let mut x = i;
+        while x > 0 && quiet(&a[x - 1]) {
+            x -= 1;
+        }
+        let mut y = j;
+        while y > 0 && quiet(&b[y - 1]) {
+            y -= 1;
+        }
+        if x == 0 || y == 0 || !same_code(&a[x - 1..x], &b[y - 1..y]) {
+            break;
+        }
+        i = x - 1;
+        j = y - 1;
+        start = Some((i, j));
+    }
+    let (mut i, mut j) = start?;
+    while i > 0 && quiet(&a[i - 1]) {
+        i -= 1;
+    }
+    while j > 0 && quiet(&b[j - 1]) {
+        j -= 1;
+    }
+    Some((i, j))
+}
+
+/// `hoist_tails` at the `if` that stands at `at`, when it is one.
+fn hoist_at(list: &mut Vec<Node>, at: usize, label_used: &[bool]) -> bool {
+    let Node::If { then_, else_, .. } = &list[at] else {
+        return false;
+    };
+    if shown(else_) {
+        // Both arms end with the tail.
+        let Some((i, j)) = common_tail(then_, else_) else {
+            return false;
+        };
+        if cost(&then_[i..]) == 0
+            || names_labels(&then_[i..], label_used)
+            || (!shown(&then_[..i]) && !shown(&else_[..j]))
+        {
+            return false;
+        }
+        let Node::If {
+            block,
+            cond,
+            mut then_,
+            mut else_,
+        } = list.remove(at)
+        else {
+            unreachable!("an `if` stands here");
+        };
+        then_.truncate(i);
+        let tail: Vec<Node> = else_.drain(j..).collect();
+        list.insert(at, oriented(block, cond, then_, else_));
+        list.splice(at + 1..at + 1, tail);
+        return true;
+    }
+    // The arm ends with the tail, and so does the rest of the sequence.
+    let rest = &list[at + 1..];
+    let Some((i, j)) = common_tail(then_, rest) else {
+        return false;
+    };
+    let tail = &rest[j..];
+    // An edge copy before an exit prints on the exit's line.
+    let copies = tail
+        .iter()
+        .filter(|node| matches!(node, Node::Stmt(Stmt::Copy { .. })))
+        .count() as u32;
+    if cost(tail).saturating_sub(copies) < MIN_HOISTED_REST_COST
+        || !never_falls_through(tail)
+        || names_labels(&then_[i..], label_used)
+        || names_labels(&rest[..j], label_used)
+        || (!shown(&then_[..i]) && !shown(&rest[..j]))
+    {
+        return false;
+    }
+    let moved: Vec<Node> = list.drain(at + 1..at + 1 + j).collect();
+    let Node::If {
+        block,
+        cond,
+        mut then_,
+        mut else_,
+    } = list.remove(at)
+    else {
+        unreachable!("an `if` stands here");
+    };
+    then_.truncate(i);
+    else_.extend(moved);
+    list.insert(at, oriented(block, cond, then_, else_));
+    true
+}
+
+/// `if (c) { then_ } else { else_ }`, as `if (!c) { else_ }` when the
+/// `then` arm prints nothing.
+fn oriented(block: BlockId, cond: super::emit::Cond, then_: Vec<Node>, else_: Vec<Node>) -> Node {
+    if !shown(&then_) && shown(&else_) {
+        let mut arm = then_;
+        arm.extend(else_);
+        return Node::If {
+            block,
+            cond: super::emit::Cond {
+                value: cond.value,
+                negate: !cond.negate,
+            },
+            then_: arm,
+            else_: Vec::new(),
+        };
+    }
+    Node::If {
+        block,
+        cond,
+        then_,
+        else_,
+    }
+}
+
 /// Whether a list prints a statement, a test or a jump.
 fn shown(nodes: &[Node]) -> bool {
     nodes.iter().any(|node| {
@@ -1251,3 +1432,7 @@ fn cost(nodes: &[Node]) -> u32 {
 #[cfg(test)]
 #[path = "structure_merge_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "structure_chain_tests.rs"]
+mod chain_tests;

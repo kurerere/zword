@@ -146,6 +146,16 @@ fn annotations_are_saved_shown_listed_exported_and_imported() {
         found["annotated_matches"]["rows"][0]["address"], "0x400110",
         "{found}"
     );
+    // The index names nothing, and the brief answer says where the hit is
+    // instead of reading as "nothing found".
+    assert_eq!(found["total"], 0, "{found}");
+    assert!(
+        found["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("annotated_matches")),
+        "{found}"
+    );
+    assert_eq!(found["annotated_matches"]["total"], 1, "{found}");
     let by_name = zword(&store, &["decompile", &id, "do_work"]);
     assert_eq!(by_name["address"], "0x400110", "{by_name}");
     assert_eq!(by_name["annotation_match"]["name"], "do_work", "{by_name}");

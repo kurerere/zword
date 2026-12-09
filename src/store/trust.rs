@@ -246,12 +246,51 @@ pub(crate) fn admit_local_cached_directory(root: &Path, directory: &Path) -> Res
 
 #[cfg(windows)]
 pub(crate) fn admit_local_cached_file(root: &Path, path: &Path, opened: &File) -> Result<()> {
-    use std::path::Component;
-
     if origin(root) != Origin::Local {
         return Ok(());
     }
     let admitted = || -> Result<()> {
+        let parent = path.parent().context("cached file has no parent")?;
+        local_cached_directory_is_private(root, parent)?;
+        local_cached_file_is_private(root, path, opened)
+    };
+    admitted().map_err(|_| UnsafeLocalCache.into())
+}
+
+/// [`admit_local_cached_directory`] for a caller about to list `directory`
+/// and admit files in it with [`admit_local_cached_listed_file`]. Returns
+/// whether the store is [`Origin::Local`], which is when the directory was
+/// checked and its files need their checks.
+#[cfg(windows)]
+pub(crate) fn admit_local_cached_listing(root: &Path, directory: &Path) -> Result<bool> {
+    if origin(root) != Origin::Local {
+        return Ok(false);
+    }
+    local_cached_directory_is_private(root, directory)
+        .map_err(|_| anyhow::Error::from(UnsafeLocalCache))?;
+    Ok(true)
+}
+
+/// [`admit_local_cached_file`] for a file directly in a directory for which
+/// [`admit_local_cached_listing`] just returned true, opened under a name
+/// of the listing made after that call. The origin of the store and the
+/// check of the directory and its ancestors are that one call's for the
+/// whole listing instead of one more of each per file; every check of the
+/// file itself is made.
+#[cfg(windows)]
+pub(crate) fn admit_local_cached_listed_file(
+    root: &Path,
+    path: &Path,
+    opened: &File,
+) -> Result<()> {
+    local_cached_file_is_private(root, path, opened).map_err(|_| UnsafeLocalCache.into())
+}
+
+#[cfg(windows)]
+fn local_cached_file_is_private(root: &Path, path: &Path, opened: &File) -> Result<()> {
+    use std::path::Component;
+
+    {
         let relative = path.strip_prefix(root)?;
         ensure!(
             relative.components().count() > 0
@@ -260,8 +299,6 @@ pub(crate) fn admit_local_cached_file(root: &Path, path: &Path, opened: &File) -
                     .all(|component| matches!(component, Component::Normal(_))),
             "cached file path is not a plain store descendant"
         );
-        let parent = path.parent().context("cached file has no parent")?;
-        local_cached_directory_is_private(root, parent)?;
         let metadata = fs::symlink_metadata(path)?;
         ensure!(
             metadata.is_file() && !crate::store::is_redirect(&metadata),
@@ -278,8 +315,7 @@ pub(crate) fn admit_local_cached_file(root: &Path, path: &Path, opened: &File) -
             "cached file changed while it was admitted"
         );
         Ok(())
-    };
-    admitted().map_err(|_| UnsafeLocalCache.into())
+    }
 }
 
 #[cfg(not(windows))]
@@ -583,8 +619,7 @@ fn load_installation_at(directory: PathBuf) -> Result<Installation, String> {
     #[cfg(windows)]
     windows_preflight_confidential_directory(&directory)
         .map_err(|error| format!("admitting {}: {error}", directory.display()))?;
-    crate::store::private_directory_builder(true)
-        .create(&directory)
+    crate::store::create_private_directory_all(&directory)
         .map_err(|error| format!("creating {}: {error}", directory.display()))?;
     let metadata = fs::symlink_metadata(&directory)
         .map_err(|error| format!("opening {}: {error}", directory.display()))?;
@@ -650,7 +685,14 @@ fn load_installation_at(directory: PathBuf) -> Result<Installation, String> {
                     crate::macos_path_trust::admit_fd(
                         file.as_raw_fd(),
                         crate::macos_path_trust::ObjectKind::ConfidentialFile,
-                    )?;
+                    )
+                    .map_err(|error| {
+                        crate::macos_path_trust::named(
+                            error,
+                            "new installation key file",
+                            &temporary,
+                        )
+                    })?;
                 }
                 file.write_all(&key)?;
                 file.sync_all()
@@ -912,7 +954,7 @@ fn store_entry(root: &Path) -> Option<(PathBuf, String, PathBuf)> {
 /// link in it). Recording the origin first means a process stopped right
 /// after the rename leaves a generation the next one can recognise as its
 /// own; an entry whose rename never happened names nothing.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(zword_linux), allow(dead_code))]
 pub(crate) fn register_store_before_rename(
     staged: &Path,
     final_path: &Path,
@@ -1204,9 +1246,11 @@ fn admitted_macos_store_root(root: &Path, check_ancestry: bool) -> io::Result<Fi
     use crate::macos_path_trust::{self, ObjectKind};
 
     if check_ancestry {
-        macos_path_trust::admit_original_path(root, ObjectKind::ConfidentialDirectory, false)?;
+        macos_path_trust::admit_original_path(root, ObjectKind::ConfidentialDirectory, false)
+            .map_err(|error| macos_path_trust::named(error, "store root", root))?;
     }
-    let file = macos_path_trust::admit_open_path(root, ObjectKind::ConfidentialDirectory)?;
+    let file = macos_path_trust::admit_open_path(root, ObjectKind::ConfidentialDirectory)
+        .map_err(|error| macos_path_trust::named(error, "store root", root))?;
     let metadata = file.metadata()?;
     if !metadata.is_dir() || !owned_private(&metadata, true) {
         return Err(io::Error::new(
@@ -1262,7 +1306,8 @@ pub(crate) fn prepare_store_root(root: &Path) -> io::Result<()> {
             root,
             crate::macos_path_trust::ObjectKind::ConfidentialDirectory,
             true,
-        )?;
+        )
+        .map_err(|error| crate::macos_path_trust::named(error, "store root", root))?;
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1295,7 +1340,7 @@ pub(crate) fn prepare_store_root(root: &Path) -> io::Result<()> {
     {
         crate::store::private_directory_builder(true).create(parent)?;
     }
-    let created = match crate::store::private_directory_builder(false).create(root) {
+    let created = match crate::store::create_private_directory(root) {
         Ok(()) => true,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
         // An empty path names the current directory.
@@ -1306,6 +1351,9 @@ pub(crate) fn prepare_store_root(root: &Path) -> io::Result<()> {
     };
     #[cfg(windows)]
     windows_prepare_confidential_directory(root)?;
+    #[cfg(windows)]
+    bind_windows_store_root(root, created, true)
+        .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, format!("{error:#}")))?;
     #[cfg(target_os = "macos")]
     let admitted_root = admitted_macos_store_root(root, true)?;
     if crate::capsule::owns_draft_store(root) {
@@ -1369,6 +1417,210 @@ pub(crate) fn prepare_store_root(root: &Path) -> io::Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+const STORE_ROOTS: &str = "store-roots";
+#[cfg(windows)]
+const STORE_ROOT_NAME_DOMAIN: &str = "zword.trust.store-root.v1";
+#[cfg(windows)]
+const STORE_ROOT_STATE_DOMAIN: &str = "zword.trust.store-root-identity.v1";
+
+/// Whether this process keeps the store roots it binds open.
+static HOLD_ROOTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keep every store root this process binds open, without sharing
+/// deletion, until the process ends (Windows; see
+/// `bind_windows_store_root`). `zword` and `zword-mcp` call this at
+/// start-up. A program that embeds the library decides for itself: while a
+/// root is held, the program cannot remove or rename that folder either.
+pub fn hold_store_roots() {
+    HOLD_ROOTS.store(true, Ordering::Relaxed);
+}
+
+/// Store roots this process bound, held open without sharing deletion.
+#[cfg(windows)]
+static HELD_ROOTS: Mutex<
+    Option<HashMap<PathBuf, crate::windows_path_trust::windows_profile::HeldFolder>>,
+> = Mutex::new(None);
+
+/// The registry entry that records which folder is the store at a path:
+/// its file and its name. Named by the path alone, so the entry is found
+/// whatever folder is there now.
+#[cfg(windows)]
+fn store_root_record(resolved: &Path) -> Option<(PathBuf, String)> {
+    let path = resolved.as_os_str().as_encoded_bytes().to_ascii_lowercase();
+    let name = hex(&mac(STORE_ROOT_NAME_DOMAIN, &[&path])?);
+    Some((registry(STORE_ROOTS)?.join(&name), name))
+}
+
+/// The identity a record vouches for, or `None` when there is no record or
+/// it was not written under this installation's key.
+#[cfg(windows)]
+fn recorded_store_root(record: &Path, name: &str) -> Option<Vec<u8>> {
+    let text = read_entry(record)?;
+    let mut lines = text.lines();
+    let (identity, owner, tag) = (lines.next()?, lines.next()?, lines.next()?);
+    let vouched = mac_matches(
+        STORE_ROOT_STATE_DOMAIN,
+        &[name.as_bytes(), identity.as_bytes(), owner.as_bytes()],
+        &unhex(tag)?,
+    );
+    if vouched { unhex(identity) } else { None }
+}
+
+/// Remove records of store roots whose folder is gone, once there are many.
+#[cfg(windows)]
+fn prune_store_root_records(directory: &Path) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    let entries: Vec<_> = entries.flatten().collect();
+    if entries.len() <= MAX_STORE_ENTRIES {
+        return;
+    }
+    for entry in entries {
+        let path = entry.path();
+        let present = read_entry(&path)
+            .and_then(|text| text.lines().nth(3).map(PathBuf::from))
+            .is_some_and(|root| fs::symlink_metadata(root).is_ok());
+        if !present {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Windows, default path trust: defend a store whose parents other
+/// accounts can change against a swap of the whole folder.
+///
+/// Such an account cannot write inside the store, whose own owner and
+/// access list are checked, but it may be able to rename the store or a
+/// parent away and put another folder under the same name. So, for a store
+/// with such a parent:
+///
+/// * the folder's identity (volume serial number and file ID) is recorded
+///   in the per-user state directory when Zword creates the store or first
+///   writes to it (`record`), under the installation key;
+/// * on every later call in any process, the folder at that path must be
+///   the recorded one, and its owner and access list must still pass;
+///   otherwise the call is refused;
+/// * in a process that called [`hold_store_roots`] (`zword`, `zword-mcp`
+///   and its workers), the folder is held open without sharing deletion
+///   until the process ends, so it and its parents cannot be renamed or
+///   deleted meanwhile.
+///
+/// A store with no such parent is left as it was: nobody else can swap it.
+/// A store Zword just made (`created`) replaces an older record of the
+/// same path. Without an installation key nothing is recorded and a note
+/// says so. In strict mode this does nothing: such parents are refused.
+#[cfg(windows)]
+fn bind_windows_store_root(root: &Path, created: bool, record: bool) -> Result<()> {
+    use crate::windows_path_trust::{self as path_trust, principal, windows_profile};
+
+    if path_trust::strict_path_trust() {
+        return Ok(());
+    }
+    let resolved = root.canonicalize()?;
+    let shown = resolved.display().to_string();
+    let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_owned();
+    let bound = HELD_ROOTS
+        .lock()
+        .ok()
+        .and_then(|held| Some(held.as_ref()?.get(&resolved)?.identity()));
+    let record_file = store_root_record(&resolved);
+    let substituted = || {
+        anyhow::Error::msg(principal::substituted_store(
+            &shown,
+            &record_file
+                .as_ref()
+                .map(|(path, _)| path.display().to_string())
+                .unwrap_or_default(),
+        ))
+    };
+    if let Some(bound) = bound {
+        // The handle forbids a rename, so this holds unless it was lost.
+        ensure!(
+            windows_profile::folder_identity(&resolved)? == bound,
+            substituted()
+        );
+        return Ok(());
+    }
+    if windows_profile::exposed_parent(&resolved)?.is_none() {
+        return Ok(());
+    }
+    let identity = windows_profile::folder_identity(&resolved)?;
+    let recorded = record_file
+        .as_ref()
+        .and_then(|(path, name)| recorded_store_root(path, name));
+    let write = match recorded {
+        Some(known) if known == identity => false,
+        Some(_) if !created => return Err(substituted()),
+        // Nothing recorded and nothing to be written: a store this
+        // installation did not make, read as such and not held.
+        _ if !record => return Ok(()),
+        _ => true,
+    };
+    let hold = HOLD_ROOTS.load(Ordering::Relaxed);
+    let held = if hold {
+        windows_profile::HeldFolder::open(&resolved)?
+    } else {
+        windows_profile::HeldFolder::inspect(&resolved)?
+    };
+    ensure!(
+        held.identity() == identity,
+        "the store folder {shown} was replaced while it was admitted"
+    );
+    held.verify_private()?;
+    match &record_file {
+        Some((path, name)) if write => {
+            let identity = hex(&identity);
+            let owner = held.owner()?;
+            let tag = mac(
+                STORE_ROOT_STATE_DOMAIN,
+                &[name.as_bytes(), identity.as_bytes(), owner.as_bytes()],
+            )
+            .context("no installation key")?;
+            let directory = path.parent().context("registry entry has no directory")?;
+            let content = format!("{identity}\n{owner}\n{}\n{shown}\n", hex(&tag));
+            publish_entry(directory, name, content.as_bytes())
+                .with_context(|| format!("recording the identity of {shown}"))?;
+            if name.as_bytes()[0] == b'0' {
+                prune_store_root_records(directory);
+            }
+        }
+        Some(_) => {}
+        None => {
+            static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !NOTED.swap(true, Ordering::Relaxed) {
+                path_trust::push_note(principal::unrecorded_store(
+                    &shown,
+                    &key_unavailable().unwrap_or_else(|| "no installation key".to_owned()),
+                ));
+            }
+        }
+    }
+    if hold && let Ok(mut roots) = HELD_ROOTS.lock() {
+        let roots = roots.get_or_insert_with(HashMap::new);
+        if roots.len() < MAX_REMEMBERED_ROOTS {
+            roots.insert(resolved, held);
+        }
+    }
+    Ok(())
+}
+
+/// Check, before a command or a server uses the store at `root`, that the
+/// folder there is the one this installation recorded for that path, and
+/// hold it open for the rest of the process when [`hold_store_roots`] was
+/// called (Windows, default path trust, a store whose parents other
+/// accounts can change; see `bind_windows_store_root`). A path with no folder passes: the store is
+/// bound when it is created. Does nothing on other platforms.
+pub fn admit_store_location(root: &Path) -> Result<()> {
+    #[cfg(windows)]
+    if fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir()) {
+        bind_windows_store_root(root, false, false)?;
+    }
+    let _ = root;
     Ok(())
 }
 
@@ -1889,5 +2141,123 @@ pub(crate) mod tests {
         add_macos_acl(&directory, "allow add_file,delete_child");
         assert!(prepare_store_root(&first).is_err());
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// What the end of a process does to a bound root: the handle is
+    /// closed and nothing is remembered.
+    #[cfg(windows)]
+    fn forget_bound_root(root: &Path) {
+        if let Ok(resolved) = root.canonicalize()
+            && let Ok(mut held) = HELD_ROOTS.lock()
+            && let Some(held) = held.as_mut()
+        {
+            held.remove(&resolved);
+        }
+        if let Ok(mut prepared) = PREPARED.lock()
+            && let Some(prepared) = prepared.as_mut()
+        {
+            prepared.remove(root);
+        }
+    }
+
+    /// A folder below which Authenticated Users hold modify rights, as
+    /// below the root of a second drive of a stock Windows installation.
+    #[cfg(windows)]
+    fn stock_drive(name: &str) -> PathBuf {
+        let parent = scratch(name);
+        fs::create_dir(&parent).unwrap();
+        let grant = std::process::Command::new("icacls")
+            .arg(&parent)
+            .arg("/grant")
+            .arg("*S-1-5-11:(OI)(CI)(M)")
+            .output()
+            .unwrap();
+        assert!(
+            grant.status.success(),
+            "icacls failed: {}",
+            String::from_utf8_lossy(&grant.stderr)
+        );
+        parent
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn swapped_windows_store_root_below_a_shared_parent_is_refused() {
+        use crate::windows_path_trust::{principal, windows_profile, with_strict_path_trust};
+
+        let parent = stock_drive("swap");
+        let root = parent.join(".zword");
+        with_strict_path_trust(false, || {
+            prepare_store_root(&root).unwrap();
+            // Owner-only although the parent hands modify rights down.
+            windows_profile::verify_confidential_directory(&root).unwrap();
+            // (The executables also hold the folder open; that is shown
+            // through them, in tests/windows_store_trust.rs.)
+            admit_store_location(&root).unwrap();
+            prepare_store_root(&root).unwrap();
+            // A later process finds the folder it recorded.
+            forget_bound_root(&root);
+            admit_store_location(&root).unwrap();
+            forget_bound_root(&root);
+            // Another private folder of the same user under the name.
+            fs::rename(&root, parent.join("away")).unwrap();
+            windows_profile::create_private_directory(&root).unwrap();
+            let refused = format!("{:#}", admit_store_location(&root).unwrap_err());
+            assert!(refused.starts_with(principal::REFUSAL_MARKER), "{refused}");
+            assert!(
+                refused.contains("not the folder Zword recorded"),
+                "{refused}"
+            );
+            let refused = prepare_store_root(&root).unwrap_err().to_string();
+            assert!(
+                refused.contains("not the folder Zword recorded"),
+                "{refused}"
+            );
+            // A refusal holds nothing and records nothing.
+            fs::remove_dir(&root).unwrap();
+            fs::rename(parent.join("away"), &root).unwrap();
+            admit_store_location(&root).unwrap();
+            forget_bound_root(&root);
+            // A store Zword makes again under the name is the new record.
+            fs::remove_dir_all(&root).unwrap();
+            prepare_store_root(&root).unwrap();
+            forget_bound_root(&root);
+            admit_store_location(&root).unwrap();
+            forget_bound_root(&root);
+        });
+        // Strict mode refuses the location itself, as before.
+        let other = parent.join("other");
+        let refused = with_strict_path_trust(true, || prepare_store_root(&other))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains(principal::REFUSAL_MARKER), "{refused}");
+        assert!(!other.exists());
+        fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_store_root_below_private_parents_is_neither_held_nor_recorded() {
+        use crate::windows_path_trust::{windows_profile, with_strict_path_trust};
+
+        let parent = scratch("private-parent");
+        windows_profile::create_private_directory(&parent).unwrap();
+        let root = parent.join(".zword");
+        let resolved = parent.canonicalize().unwrap().join(".zword");
+        if windows_profile::exposed_parent(&resolved)
+            .unwrap()
+            .is_some()
+        {
+            // This computer's own profile lets others in: nothing to show.
+            fs::remove_dir_all(&parent).unwrap();
+            return;
+        }
+        with_strict_path_trust(false, || {
+            prepare_store_root(&root).unwrap();
+            let (record, name) = store_root_record(&resolved).unwrap();
+            assert!(recorded_store_root(&record, &name).is_none());
+            fs::rename(&root, parent.join("moved")).unwrap();
+        });
+        fs::remove_dir_all(&parent).unwrap();
     }
 }

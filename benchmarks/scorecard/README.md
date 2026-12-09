@@ -10,7 +10,7 @@ The scorecard covers: readability against a frozen Ghidra 12.2 reference, correc
 
 ```sh
 python benchmarks/scorecard/run.py --zword <linux zword-mcp> --out <dir> \
-    [--baseline benchmarks/scorecard/baseline-09a95784-m4.json] \
+    [--baseline benchmarks/scorecard/baseline-238ab611-m4.json] \
     [--src <zword checkout> --pin-tests run | --pin-tests skip | --pin-tests <cargo test log>] [--replay]
 ```
 
@@ -114,6 +114,8 @@ This catches token and round-trip regressions, such as instruction text growing 
 
 `baseline-09a95784.json` holds the numbers of `09a95784` under metrics version 1: no texts and no binary bytes. `baseline-09a95784-m2.json` holds the same build's numbers under version 2, measured with the replay translator that reads a pointer parameter's register (so its replay counts are those of the current harness: 49 and 50 passed for tar, 57 and 56 for notepad); the pin result is that of the version 1 run, the same build. `baseline-09a95784-m3.json` is the same build measured under version 3 (zword-mcp SHA-256 `72fb070c0fce975e`, replay 49 and 50 for tar, 57 and 56 for notepad, the pin result of the version 1 run). `baseline-09a95784-m4.json` is the same binary measured under version 4: every readability total, sweep count and task result equals version 3's; its replay counts are those of the current harness with the type shim (67 and 74 passed for tar, 86 and 84 for notepad). Regenerate the baseline only on purpose, and keep the old file for the record.
 
+`baseline-238ab611-m4.json` is the current baseline: `238ab611` (zword-mcp SHA-256 `d4dcff50b26e49c6`) under version 4, with replay 81 and 82 passed for tar and 88 and 87 for notepad, and both pin tests from that commit's full test run. It replaces `baseline-09a95784-m4.json` because the whole-binary complete counts of GNU tar and Python 3.12 fell on purpose: the earlier counts (1009 and 11478) included functions whose floating-point values the text did not disclose. From semantic row 83 those functions are partial, so tar has 1002 complete and 36 partial, and Python 3.12 has 11106 and 1141; notepad (505 and 17), ntdll (5929 and 422) and BootabilityBrain (13452 and 453) are unchanged. The max_nesting total is 169 (160 in the old baseline): a tail shared by both ways out of an `if` is printed once, inside an `else` arm.
+
 ## Files
 
-`run.py` (driver), `metrics.py` (text metrics and composite), `imagemap.py` (mapped ranges, symbols, strings), `mcpclient.py` (stdio MCP client), `common.py` (pins, oracles), `pin_tests.sh`, `freeze_ghidra.py` + `ZwScore.java` (one-time reference), `extract_routes.py` (one-time routes), `function-set.json`, `agent-routes.json`, `baseline-09a95784.json`, `baseline-09a95784-m2.json`, `baseline-09a95784-m3.json`, `baseline-09a95784-m4.json`, `test_scorecard.py` (`python -m unittest benchmarks/scorecard/test_scorecard.py`).
+`run.py` (driver), `metrics.py` (text metrics and composite), `imagemap.py` (mapped ranges, symbols, strings), `mcpclient.py` (stdio MCP client), `common.py` (pins, oracles), `pin_tests.sh`, `freeze_ghidra.py` + `ZwScore.java` (one-time reference), `extract_routes.py` (one-time routes), `function-set.json`, `agent-routes.json`, `baseline-09a95784.json`, `baseline-09a95784-m2.json`, `baseline-09a95784-m3.json`, `baseline-09a95784-m4.json`, `baseline-238ab611-m4.json`, `test_scorecard.py` (`python -m unittest benchmarks/scorecard/test_scorecard.py`).

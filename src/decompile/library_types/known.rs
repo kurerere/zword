@@ -1330,6 +1330,57 @@ pub fn layout_for_target(tag: &str, target: AbiLayouts) -> Option<&'static Layou
     table.iter().copied().find(|layout| layout.tag == tag)
 }
 
+/// The documented size, in bytes, of a Windows structure whose fields
+/// these tables do not hold, by its tag, for PE32+ images (LLP64, 8-byte
+/// pointers). Used only to bound a frame object whose address a prototype
+/// passes as a pointer to the structure (the use-types layer,
+/// `inferred_types/frame.rs`): a callee may touch that many bytes.
+///
+/// Each size follows from the member list Microsoft Learn documents for
+/// the structure (the header named beside it) and natural alignment:
+/// `LONG`, `DWORD`, `UINT`, `BOOL` and `int` are 4 bytes, `WORD` and
+/// `WCHAR` 2, handles and pointers 8.
+pub fn documented_size(tag: &str, target: AbiLayouts) -> Option<u32> {
+    if target != AbiLayouts::Windows64 {
+        return None;
+    }
+    Some(match tag {
+        // windef.h: RECT is four LONG; POINT and SIZE are two.
+        "tagRECT" | "_RECTL" => 16,
+        "tagPOINT" | "_POINTL" | "tagSIZE" => 8,
+        // minwinbase.h: FILETIME is two DWORD; SYSTEMTIME is eight WORD.
+        "_FILETIME" => 8,
+        "_SYSTEMTIME" => 16,
+        // guiddef.h: GUID is a DWORD, two WORD and eight bytes.
+        "_GUID" => 16,
+        // winnt.h: EXCEPTION_RECORD is two DWORD, two pointers, a DWORD,
+        // four bytes of alignment and EXCEPTION_MAXIMUM_PARAMETERS (15)
+        // ULONG_PTR.
+        "_EXCEPTION_RECORD" => 152,
+        // winuser.h: MSG is a handle, a UINT, WPARAM, LPARAM, a DWORD and
+        // a POINT, padded to a multiple of 8.
+        "tagMSG" => 48,
+        // winuser.h: PAINTSTRUCT is a handle, a BOOL, a RECT, two BOOL and
+        // 32 bytes, padded to a multiple of 8.
+        "tagPAINTSTRUCT" => 72,
+        // winuser.h: WINDOWPLACEMENT is three UINT, two POINT and a RECT.
+        "tagWINDOWPLACEMENT" => 44,
+        // wingdi.h: LOGFONTW is five LONG, eight bytes and LF_FACESIZE
+        // (32) WCHAR.
+        "tagLOGFONTW" => 92,
+        // wingdi.h: TEXTMETRICW is eleven LONG, four WCHAR and five
+        // bytes, padded to a multiple of 4.
+        "tagTEXTMETRICW" => 60,
+        // minwinbase.h: OVERLAPPED is two ULONG_PTR, a union of two DWORD
+        // or a pointer, and a handle.
+        "_OVERLAPPED" => 32,
+        // minwinbase.h: SECURITY_ATTRIBUTES is a DWORD, a pointer and a
+        // BOOL, each in 8 bytes.
+        "_SECURITY_ATTRIBUTES" => 24,
+        _ => return None,
+    })
+}
+
 // --- OpenSSL BIO ------------------------------------------------------------
 
 const BIO_P: K = K::P("BIO *", To::Opaque("bio_st"));

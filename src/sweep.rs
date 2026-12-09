@@ -55,15 +55,16 @@ use crate::store::{
 use crate::sweep_results;
 
 pub use crate::sweep_results::{
-    DEADLINE_DIAGNOSTIC_PREFIX, IntegrityEntry, IntegrityPage as SweepIntegrityPage,
-    MAX_TRANSIENT_ATTEMPTS, PANIC_DIAGNOSTIC_PREFIX, RETRIES_EXHAUSTED_DIAGNOSTIC_PREFIX,
-    ResultIntegrity,
+    ABORTED_DIAGNOSTIC_PREFIX, DEADLINE_DIAGNOSTIC_PREFIX, IntegrityEntry,
+    IntegrityPage as SweepIntegrityPage, MAX_TRANSIENT_ATTEMPTS, PANIC_DIAGNOSTIC_PREFIX,
+    RETRIES_EXHAUSTED_DIAGNOSTIC_PREFIX, ResultIntegrity,
 };
 
 #[cfg(test)]
 mod action_pad_tests;
 mod complete;
 mod export;
+mod in_flight;
 mod inventory;
 
 use inventory::InventoryIndex;
@@ -85,156 +86,151 @@ const MAX_ERROR_CHARS: usize = 512;
 const MAX_CANDIDATES: usize = crate::discovery::MAX_DISCOVERY_CANDIDATES;
 /// Candidates a plan of a profile before v46 holds inside its manifest.
 const MAX_INLINE_CANDIDATES: usize = 20_000;
-const LEGACY_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v1");
-const LEGACY_V2_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v2");
-const LEGACY_V3_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v3");
-const LEGACY_V4_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v4");
-const LEGACY_V5_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v5");
-const LEGACY_V6_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v6");
-const LEGACY_V7_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v7");
-const LEGACY_V8_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v8");
-const LEGACY_V9_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v9");
-const LEGACY_V10_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v10");
-const LEGACY_V11_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v11");
-const LEGACY_V12_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v12");
-const LEGACY_V13_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v13");
-const LEGACY_V14_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v14");
-const LEGACY_V15_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v15");
-const LEGACY_V16_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v16");
-const LEGACY_V17_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v17");
-const LEGACY_V18_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v18");
-const LEGACY_V19_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v19");
-const LEGACY_V20_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v20");
-const LEGACY_V21_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v21");
-const LEGACY_V22_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v22");
-const LEGACY_V23_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v23");
-const LEGACY_V24_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v24");
-const LEGACY_V25_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v25");
-const LEGACY_V26_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v26");
-const LEGACY_V27_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v27");
-const LEGACY_V28_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v28");
-const LEGACY_V29_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v29");
-const LEGACY_V30_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v30");
-const LEGACY_V31_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v31");
-const LEGACY_V32_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v32");
-const LEGACY_V33_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v33");
-const LEGACY_V34_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v34");
-const LEGACY_V35_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v35");
-const LEGACY_V36_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v36");
-const LEGACY_V37_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v37");
-const LEGACY_V38_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v38");
-const LEGACY_V39_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v39");
-const LEGACY_V40_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v40");
-const LEGACY_V41_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v41");
-const LEGACY_V42_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v42");
-const LEGACY_V43_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v43");
-const LEGACY_V44_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v44");
-const LEGACY_V45_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v45");
+const LEGACY_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v1");
+const LEGACY_V2_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v2");
+const LEGACY_V3_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v3");
+const LEGACY_V4_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v4");
+const LEGACY_V5_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v5");
+const LEGACY_V6_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v6");
+const LEGACY_V7_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v7");
+const LEGACY_V8_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v8");
+const LEGACY_V9_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v9");
+const LEGACY_V10_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v10");
+const LEGACY_V11_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v11");
+const LEGACY_V12_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v12");
+const LEGACY_V13_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v13");
+const LEGACY_V14_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v14");
+const LEGACY_V15_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v15");
+const LEGACY_V16_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v16");
+const LEGACY_V17_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v17");
+const LEGACY_V18_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v18");
+const LEGACY_V19_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v19");
+const LEGACY_V20_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v20");
+const LEGACY_V21_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v21");
+const LEGACY_V22_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v22");
+const LEGACY_V23_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v23");
+const LEGACY_V24_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v24");
+const LEGACY_V25_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v25");
+const LEGACY_V26_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v26");
+const LEGACY_V27_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v27");
+const LEGACY_V28_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v28");
+const LEGACY_V29_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v29");
+const LEGACY_V30_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v30");
+const LEGACY_V31_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v31");
+const LEGACY_V32_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v32");
+const LEGACY_V33_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v33");
+const LEGACY_V34_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v34");
+const LEGACY_V35_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v35");
+const LEGACY_V36_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v36");
+const LEGACY_V37_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v37");
+const LEGACY_V38_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v38");
+const LEGACY_V39_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v39");
+const LEGACY_V40_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v40");
+const LEGACY_V41_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v41");
+const LEGACY_V42_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v42");
+const LEGACY_V43_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v43");
+const LEGACY_V44_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v44");
+const LEGACY_V45_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v45");
 /// Binary-scale discovery with a sealed plan; the legacy semantic profile
 /// of IR schema 32.
-const LEGACY_V46_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v46");
+const LEGACY_V46_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v46");
 /// v46 discovery with the native decompiler pipeline: semantic profile 36
 /// on IR schema 32.
-const LEGACY_V47_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v47");
+const LEGACY_V47_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v47");
 /// v47 semantics with verified ARM64 Mach-O import stub witnesses.
-const LEGACY_V48_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v48");
+const LEGACY_V48_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v48");
 /// v48 discovery with bit-extract bounded Go AArch64 dispatch recovery.
-const LEGACY_V49_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v49");
+const LEGACY_V49_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v49");
 /// v49 plus low-mask ARM64 and signed relative Prospero jump tables.
-const LEGACY_V50_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v50");
+const LEGACY_V50_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v50");
 /// v50 plus detached Mach-O arm64 cleanup traversal.
-const LEGACY_V51_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v51");
+const LEGACY_V51_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v51");
 /// v51 graph recovery with the PAC-LR semantic profile.
-const LEGACY_V52_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v52");
+const LEGACY_V52_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v52");
 /// v52 plus MIPS-I and PS-X EXE native analysis.
-const LEGACY_V53_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v53");
+const LEGACY_V53_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v53");
 /// v53 plus local MIPS-I O32 call effects after the delay slot.
-const LEGACY_V54_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v54");
+const LEGACY_V54_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v54");
 /// v54 plus a larger instruction budget for large PE x64 unwind owners.
-const LEGACY_V55_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v55");
+const LEGACY_V55_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v55");
 /// v55 plus PE x64 exception continuations from verified unwind metadata.
-const LEGACY_V56_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v56");
+const LEGACY_V56_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v56");
 /// v56 plus more verified Windows x64 language handlers.
-const LEGACY_V57_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v57");
+const LEGACY_V57_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v57");
 /// v57 plus verified PE x64 dispatch re-entry and sign-extended selectors.
-const LEGACY_V58_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v58");
+const LEGACY_V58_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v58");
 /// v58 plus verified PE x64 dispatch through immutable selector-to-row maps.
-const LEGACY_V59_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v59");
+const LEGACY_V59_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v59");
 /// v59 plus verified PE x64 bounds from additional selector and guard forms.
-const LEGACY_V60_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v60");
+const LEGACY_V60_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v60");
 /// v60 plus verified compressed C++ exception metadata on x64 PE.
-const LEGACY_V61_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v61");
+const LEGACY_V61_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v61");
 /// v61 plus detached Go panic-recovery paths on ARM64.
-const LEGACY_V62_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v62");
+const LEGACY_V62_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v62");
 /// v62 plus semantic documents for the isolated Go recovery epilogues.
-const LEGACY_V63_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v63");
+const LEGACY_V63_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v63");
 /// v63 plus cleanup rows in typed ARM64 Mach-O exception tables.
-const LEGACY_V64_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v64");
-const LEGACY_V65_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v65");
+const LEGACY_V64_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v64");
+const LEGACY_V65_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v65");
 /// v65 plus a separate semantic document for Mach-O cleanup effects.
-const LEGACY_V66_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v66");
+const LEGACY_V66_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v66");
 /// v66 plus symbolic memory effects in the detached Mach-O cleanup document.
-const LEGACY_V67_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v67");
+const LEGACY_V67_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v67");
 /// v67 plus conditional flows in the detached Mach-O cleanup document.
-const LEGACY_V68_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v68");
+const LEGACY_V68_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v68");
 /// v68 plus guarded Mach-O inline data exclusion.
-const LEGACY_V69_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v69");
+const LEGACY_V69_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v69");
 /// v69 plus modeled MIPS-I multiplication and division.
-const SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v70");
+const SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v70");
 /// v70 plus original Xbox kernel import slot witnesses.
-const LEGACY_V71_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v71");
+const LEGACY_V71_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v71");
 /// v71 plus original Xbox export-backed discovery candidates.
-const XBE_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v72");
+const XBE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v72");
 /// A separate target profile for little-endian ELF32 R5900 executables.
-const R5900_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v73");
+const R5900_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v73");
 /// Raw Orbis ELF plans include relocation-bound PLT candidates.
-const ORBIS_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v74");
-const CELL_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v75");
-const PPU_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v76");
-const SPU_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v77");
-const R5900_FRAME_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v78");
-const R5900_CONDITIONAL_MOVE_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v79");
-const R5900_FLOAT_MEMORY_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v80");
-const R5900_QUADWORD_MEMORY_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v81");
-const MACHO_SELECTOR_TAIL_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v82");
-const MACHO_ARC_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v83");
+const ORBIS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v74");
+const CELL_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v75");
+const PPU_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v76");
+const SPU_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v77");
+const R5900_FRAME_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v78");
+const R5900_CONDITIONAL_MOVE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v79");
+const R5900_FLOAT_MEMORY_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v80");
+const R5900_QUADWORD_MEMORY_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v81");
+const MACHO_SELECTOR_TAIL_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v82");
+const MACHO_ARC_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v83");
 const AARCH64_VECTOR_COMPARE_ADD_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v84");
+    concat!(identity_version!(), "+image-sweep-v84");
 const MACHO_VECTOR_COMPARE_ADD_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v85");
+    concat!(identity_version!(), "+image-sweep-v85");
 const MACHO_DARWIN_STACK_CHECK_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v86");
+    concat!(identity_version!(), "+image-sweep-v86");
 const MACHO_DARWIN_STACK_CHECK_X12_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v87");
+    concat!(identity_version!(), "+image-sweep-v87");
 const MACHO_EARLY_STACK_FAILURE_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v88");
+    concat!(identity_version!(), "+image-sweep-v88");
 /// Mach-O arm64 from v93: v87 semantics over graphs whose detached blocks
 /// also start at landing pads with catch or filter actions, so the direct
 /// references made from handler code are stored. v87 sweeps keep the
 /// cleanup-only traversal they were made with.
-const MACHO_ACTION_PAD_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v93");
+const MACHO_ACTION_PAD_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v93");
 /// The same graphs for the thin desktop executables of v90, with v90's
 /// semantics.
 const MACHO_AARCH64_AES_ACTION_PAD_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v94");
+    concat!(identity_version!(), "+image-sweep-v94");
 /// Mach-O arm64 from v96: v93's graphs, with A64 system instructions
 /// (system registers, barriers, hints, SVC; IR schema 47) lifted in the
 /// functions that have them, under the system twin of v93's selection.
-const MACHO_AARCH64_SYSTEM_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v96");
+const MACHO_AARCH64_SYSTEM_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v96");
 /// The same for the thin desktop executables of v94, over v94's selection.
 const THIN_MACHO_AARCH64_SYSTEM_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v97");
+    concat!(identity_version!(), "+image-sweep-v97");
 /// Mach-O arm64 with observed writes to convention-preserved registers.
 const MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v110");
+    concat!(identity_version!(), "+image-sweep-v110");
 /// The same graph evidence for the thin desktop profiles of v97.
 const THIN_MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v111");
+    concat!(identity_version!(), "+image-sweep-v111");
 /// From v117: new sweeps of every Mach-O arm64 input (v110 and v111
 /// before), with their graphs and the Objective-C message twin of v111's
 /// readable dispatcher (`decompile::objc_messages`): each message send is
@@ -242,91 +238,103 @@ const THIN_MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE: &str =
 /// method IMP is named above its definition. v110 and v111 sweeps keep
 /// their keys and bytes.
 const MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v117");
+    concat!(identity_version!(), "+image-sweep-v117");
 /// From v106: new sweeps of ELF AArch64 inputs (v98 before), with v98's
 /// graphs (`AnalysisProfile::PreXbeKernelImports`) and the readable twin of
 /// the system dispatcher of v97.
-const ELF_AARCH64_SYSTEM_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v106");
-const AARCH64_AES_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v89");
-const MACHO_AARCH64_AES_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v90");
-const PE_X64_VEX_EXTRACT_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v91");
+const ELF_AARCH64_SYSTEM_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v106");
+/// From v126: new sweeps of ELF x86-64 inputs (v98 before), with v98's
+/// graphs, discovery (the v125 stub and padding marker) and the readable
+/// twin of the dispatcher that shows the floating-point value a System V
+/// AMD64 function leaves in its return register and reports the
+/// floating-point call arguments it does not place (semantic row 83, IR
+/// schema 60). v98 and earlier sweeps keep their keys and pseudocode.
+const ELF_X64_FLOAT_VALUES_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v126");
+/// From v127: new sweeps of ELF AArch64 inputs (v106 before), with v106's
+/// graphs (`AnalysisProfile::PreXbeKernelImports`) and the readable twin of
+/// the dispatcher of semantic row 83, as for ELF x86-64 (v126). AAPCS64
+/// functions show the value they leave in V0 and report the floating-point
+/// call arguments they do not place. v106 and earlier sweeps keep their
+/// keys and pseudocode.
+const ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE: &str =
+    concat!(identity_version!(), "+image-sweep-v127");
+const AARCH64_AES_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v89");
+const MACHO_AARCH64_AES_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v90");
+const PE_X64_VEX_EXTRACT_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v91");
 /// From v98 (track `readable`): new sweeps of PE x64, ELF x86-64 and ELF
 /// AArch64 inputs, which v91, v70 and v89 made, with the same graphs
 /// (`AnalysisProfile::PreXbeKernelImports`) and the readable twin of the
 /// v91 dispatcher, which selects what v70 and v89 select for their graphs.
-const READABLE_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v98");
+const READABLE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v98");
 /// From v99: new sweeps of thin macOS arm64 executables (v94 before), with
 /// v94's graphs and the readable twin of its dispatcher.
-const MACHO_READABLE_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v99");
+const MACHO_READABLE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v99");
 /// From v92: new sweeps of PE32+ x64 inputs (v98 before), with v98's
 /// readable dispatcher over graphs whose language handlers are identified
 /// by kind (analyzer `+reachable-disassembly-v31`, `image::pe_eh::kinds`).
 /// v98 and v91 sweeps keep the template-proved
 /// handlers they were made with. ELF x86-64 stays on v98.
-const PE_X64_HANDLER_KIND_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v92");
+const PE_X64_HANDLER_KIND_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v92");
 /// v92 with proof of FH4 catches that exit by throwing without a normal continuation.
-const PE_X64_FH4_THROW_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v112");
+const PE_X64_FH4_THROW_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v112");
 /// From v113: new sweeps of PE32+ x64 inputs (v112 before), with v112's
 /// graphs and the readable twin of the dispatcher that lifts SSE2 packed
 /// conversions with IR schema 48 (semantic row 72). A function without one
 /// keeps the pseudocode v112 gives it; v112 and earlier sweeps keep theirs.
-const PE_X64_PACKED_CONVERT_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v113");
+const PE_X64_PACKED_CONVERT_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v113");
 /// From v114: new sweeps of PE32+ x64 inputs (v113 before), with v113's
 /// graphs and the readable twin of the dispatcher that renders the
 /// continuations only an exception reaches (semantic row 73). A function
 /// without one keeps the pseudocode v113 gives it; v113 and earlier sweeps
 /// keep theirs.
 const PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v114");
+    concat!(identity_version!(), "+image-sweep-v114");
 /// v115: v113's graphs and IR schema and the readable twin of the
 /// dispatcher that renders floating-point arguments and return values
 /// (semantic row 74, layered over row 73). Never the default for new
 /// sweeps (v116 landed first and layers over row 74); plans made under it
 /// keep it. A function row 72's rule does not pick keeps the pseudocode
 /// v114 gives it.
-const PE_X64_FLOAT_VALUES_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v115");
+const PE_X64_FLOAT_VALUES_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v115");
 /// From v116: new sweeps of PE32+ x64 inputs (v114 before), with v113's
 /// graphs and the readable twin of the dispatcher that shows a carried
 /// return register whose value is a load however long the history of that
 /// memory (semantic row 75, layered over row 74). A function without a
 /// call keeps the pseudocode v115 gives it; v115 and earlier sweeps keep
 /// theirs.
-const PE_X64_CARRIED_LOAD_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v116");
+const PE_X64_CARRIED_LOAD_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v116");
 /// From v121: new sweeps of PE32+ ARM64 inputs, ARM64X hybrids included
 /// (v70 before), with the current analyzer (A64 literal loads, and the
 /// ARM64X code map choosing x64 or AArch64 decoding per range; discovery
 /// seeds the x64 ranges separately) and the readable twin of the dispatcher
 /// of semantic row 80 (IR schema 60). v70 sweeps keep their keys.
-const PE_AARCH64_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v121");
+const PE_AARCH64_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v121");
 /// From v120: new sweeps of PE32 i386 inputs (v70 before), with v70's
 /// graphs plus 32-bit import slots and callee stack evidence
 /// (`AnalysisProfile::I386Abi`), IR schema 49 and the readable twin of the
 /// dispatcher that models 32-bit x86 calls (semantic row 79). v70 and
 /// earlier sweeps keep their keys.
-const PE_I386_ABI_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v120");
+const PE_I386_ABI_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v120");
+/// From v128: new sweeps of PE32 i386 inputs (v120 before), with v120's
+/// graphs (`AnalysisProfile::I386Abi`) and the readable twin of the
+/// dispatcher that also shows a direct call of an import thunk (a function
+/// that is one `jmp dword ptr [slot]` through an import address table slot)
+/// under the import's name and prototype (semantic row 84, IR schema 60,
+/// tester report H6). v120 and earlier sweeps keep their keys and pseudocode.
+const PE_I386_IMPORT_THUNKS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v128");
 /// From v122: new sweeps of PE32+ x64 inputs (v116 before),
 /// with v116's graphs and the
 /// readable twin of the dispatcher that shows a Control Flow Guard
 /// dispatch whose target no table names as a call through the target
 /// (semantic row 81). A function without a call keeps the pseudocode v116
 /// gives it; v116 and earlier sweeps keep theirs.
-const PE_X64_GUARD_DISPATCH_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v122");
+const PE_X64_GUARD_DISPATCH_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v122");
 /// From v123: new sweeps of PE32+ x64 inputs (v122 before), with v116's
 /// graphs and the readable twin of the dispatcher that names the resource a
 /// resource-loading call with constant arguments loads (semantic row 82). A
 /// function that calls no resource loader keeps the pseudocode v122 gives
 /// it; v122 and earlier sweeps keep theirs.
-const PE_X64_RESOURCE_CALLS_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v123");
+const PE_X64_RESOURCE_CALLS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v123");
 /// From v124: new sweeps of PE32+ x64 inputs (v123 before), with v123's IR
 /// schema and semantic profile (the readable twin of row 82) over graphs
 /// made under `AnalysisProfile::Current`, which also reads unwind records
@@ -336,34 +344,33 @@ const PE_X64_RESOURCE_CALLS_SWEEP_PROFILE: &str =
 /// records are all in read-only data gets the graphs, statuses and
 /// pseudocode v123 gives it, under new graph ids. v112 to v123 sweeps arrive
 /// as `AnalysisProfile::PrePeUnwindInCode` and keep theirs.
-const PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v124");
+const PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v124");
 /// Little-endian RISC-V ELF images (RV64 and RV32), whose sweeps under
 /// v70 were sealed `unsupported`. A separate profile keeps those plans and
 /// their sweep ids as they were.
-const RISCV_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v95");
+const RISCV_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v95");
 /// PowerPC ELF images (`ppc`, `ppc64`, `ppc64le`; not Cell OS), whose
 /// sweeps under v70 were sealed `unsupported`. A separate profile keeps
 /// those plans and their sweep ids as they were.
-const POWER_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v104");
+const POWER_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v104");
 /// MIPS32/MIPS64 ELF images (`mips32`, `mips32le`, `mipsn32`, `mipsn32le`,
 /// `mips64`, `mips64le`; not the PlayStation MIPS-I or R5900 profiles),
 /// whose sweeps under earlier profiles were sealed `unsupported`
 /// (architecture `mips`). A separate profile keeps those plans and their
 /// sweep ids as they were.
-const MIPS_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v105");
+const MIPS_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v105");
 /// SPARC ELF images (`sparc`, `sparcv9`), whose sweeps under v70 were
 /// sealed `unsupported`. A separate profile keeps those plans and their
 /// sweep ids as they were.
-const SPARC_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v107");
+const SPARC_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v107");
 /// AVR ELF images (`avr`), whose sweeps under v70 were sealed
 /// `unsupported`. A separate profile keeps those plans and their sweep ids
 /// as they were.
-const AVR_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v108");
+const AVR_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v108");
 /// Xtensa ELF images (`xtensa`, `xtensa_call0`), whose sweeps under v70
 /// were sealed `unsupported`. A separate profile keeps those plans and
 /// their sweep ids as they were.
-const XTENSA_SWEEP_PROFILE: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v109");
+const XTENSA_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v109");
 
 /// Profiles whose plan is a sealed manifest with a chunked inventory. Every
 /// profile after v45 belongs here.
@@ -379,10 +386,13 @@ fn is_sealed_profile(name: &str) -> bool {
             | PE_X64_CARRIED_LOAD_SWEEP_PROFILE
             | PE_AARCH64_SWEEP_PROFILE
             | PE_I386_ABI_SWEEP_PROFILE
+            | PE_I386_IMPORT_THUNKS_SWEEP_PROFILE
             | PE_X64_GUARD_DISPATCH_SWEEP_PROFILE
             | PE_X64_RESOURCE_CALLS_SWEEP_PROFILE
             | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
             | READABLE_SWEEP_PROFILE
+            | ELF_X64_FLOAT_VALUES_SWEEP_PROFILE
+            | ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE
             | MACHO_READABLE_SWEEP_PROFILE
             | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
             | PE_X64_VEX_EXTRACT_SWEEP_PROFILE
@@ -651,10 +661,13 @@ impl Manifest {
                     | PE_X64_CARRIED_LOAD_SWEEP_PROFILE
                     | PE_AARCH64_SWEEP_PROFILE
                     | PE_I386_ABI_SWEEP_PROFILE
+                    | PE_I386_IMPORT_THUNKS_SWEEP_PROFILE
                     | PE_X64_GUARD_DISPATCH_SWEEP_PROFILE
                     | PE_X64_RESOURCE_CALLS_SWEEP_PROFILE
                     | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
                     | READABLE_SWEEP_PROFILE
+                    | ELF_X64_FLOAT_VALUES_SWEEP_PROFILE
+                    | ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE
                     | MACHO_READABLE_SWEEP_PROFILE
                     | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
                     | PE_X64_VEX_EXTRACT_SWEEP_PROFILE
@@ -782,7 +795,7 @@ struct ProfileKey {
 /// v124, `PreXbeKernelImports` for v98), graphs and pseudocode stay those
 /// of the plan's profile; only discovery, and with it the sweep id,
 /// changes. Plans of v124 and earlier keep their keys and discovery.
-const STUB_PADDING_DISCOVERY: &str = concat!(env!("CARGO_PKG_VERSION"), "+image-sweep-v125");
+const STUB_PADDING_DISCOVERY: &str = concat!(identity_version!(), "+image-sweep-v125");
 
 /// The key of a new plan: the latest semantic key, plus the v125 discovery
 /// marker for the formats whose discovery it changes.
@@ -856,7 +869,9 @@ fn propagated_newest_key(key: ProfileKey) -> ProfileKey {
 fn with_stub_padding_discovery(mut key: ProfileKey) -> ProfileKey {
     if matches!(
         key.name.as_str(),
-        READABLE_SWEEP_PROFILE | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
+        READABLE_SWEEP_PROFILE
+            | ELF_X64_FLOAT_VALUES_SWEEP_PROFILE
+            | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
     ) {
         key.discovery = Some(STUB_PADDING_DISCOVERY.to_owned());
     }
@@ -884,6 +899,7 @@ fn with_aarch64_signed_add(mut key: ProfileKey) -> ProfileKey {
             | THIN_MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE
             | MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE
             | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
+            | ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE
             | PE_AARCH64_SWEEP_PROFILE
     ) {
         let semantic = semantic_profile_of(Some(&key));
@@ -1192,14 +1208,13 @@ fn names_newest_key(key: ProfileKey) -> ProfileKey {
     with_stub_padding_discovery(names_semantic_key(key))
 }
 
-/// New plans print the return-types layer over names
-/// (`PassSet::RETURN_TYPES`): a function every caller of which in the image
-/// ignores its result registers, whose address nothing may take, is
-/// `void`. Plans made under the names key, or an earlier one, keep it and
-/// their bytes. The layer asks the callee source a new question
-/// (`CalleeSource::unread_result`), so the callee sources take its own
-/// digest.
-fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+/// The return-types layer over names (`PassSet::RETURN_TYPES`): a
+/// function every caller of which in the image ignores its result
+/// registers, whose address nothing may take, is `void`. Plans made under
+/// the names key, or an earlier one, keep it and their bytes. The layer
+/// asks the callee source a new question (`CalleeSource::unread_result`),
+/// so the callee sources take its own digest.
+fn return_types_semantic_key(key: ProfileKey) -> ProfileKey {
     let mut key = names_semantic_key(key);
     let semantic = semantic_profile_of(Some(&key));
     let semantic = semantic_profiles::with_return_types(semantic);
@@ -1209,9 +1224,81 @@ fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
     key
 }
 
+/// The key of a v125 plan made before the use-types layer: the
+/// return-types semantic key with the v125 discovery marker. Such plans
+/// keep it and their bytes.
+fn return_types_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(return_types_semantic_key(key))
+}
+
+/// The use-types layer over return types (`PassSet::USE_TYPES`):
+/// parameters read only as signed numbers are
+/// signed, and an unsigned widening of a value the text already prints
+/// with an unsigned cast prints no second cast. Plans made under the
+/// return-types key, or an earlier one, keep it and their bytes.
+///
+/// The callee sources keep the return-types digest, although the layer
+/// asks the callee source new questions: which routines of the Microsoft
+/// x64 C runtime a callee's code is (`CalleeSource::msvc_x64_helper`, kept
+/// in a section of the callee log of its own), and, through
+/// `LiteralSource`, the Mach-O import pointer slots and constant data. No
+/// digest suffix marks them. The package version is part of every
+/// artifact's name, so a store written by an earlier release serves none
+/// of this layer's text, and no release has written use-types text
+/// without these answers.
+fn use_types_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = return_types_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_use_types(semantic);
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
+/// The key of a v125 plan made before the mixed Boolean-arithmetic layer:
+/// the use-types semantic key with the v125 discovery marker. Such plans
+/// keep it and their bytes.
+fn use_types_newest_key(key: ProfileKey) -> ProfileKey {
+    with_stub_padding_discovery(use_types_semantic_key(key))
+}
+
+/// New plans print the mixed Boolean-arithmetic layer over use types
+/// (`PassSet::MBA_ADD`): `(x & y) + (x | y)` is `x + y`. Plans made under
+/// the use-types key, or an earlier one, keep it and their bytes. The
+/// callee sources keep the return-types digest: the layer asks the callee
+/// source nothing.
+fn latest_semantic_key(key: ProfileKey) -> ProfileKey {
+    let mut key = use_types_semantic_key(key);
+    let semantic = semantic_profile_of(Some(&key));
+    let semantic = semantic_profiles::with_mba_add(semantic);
+    key.semantic_profile = semantic.id;
+    key.callee_sources =
+        Some(crate::decompile::callees::source_digest_for_profile(semantic.id).to_owned());
+    key
+}
+
 fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let newest = newest_key(key.clone());
     let latest = latest_semantic_key(key.clone());
+    let use_types = use_types_semantic_key(key.clone());
+    [
+        (newest != latest).then_some(newest),
+        (latest != use_types).then_some(latest),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(use_types_and_older_keys(key))
+}
+
+/// The keys of plans made before the mixed Boolean-arithmetic layer, the
+/// newest first: for each layer its v125 plan (the key with the discovery
+/// marker), then its key.
+fn use_types_and_older_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
+    let newest = use_types_newest_key(key.clone());
+    let latest = use_types_semantic_key(key.clone());
+    let return_types = return_types_semantic_key(key.clone());
+    let return_types_marked = return_types_newest_key(key.clone());
     let names = names_semantic_key(key.clone());
     let names_marked = names_newest_key(key.clone());
     let cast_types = cast_types_semantic_key(key.clone());
@@ -1245,7 +1332,11 @@ fn detached_semantic_keys(key: ProfileKey) -> impl Iterator<Item = ProfileKey> {
     let prior = with_aarch64_signed_add(explicit.clone());
     [
         (newest != latest).then_some(newest),
-        (latest != names).then_some(latest),
+        (latest != return_types).then_some(latest),
+        // A v125 plan made before the use-types layer: the return-types
+        // key with the discovery marker.
+        (return_types_marked != return_types).then_some(return_types_marked),
+        (return_types != names).then_some(return_types),
         // A v125 plan made before the return-types layer: the names
         // key with the discovery marker.
         (names_marked != names).then_some(names_marked),
@@ -1316,6 +1407,9 @@ fn profile(name: &str) -> ProfileKey {
         return key;
     }
     let ir_schema_version = match name {
+        ELF_X64_FLOAT_VALUES_SWEEP_PROFILE | ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE => {
+            crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION
+        }
         MACHO_AARCH64_SYSTEM_SWEEP_PROFILE
         | THIN_MACHO_AARCH64_SYSTEM_SWEEP_PROFILE
         | MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE
@@ -1335,6 +1429,7 @@ fn profile(name: &str) -> ProfileKey {
         | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE => crate::ir::X86_PACKED_CONVERT_IR_SCHEMA_VERSION,
         PE_AARCH64_SWEEP_PROFILE => crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
         PE_I386_ABI_SWEEP_PROFILE => crate::ir::I386_ABI_IR_SCHEMA_VERSION,
+        PE_I386_IMPORT_THUNKS_SWEEP_PROFILE => crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
         MACHO_READABLE_SWEEP_PROFILE => crate::ir::AARCH64_AES_IR_SCHEMA_VERSION,
         PPU_SWEEP_PROFILE => crate::ir::PPU_CONDITION_IR_SCHEMA_VERSION,
         SPU_SWEEP_PROFILE => crate::ir::SPU_LOCAL_STORE_IR_SCHEMA_VERSION,
@@ -1418,6 +1513,12 @@ fn profile(name: &str) -> ProfileKey {
         _ => LEGACY_IR_SCHEMA_VERSION,
     };
     let semantic = match name {
+        // The row-83 dispatcher for the ELF inputs of the two formats it
+        // selects: its readable twin keeps the graph's earlier selection
+        // for a function row 83 does not pick.
+        ELF_X64_FLOAT_VALUES_SWEEP_PROFILE | ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE => {
+            semantic_profiles::with_readable(semantic_profiles::system_float_values())
+        }
         MACHO_AARCH64_SYSTEM_SWEEP_PROFILE | MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::macho_aarch64_system_dispatch())
         }
@@ -1449,6 +1550,12 @@ fn profile(name: &str) -> ProfileKey {
         }
         PE_I386_ABI_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::i386_abi())
+        }
+        // The row-84 dispatcher: its readable twin keeps row 79 for a
+        // function without a direct call, and every other graph's earlier
+        // selection.
+        PE_I386_IMPORT_THUNKS_SWEEP_PROFILE => {
+            semantic_profiles::with_readable(semantic_profiles::pe_i386_import_thunks())
         }
         PE_X64_GUARD_DISPATCH_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::x86_guard_dispatch())
@@ -1550,10 +1657,13 @@ fn profile(name: &str) -> ProfileKey {
                 | PE_X64_CARRIED_LOAD_SWEEP_PROFILE
                 | PE_AARCH64_SWEEP_PROFILE
                 | PE_I386_ABI_SWEEP_PROFILE
+                | PE_I386_IMPORT_THUNKS_SWEEP_PROFILE
                 | PE_X64_GUARD_DISPATCH_SWEEP_PROFILE
                 | PE_X64_RESOURCE_CALLS_SWEEP_PROFILE
                 | PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE
                 | READABLE_SWEEP_PROFILE
+                | ELF_X64_FLOAT_VALUES_SWEEP_PROFILE
+                | ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE
                 | MACHO_READABLE_SWEEP_PROFILE
                 | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
                 | PE_X64_VEX_EXTRACT_SWEEP_PROFILE
@@ -1764,6 +1874,9 @@ pub enum SweepFailureKind {
     RetriesExhausted,
     /// The candidate ran past the caller's per-candidate deadline.
     Deadline,
+    /// The sweep process ended while the candidate was being analyzed (see
+    /// `in_flight`): it is recorded instead of being analyzed again.
+    Aborted,
 }
 
 impl SweepFailureKind {
@@ -1775,6 +1888,8 @@ impl SweepFailureKind {
             Self::RetriesExhausted
         } else if diagnostic.starts_with(DEADLINE_DIAGNOSTIC_PREFIX) {
             Self::Deadline
+        } else if diagnostic.starts_with(ABORTED_DIAGNOSTIC_PREFIX) {
+            Self::Aborted
         } else {
             Self::Analysis
         }
@@ -1982,6 +2097,7 @@ fn prepare_earlier_sweep_without_snapshot(
         profile(PE_X64_RESOURCE_CALLS_SWEEP_PROFILE),
         profile(PE_X64_GUARD_DISPATCH_SWEEP_PROFILE),
         profile(PE_AARCH64_SWEEP_PROFILE),
+        profile(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE),
         profile(PE_I386_ABI_SWEEP_PROFILE),
         profile(PE_X64_CARRIED_LOAD_SWEEP_PROFILE),
         profile(PE_X64_FLOAT_VALUES_SWEEP_PROFILE),
@@ -1989,6 +2105,8 @@ fn prepare_earlier_sweep_without_snapshot(
         profile(PE_X64_PACKED_CONVERT_SWEEP_PROFILE),
         profile(PE_X64_FH4_THROW_SWEEP_PROFILE),
         profile(PE_X64_HANDLER_KIND_SWEEP_PROFILE),
+        profile(ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE),
+        profile(ELF_X64_FLOAT_VALUES_SWEEP_PROFILE),
         profile(ELF_AARCH64_SYSTEM_SWEEP_PROFILE),
         profile(READABLE_SWEEP_PROFILE),
         profile(PE_X64_VEX_EXTRACT_SWEEP_PROFILE),
@@ -2244,7 +2362,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool) {
             match snapshot_pe32_plus_machine(&mut file) {
                 Some(0x8664) => PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE,
                 Some(0xaa64) => PE_AARCH64_SWEEP_PROFILE,
-                _ if snapshot_is_pe32_i386(&mut file) => PE_I386_ABI_SWEEP_PROFILE,
+                _ if snapshot_is_pe32_i386(&mut file) => PE_I386_IMPORT_THUNKS_SWEEP_PROFILE,
                 _ => SWEEP_PROFILE,
             },
             false,
@@ -2296,7 +2414,9 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool) {
             return (XTENSA_SWEEP_PROFILE, false);
         }
         match (header[4], header[5], header[6], &header[18..20]) {
-            (2, 1, 1, [183, 0]) => return (ELF_AARCH64_SYSTEM_SWEEP_PROFILE, false),
+            (2, 1, 1, [183, 0]) => {
+                return (ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE, false);
+            }
             (2, 2, 1, [0, 183]) => return (AARCH64_VECTOR_COMPARE_ADD_SWEEP_PROFILE, false),
             _ => {}
         }
@@ -2307,7 +2427,7 @@ fn snapshot_sweep_profile(path: &Path) -> (&'static str, bool) {
             return (ORBIS_SWEEP_PROFILE, false);
         }
         if header[4..7] == [2, 1, 1] && header[18..20] == [62, 0] {
-            return (READABLE_SWEEP_PROFILE, false);
+            return (ELF_X64_FLOAT_VALUES_SWEEP_PROFILE, false);
         }
     }
     let thin_intel_executable = header[..4] == MH_MAGIC_64.to_le_bytes()
@@ -2905,6 +3025,12 @@ pub struct SweepRunner {
     context: Arc<CandidateContext>,
     synced_plan_path: OnceLock<()>,
     synced_object_path: OnceLock<()>,
+    /// Set once a pack commit has made the pack directory's ancestors durable.
+    /// Later commits of this sweep sync only the leaf directory.
+    packs_chain_synced: OnceLock<()>,
+    /// The result files this runner's scans have admitted, so that a scan
+    /// checks only the files published since the one before it.
+    admitted_results: Mutex<sweep_results::AdmittedResults>,
     summary: SweepProgress,
     writable: bool,
     batched: bool,
@@ -2936,6 +3062,9 @@ struct CandidateContext {
     /// records nothing afterwards, whatever handle it is given: the sweep
     /// has to be opened again.
     input_failed: OnceLock<String>,
+    /// The candidates being analyzed, on disk, for a writable sweep; see
+    /// [`in_flight`].
+    in_flight: Option<in_flight::InFlight>,
     #[cfg(test)]
     fault: Mutex<Option<FaultHook>>,
     /// Makes [`CandidateContext::attach`] panic, as a malformed index would.
@@ -3103,6 +3232,25 @@ impl CandidateContext {
         if let Some(cause) = self.input_failed.get() {
             return CandidateOutcome::InputFailed(cause.clone());
         }
+        // A candidate whose analysis ended an earlier process of this sweep
+        // is recorded, not analyzed again.
+        if self
+            .in_flight
+            .as_ref()
+            .is_some_and(|in_flight| in_flight.aborted(index))
+        {
+            return CandidateOutcome::Row(SweepResult::failed(
+                candidate.0,
+                in_flight::aborted_diagnostic(),
+            ));
+        }
+        // Marked before the analysis starts and cleared when it returns,
+        // whatever it returns, so that only an analysis that ends the
+        // process leaves its candidate marked.
+        let _in_flight = self
+            .in_flight
+            .as_ref()
+            .and_then(|in_flight| in_flight.begin(index));
         let outcome = sweep_results::isolate(|| {
             analyze_candidate(
                 self,
@@ -3377,12 +3525,16 @@ impl SweepRunner {
             || manifest.profile.as_ref() == Some(&profile(PE_X64_FLOAT_VALUES_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_CARRIED_LOAD_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_I386_ABI_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_AARCH64_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_PACKED_CONVERT_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_FH4_THROW_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_HANDLER_KIND_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(READABLE_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(ELF_X64_FLOAT_VALUES_SWEEP_PROFILE))
+            || manifest.profile.as_ref()
+                == Some(&profile(ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(ELF_AARCH64_SYSTEM_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(MACHO_READABLE_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_VEX_EXTRACT_SWEEP_PROFILE))
@@ -3514,6 +3666,10 @@ impl SweepRunner {
                         || *key == cast_types_newest_key(profile(&key.name))
                         || *key == names_semantic_key(profile(&key.name))
                         || *key == names_newest_key(profile(&key.name))
+                        || *key == return_types_semantic_key(profile(&key.name))
+                        || *key == return_types_newest_key(profile(&key.name))
+                        || *key == use_types_semantic_key(profile(&key.name))
+                        || *key == use_types_newest_key(profile(&key.name))
                         || *key == latest_semantic_key(profile(&key.name))
                         || *key == newest_key(profile(&key.name)))
             });
@@ -3570,11 +3726,15 @@ impl SweepRunner {
                 | PE_X64_RESOURCE_CALLS_SWEEP_PROFILE,
             ) => AnalysisProfile::PrePeUnwindInCode,
             Some(PE_X64_HANDLER_KIND_SWEEP_PROFILE) => AnalysisProfile::PrePeFh4Rethrows,
-            Some(PE_I386_ABI_SWEEP_PROFILE) => AnalysisProfile::I386Abi,
+            Some(PE_I386_ABI_SWEEP_PROFILE | PE_I386_IMPORT_THUNKS_SWEEP_PROFILE) => {
+                AnalysisProfile::I386Abi
+            }
             Some(LEGACY_V53_SWEEP_PROFILE) => AnalysisProfile::PreMipsO32,
             Some(
                 SWEEP_PROFILE
                 | READABLE_SWEEP_PROFILE
+                | ELF_X64_FLOAT_VALUES_SWEEP_PROFILE
+                | ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE
                 | ELF_AARCH64_SYSTEM_SWEEP_PROFILE
                 | PE_X64_VEX_EXTRACT_SWEEP_PROFILE
                 | MACHO_SELECTOR_TAIL_SWEEP_PROFILE
@@ -3669,6 +3829,7 @@ impl SweepRunner {
                         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
                 })
             };
+        let in_flight = writable.then(|| in_flight::InFlight::new(directory.join("claims")));
         Ok(Self {
             root: root.to_owned(),
             directory,
@@ -3686,6 +3847,7 @@ impl SweepRunner {
                 no_published_candidates,
                 attach_panicked: AtomicBool::new(false),
                 input_failed: OnceLock::new(),
+                in_flight,
                 #[cfg(test)]
                 fault: Mutex::new(None),
                 #[cfg(test)]
@@ -3693,6 +3855,8 @@ impl SweepRunner {
             }),
             synced_plan_path: OnceLock::new(),
             synced_object_path: OnceLock::new(),
+            packs_chain_synced: OnceLock::new(),
+            admitted_results: Mutex::default(),
             addresses,
             export_plan: seal.zip(manifest.inventory).map(export::ExportPlan::new),
             summary,
@@ -3767,11 +3931,37 @@ impl SweepRunner {
             sync_sweep_plan(&self.root, &self.directory)?;
             let _ = self.synced_plan_path.set(());
         }
+        self.recover_in_flight()?;
         if self.batched {
             self.run_batch(max_candidates, open_image)
         } else {
             self.run_legacy_slice(max_candidates, open_image)
         }
+    }
+
+    /// Find the candidates whose analysis ended an earlier process of this
+    /// sweep (see [`in_flight`]), so that they are recorded as failed
+    /// instead of being analyzed again.
+    fn recover_in_flight(&self) -> Result<()> {
+        let Some(in_flight) = &self.context.in_flight else {
+            return Ok(());
+        };
+        in_flight.recover(|| self.scan_statuses(&self.directory.join("results")))
+    }
+
+    /// The published status of every candidate, from the names in
+    /// `results`, this sweep's results directory.
+    fn scan_statuses(&self, results: &Path) -> Result<Vec<Option<SweepResultStatus>>> {
+        let mut admitted = self
+            .admitted_results
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        sweep_results::scan_statuses_for_runner(
+            &self.root,
+            results,
+            self.addresses.len(),
+            &mut admitted,
+        )
     }
 
     fn sync_function_paths(&self, address: u64) -> Result<()> {
@@ -3902,7 +4092,7 @@ impl SweepRunner {
         let count = self.addresses.len();
         let mut scanned = false;
         if completed.len() != count {
-            *completed = sweep_results::scan_statuses_for_store(&self.root, &results, count)?;
+            *completed = self.scan_statuses(&results)?;
             scanned = true;
         }
         let chunked = self.chunked_claims();
@@ -3936,14 +4126,14 @@ impl SweepRunner {
             }
             // A worker can commit and release its claim after our first scan.
             // Rescan while holding every selected claim before analyzing it.
-            *completed = sweep_results::scan_statuses_for_store(&self.root, &results, count)?;
+            *completed = self.scan_statuses(&results)?;
             scanned = true;
             claims.retain(|(_, reservation)| completed[reservation.index].is_none());
         }
         if !scanned {
             // Nothing was claimed from a carried-over view: report what is
             // published now.
-            *completed = sweep_results::scan_statuses_for_store(&self.root, &results, count)?;
+            *completed = self.scan_statuses(&results)?;
         }
         Ok(claims)
     }
@@ -4111,7 +4301,13 @@ impl SweepRunner {
         packs: Option<&mut batch_pack::BatchWriter>,
     ) -> Result<()> {
         if let Some(packs) = packs {
-            packs.commit()?;
+            if self.packs_chain_synced.get().is_some() {
+                packs.commit_leaf_only()?;
+            } else if packs.commit()?.is_some() {
+                // Only a commit that published a container synced the
+                // ancestors. An empty writer returns `None` without syncing.
+                let _ = self.packs_chain_synced.set(());
+            }
         }
         if let Some((_, pinned)) = rows.iter().find(|(_, row)| row.graph_artifact_id.is_some()) {
             self.sync_function_paths(pinned.address)?;
@@ -4136,11 +4332,10 @@ impl SweepRunner {
         );
         let results = self.directory.join("results");
         if *linked_chunks < batch_count {
-            let staged = rows
-                .chunks(MAX_SWEEP_SLICE_CANDIDATES)
-                .skip(*linked_chunks)
-                .map(|batch| sweep_results::stage_compressed_batch(&results, batch))
-                .collect::<Result<Vec<_>>>()?;
+            let staged = sweep_results::stage_compressed_batches(
+                &results,
+                rows.chunks(MAX_SWEEP_SLICE_CANDIDATES).skip(*linked_chunks),
+            )?;
             let inline = inline_draft_barriers(&self.root);
             let sync_files = || sync_staged_batches(&staged, inline);
             // A failed private-file sync discards these stages. Retrying
@@ -4228,7 +4423,6 @@ impl SweepRunner {
         open_image: impl Fn() -> Result<Image>,
     ) -> Result<SweepProgress> {
         let results = self.directory.join("results");
-        let count = self.addresses.len();
         let mut completed = Vec::new();
         let mut claims = self.claim_pending(max_candidates, &mut completed, false)?;
         let mut processed = 0;
@@ -4328,7 +4522,7 @@ impl SweepRunner {
         }
         let mut needs_result_sync = processed == 0;
         if completed.iter().any(Option::is_none) {
-            let latest = sweep_results::scan_statuses_for_store(&self.root, &results, count)?;
+            let latest = self.scan_statuses(&results)?;
             needs_result_sync |= completed
                 .iter()
                 .zip(&latest)
@@ -5748,6 +5942,10 @@ mod tests {
                             || detached == super::cast_types_newest_key(key.clone())
                             || detached == super::names_semantic_key(key.clone())
                             || detached == super::names_newest_key(key.clone())
+                            || detached == super::return_types_semantic_key(key.clone())
+                            || detached == super::return_types_newest_key(key.clone())
+                            || detached == super::use_types_semantic_key(key.clone())
+                            || detached == super::use_types_newest_key(key.clone())
                     );
                     continue;
                 }
@@ -5858,10 +6056,12 @@ mod tests {
 
         fn build_with_code(machine: u16, code: &[u8]) -> Self {
             let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            // Milliseconds keep a deep Windows temporary path under
+            // MAX_PATH, which icacls still enforces.
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos();
+                .as_millis();
             #[cfg(windows)]
             let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
             #[cfg(not(windows))]
@@ -6030,6 +6230,79 @@ mod tests {
             "{error:#}"
         );
         Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn runner_scan_checks_a_result_file_once_and_a_replaced_name_again() -> Result<()> {
+        let fixture = Fixture::build(62);
+        let sweep_id = fixture.prepare().sweep_id;
+        let results = sweep_dir(&fixture.root, &fixture.binary_id, &sweep_id)?.join("results");
+        fs::create_dir_all(&results)?;
+        let mut admitted = sweep_results::AdmittedResults::default();
+        let refused = |scan: Result<Vec<Option<SweepResultStatus>>>, what: &str| {
+            let error = scan.err().with_context(|| format!("{what} was admitted"))?;
+            ensure!(
+                error.is::<crate::store::trust::UnsafeLocalCache>(),
+                "{what}: {error:#}"
+            );
+            Ok(())
+        };
+
+        let first = result_path(&results, 0, SweepResultStatus::Complete);
+        fs::write(&first, b"{}")?;
+        for _ in 0..2 {
+            let scanned =
+                sweep_results::scan_statuses_for_runner(&fixture.root, &results, 2, &mut admitted)?;
+            assert_eq!(scanned, [Some(SweepResultStatus::Complete), None]);
+            assert_eq!(admitted.len(), 1);
+        }
+        assert_eq!(
+            sweep_results::scan_statuses_for_store(&fixture.root, &results, 2)?,
+            [Some(SweepResultStatus::Complete), None]
+        );
+
+        // A file that appears after the first scan is checked when it appears.
+        let second = result_path(&results, 1, SweepResultStatus::Failed);
+        fs::write(&second, b"{}")?;
+        grant_world_mutation(&second)?;
+        refused(
+            sweep_results::scan_statuses_for_runner(&fixture.root, &results, 2, &mut admitted),
+            "a public result file published after the first scan",
+        )?;
+        fs::remove_file(&second)?;
+
+        // An admitted name that now stands for another file is checked again.
+        fs::remove_file(&first)?;
+        fs::write(&first, b"{}")?;
+        grant_world_mutation(&first)?;
+        refused(
+            sweep_results::scan_statuses_for_runner(&fixture.root, &results, 2, &mut admitted),
+            "a public file under an admitted name",
+        )?;
+
+        // A private file under the name is admitted and remembered, and a
+        // name that is gone is forgotten.
+        fs::remove_file(&first)?;
+        fs::write(&first, b"{}")?;
+        let scanned =
+            sweep_results::scan_statuses_for_runner(&fixture.root, &results, 2, &mut admitted)?;
+        assert_eq!(scanned, [Some(SweepResultStatus::Complete), None]);
+        assert_eq!(admitted.len(), 1);
+        fs::remove_file(&first)?;
+        let scanned =
+            sweep_results::scan_statuses_for_runner(&fixture.root, &results, 2, &mut admitted)?;
+        assert_eq!(scanned, [None, None]);
+        assert_eq!(admitted.len(), 0);
+
+        // Every scan checks the directory, whatever it remembers of its files.
+        fs::write(&first, b"{}")?;
+        sweep_results::scan_statuses_for_runner(&fixture.root, &results, 2, &mut admitted)?;
+        grant_world_mutation(&results)?;
+        refused(
+            sweep_results::scan_statuses_for_runner(&fixture.root, &results, 2, &mut admitted),
+            "a public results directory",
+        )
     }
 
     #[cfg(windows)]
@@ -6210,7 +6483,9 @@ mod tests {
 
         for (row, schema, status) in [
             (old_row, 44, LiftStatus::Opaque),
-            (new_row, 45, LiftStatus::Exact),
+            // New ELF AArch64 plans default to v127, whose IR schema 60
+            // lifts the AES instructions exactly.
+            (new_row, 60, LiftStatus::Exact),
         ] {
             let pin = row
                 .decompilation_artifact_id
@@ -6402,7 +6677,7 @@ mod tests {
         let QuickOutcome::Decompiled(quick) = quick else {
             panic!("the ordinary function endpoint must decompile the ELF entry");
         };
-        assert_eq!(quick.decompilation.artifact.ir_schema_version, 44);
+        assert_eq!(quick.decompilation.artifact.ir_schema_version, 60);
         let quick_pin = &quick.decompilation.artifact.artifact_id;
 
         #[cfg(windows)]
@@ -7073,7 +7348,7 @@ mod tests {
     }
 
     #[test]
-    fn v106_is_the_default_for_elf_aarch64_with_the_graphs_of_v98() -> Result<()> {
+    fn v127_is_the_default_for_elf_aarch64_with_the_graphs_of_v106() -> Result<()> {
         let code: Vec<u8> = [
             0xd538_d081_u32, // mrs x1, tpidr_el1
             0xd503_3bbf,     // dmb ish
@@ -7089,9 +7364,10 @@ mod tests {
             default.sweep_id,
             profile_id_for(
                 limits,
-                &latest_semantic_key(profile(ELF_AARCH64_SYSTEM_SWEEP_PROFILE))
+                &newest_key(profile(ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE))
             )?
         );
+        assert!(ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE.ends_with("+image-sweep-v127"));
         assert!(ELF_AARCH64_SYSTEM_SWEEP_PROFILE.ends_with("+image-sweep-v106"));
         let runner = SweepRunner::open(&fixture.root, &fixture.binary_id, &default.sweep_id)?;
         assert!(runner.writable);
@@ -7099,16 +7375,16 @@ mod tests {
             runner.context.analysis_profile,
             AnalysisProfile::PreXbeKernelImports
         ));
-        let v106 = profile(ELF_AARCH64_SYSTEM_SWEEP_PROFILE);
-        let semantic = semantic_profiles::profile(v106.semantic_profile).unwrap();
+        let v127 = profile(ELF_AARCH64_SYSTEM_FLOAT_VALUES_SWEEP_PROFILE);
+        let semantic = semantic_profiles::profile(v127.semantic_profile).unwrap();
         assert!(semantic.is_readable());
         assert_eq!(
-            v106.ir_schema_version,
-            crate::ir::AARCH64_SYSTEM_IR_SCHEMA_VERSION
+            v127.ir_schema_version,
+            crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION
         );
-        // The same graphs as v98; the system twin's lift.
-        let v98 = fixture.prepare_profile(READABLE_SWEEP_PROFILE);
-        for id in [&v98.sweep_id, &default.sweep_id] {
+        // The same graphs as v106; row 83's lift and pseudocode.
+        let v106 = fixture.prepare_profile(ELF_AARCH64_SYSTEM_SWEEP_PROFILE);
+        for id in [&v106.sweep_id, &default.sweep_id] {
             assert_eq!(
                 run_sweep_slice(&fixture.root, &fixture.binary_id, id, 8)?.pending,
                 0
@@ -7122,16 +7398,16 @@ mod tests {
                 .and_then(|row| row.result)
                 .context("missing stored AArch64 entry")
         };
-        let (old, new) = (row(&v98.sweep_id)?, row(&default.sweep_id)?);
+        let (old, new) = (row(&v106.sweep_id)?, row(&default.sweep_id)?);
         assert_eq!(old.graph_artifact_id, new.graph_artifact_id);
         assert_ne!(old.decompilation_artifact_id, new.decompilation_artifact_id);
         Ok(())
     }
 
     #[test]
-    fn v120_is_the_default_for_pe32_i386_and_v70_keeps_its_key() -> Result<()> {
+    fn v128_is_the_default_for_pe32_i386_and_v120_and_v70_keep_their_keys() -> Result<()> {
         let root = std::env::temp_dir().join(format!(
-            "zword-sweep-v120-{}-{}",
+            "zword-sweep-v128-{}-{}",
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
         ));
@@ -7150,8 +7426,22 @@ mod tests {
         fs::write(&path, &bytes)?;
         let other = snapshot_sweep_profile(&path).0;
         let _ = fs::remove_dir_all(&root);
-        assert_eq!(picked, PE_I386_ABI_SWEEP_PROFILE);
+        // New PE32 i386 plans select v128 (semantic row 84, PE32 import
+        // thunks named; v120 before): v120's graphs, row 84's dispatcher.
+        assert_eq!(picked, PE_I386_IMPORT_THUNKS_SWEEP_PROFILE);
         assert_eq!(other, SWEEP_PROFILE);
+        assert!(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE.ends_with("+image-sweep-v128"));
+        assert!(is_sealed_profile(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE));
+        let v128 = profile(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE);
+        assert_eq!(
+            v128.ir_schema_version,
+            crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION
+        );
+        assert_eq!(
+            v128.semantic_profile,
+            semantic_profiles::with_readable(semantic_profiles::pe_i386_import_thunks()).id
+        );
+        // v120 keeps its key, schema and semantic row.
         assert!(PE_I386_ABI_SWEEP_PROFILE.ends_with("+image-sweep-v120"));
         assert!(is_sealed_profile(PE_I386_ABI_SWEEP_PROFILE));
         let v120 = profile(PE_I386_ABI_SWEEP_PROFILE);
@@ -7163,6 +7453,10 @@ mod tests {
         assert_ne!(
             profile_id_for(DiscoveryLimits::default(), &v120)?,
             profile_id_for(DiscoveryLimits::default(), &profile(SWEEP_PROFILE))?
+        );
+        assert_ne!(
+            profile_id_for(DiscoveryLimits::default(), &v128)?,
+            profile_id_for(DiscoveryLimits::default(), &v120)?
         );
         // v70 is unchanged: IR schema 38 and its semantic row.
         assert_eq!(
@@ -7642,39 +7936,40 @@ mod tests {
             );
             assert_ne!(latest.callee_sources, literal.callee_sources);
             assert_ne!(literal.callee_sources, qualified.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
             // v98 plans from v125 on carry the discovery marker first, over
             // the named-types key, and the readable-declarations,
             // readable-structure, inferred-types, readable-text and typed
             // keys' v125 plans follow theirs.
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), typed_newest_key(profile(name)));
+                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), structs_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), casts_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), named_newest_key(profile(name)));
+                assert_eq!(keys.remove(10), declarations_newest_key(profile(name)));
+                assert_eq!(keys.remove(11), structure_newest_key(profile(name)));
+                assert_eq!(keys.remove(12), inferred_newest_key(profile(name)));
+                assert_eq!(keys.remove(13), readable_newest_key(profile(name)));
+                assert_eq!(keys.remove(14), typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[0], latest_semantic_key(profile(name)));
-            assert_eq!(keys[5], propagated_semantic_key(profile(name)));
-            assert_eq!(keys[6], structs_semantic_key(profile(name)));
-            assert_eq!(keys[7], casts_semantic_key(profile(name)));
-            assert_eq!(keys[8], named_semantic_key(profile(name)));
-            assert_eq!(keys[9], declarations_semantic_key(profile(name)));
-            assert_eq!(keys[10], structure_semantic_key(profile(name)));
-            assert_eq!(keys[11], inferred_semantic_key(profile(name)));
-            assert_eq!(keys[12], readable_semantic_key(profile(name)));
-            assert_eq!(keys[13], latest);
-            assert_eq!(keys[14], literal);
-            assert_eq!(keys[15], qualified);
+            assert_eq!(keys[0], use_types_semantic_key(profile(name)));
+            assert_eq!(keys[6], propagated_semantic_key(profile(name)));
+            assert_eq!(keys[7], structs_semantic_key(profile(name)));
+            assert_eq!(keys[8], casts_semantic_key(profile(name)));
+            assert_eq!(keys[9], named_semantic_key(profile(name)));
+            assert_eq!(keys[10], declarations_semantic_key(profile(name)));
+            assert_eq!(keys[11], structure_semantic_key(profile(name)));
+            assert_eq!(keys[12], inferred_semantic_key(profile(name)));
+            assert_eq!(keys[13], readable_semantic_key(profile(name)));
+            assert_eq!(keys[14], latest);
+            assert_eq!(keys[15], literal);
+            assert_eq!(keys[16], qualified);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &qualified).unwrap()
@@ -7704,28 +7999,29 @@ mod tests {
                 typed.semantic_profile
             );
             assert_eq!(latest.callee_sources, typed.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
             // The v125 discovery-marked keys (ELF x86-64 v98 here) come
             // first and after the named-types, readable-declarations,
             // readable-structure, inferred-types and readable-text keys.
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), typed_newest_key(profile(name)));
+                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), structs_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), casts_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), named_newest_key(profile(name)));
+                assert_eq!(keys.remove(10), declarations_newest_key(profile(name)));
+                assert_eq!(keys.remove(11), structure_newest_key(profile(name)));
+                assert_eq!(keys.remove(12), inferred_newest_key(profile(name)));
+                assert_eq!(keys.remove(13), readable_newest_key(profile(name)));
+                assert_eq!(keys.remove(14), typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[12], latest);
-            assert_eq!(keys[13], typed);
+            assert_eq!(keys[13], latest);
+            assert_eq!(keys[14], typed);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &typed).unwrap()
@@ -7755,25 +8051,26 @@ mod tests {
                 readable.semantic_profile
             );
             assert_eq!(latest.callee_sources, readable.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), typed_newest_key(profile(name)));
+                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), structs_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), casts_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), named_newest_key(profile(name)));
+                assert_eq!(keys.remove(10), declarations_newest_key(profile(name)));
+                assert_eq!(keys.remove(11), structure_newest_key(profile(name)));
+                assert_eq!(keys.remove(12), inferred_newest_key(profile(name)));
+                assert_eq!(keys.remove(13), readable_newest_key(profile(name)));
+                assert_eq!(keys.remove(14), typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[11], latest);
-            assert_eq!(keys[12], readable);
+            assert_eq!(keys[12], latest);
+            assert_eq!(keys[13], readable);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &readable).unwrap()
@@ -7804,25 +8101,26 @@ mod tests {
                 inferred.semantic_profile
             );
             assert_ne!(latest.callee_sources, inferred.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), typed_newest_key(profile(name)));
+                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), structs_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), casts_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), named_newest_key(profile(name)));
+                assert_eq!(keys.remove(10), declarations_newest_key(profile(name)));
+                assert_eq!(keys.remove(11), structure_newest_key(profile(name)));
+                assert_eq!(keys.remove(12), inferred_newest_key(profile(name)));
+                assert_eq!(keys.remove(13), readable_newest_key(profile(name)));
+                assert_eq!(keys.remove(14), typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[10], latest);
-            assert_eq!(keys[11], inferred);
+            assert_eq!(keys[11], latest);
+            assert_eq!(keys[12], inferred);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &inferred).unwrap()
@@ -7853,25 +8151,26 @@ mod tests {
                 structure.semantic_profile
             );
             assert_eq!(latest.callee_sources, structure.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), typed_newest_key(profile(name)));
+                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), structs_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), casts_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), named_newest_key(profile(name)));
+                assert_eq!(keys.remove(10), declarations_newest_key(profile(name)));
+                assert_eq!(keys.remove(11), structure_newest_key(profile(name)));
+                assert_eq!(keys.remove(12), inferred_newest_key(profile(name)));
+                assert_eq!(keys.remove(13), readable_newest_key(profile(name)));
+                assert_eq!(keys.remove(14), typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[9], latest);
-            assert_eq!(keys[10], structure);
+            assert_eq!(keys[10], latest);
+            assert_eq!(keys[11], structure);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &structure).unwrap()
@@ -7902,25 +8201,26 @@ mod tests {
                 declarations.semantic_profile
             );
             assert_eq!(latest.callee_sources, declarations.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), typed_newest_key(profile(name)));
+                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), structs_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), casts_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), named_newest_key(profile(name)));
+                assert_eq!(keys.remove(10), declarations_newest_key(profile(name)));
+                assert_eq!(keys.remove(11), structure_newest_key(profile(name)));
+                assert_eq!(keys.remove(12), inferred_newest_key(profile(name)));
+                assert_eq!(keys.remove(13), readable_newest_key(profile(name)));
+                assert_eq!(keys.remove(14), typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[8], latest);
-            assert_eq!(keys[9], declarations);
+            assert_eq!(keys[9], latest);
+            assert_eq!(keys[10], declarations);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &declarations).unwrap()
@@ -7951,25 +8251,26 @@ mod tests {
                 named.semantic_profile
             );
             assert_eq!(latest.callee_sources, named.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), typed_newest_key(profile(name)));
+                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), structs_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), casts_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), named_newest_key(profile(name)));
+                assert_eq!(keys.remove(10), declarations_newest_key(profile(name)));
+                assert_eq!(keys.remove(11), structure_newest_key(profile(name)));
+                assert_eq!(keys.remove(12), inferred_newest_key(profile(name)));
+                assert_eq!(keys.remove(13), readable_newest_key(profile(name)));
+                assert_eq!(keys.remove(14), typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[7], latest);
-            assert_eq!(keys[8], named);
+            assert_eq!(keys[8], latest);
+            assert_eq!(keys[9], named);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &named).unwrap()
@@ -8000,25 +8301,26 @@ mod tests {
                 casts.semantic_profile
             );
             assert_eq!(latest.callee_sources, casts.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), typed_newest_key(profile(name)));
+                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), structs_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), casts_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), named_newest_key(profile(name)));
+                assert_eq!(keys.remove(10), declarations_newest_key(profile(name)));
+                assert_eq!(keys.remove(11), structure_newest_key(profile(name)));
+                assert_eq!(keys.remove(12), inferred_newest_key(profile(name)));
+                assert_eq!(keys.remove(13), readable_newest_key(profile(name)));
+                assert_eq!(keys.remove(14), typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[6], latest);
-            assert_eq!(keys[7], casts);
+            assert_eq!(keys[7], latest);
+            assert_eq!(keys[8], casts);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &casts).unwrap()
@@ -8049,25 +8351,26 @@ mod tests {
                 structs.semantic_profile
             );
             assert_eq!(latest.callee_sources, structs.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), propagated_newest_key(profile(name)));
-                assert_eq!(keys.remove(6), structs_newest_key(profile(name)));
-                assert_eq!(keys.remove(7), casts_newest_key(profile(name)));
-                assert_eq!(keys.remove(8), named_newest_key(profile(name)));
-                assert_eq!(keys.remove(9), declarations_newest_key(profile(name)));
-                assert_eq!(keys.remove(10), structure_newest_key(profile(name)));
-                assert_eq!(keys.remove(11), inferred_newest_key(profile(name)));
-                assert_eq!(keys.remove(12), readable_newest_key(profile(name)));
-                assert_eq!(keys.remove(13), typed_newest_key(profile(name)));
+                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(7), structs_newest_key(profile(name)));
+                assert_eq!(keys.remove(8), casts_newest_key(profile(name)));
+                assert_eq!(keys.remove(9), named_newest_key(profile(name)));
+                assert_eq!(keys.remove(10), declarations_newest_key(profile(name)));
+                assert_eq!(keys.remove(11), structure_newest_key(profile(name)));
+                assert_eq!(keys.remove(12), inferred_newest_key(profile(name)));
+                assert_eq!(keys.remove(13), readable_newest_key(profile(name)));
+                assert_eq!(keys.remove(14), typed_newest_key(profile(name)));
             }
-            assert_eq!(keys[5], latest);
-            assert_eq!(keys[6], structs);
+            assert_eq!(keys[6], latest);
+            assert_eq!(keys[7], structs);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &structs).unwrap()
@@ -8100,17 +8403,18 @@ mod tests {
                 propagated.semantic_profile
             );
             assert_ne!(callee.callee_sources, propagated.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), callee_newest_key(profile(name)));
-                assert_eq!(keys.remove(5), propagated_newest_key(profile(name)));
+                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(6), propagated_newest_key(profile(name)));
             }
-            assert_eq!(keys[4], callee);
-            assert_eq!(keys[5], propagated);
+            assert_eq!(keys[5], callee);
+            assert_eq!(keys[6], propagated);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &callee).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &propagated).unwrap()
@@ -8141,16 +8445,17 @@ mod tests {
                 callee.semantic_profile
             );
             assert_eq!(latest.callee_sources, callee.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), array_newest_key(profile(name)));
-                assert_eq!(keys.remove(4), callee_newest_key(profile(name)));
+                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(5), callee_newest_key(profile(name)));
             }
-            assert_eq!(keys[3], latest);
-            assert_eq!(keys[4], callee);
+            assert_eq!(keys[4], latest);
+            assert_eq!(keys[5], callee);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &callee).unwrap()
@@ -8180,15 +8485,16 @@ mod tests {
                 array.semantic_profile
             );
             assert_eq!(latest.callee_sources, array.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
-                assert_eq!(keys.remove(3), array_newest_key(profile(name)));
+                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(4), array_newest_key(profile(name)));
             }
-            assert_eq!(keys[2], latest);
-            assert_eq!(keys[3], array);
+            assert_eq!(keys[3], latest);
+            assert_eq!(keys[4], array);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &array).unwrap()
@@ -8217,14 +8523,15 @@ mod tests {
                 cast_types.semantic_profile
             );
             assert_ne!(latest.callee_sources, cast_types.callee_sources);
-            let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
-                assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), names_newest_key(profile(name)));
-                assert_eq!(keys.remove(2), cast_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
+                assert_eq!(keys.remove(3), cast_types_newest_key(profile(name)));
             }
-            assert_eq!(keys[1], latest);
-            assert_eq!(keys[2], cast_types);
+            assert_eq!(keys[2], latest);
+            assert_eq!(keys[3], cast_types);
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
                 profile_id_for(DiscoveryLimits::default(), &cast_types).unwrap()
@@ -8232,9 +8539,9 @@ mod tests {
         }
     }
 
-    /// New plans print the return-types layer over names; the names key
-    /// stays findable, with its own sweep id, and the layer asks the callee
-    /// source a new question, so the callee sources take its own digest.
+    /// The return-types layer over names; the names key stays findable,
+    /// with its own sweep id, and the layer asks the callee source a new
+    /// question, so the callee sources take its own digest.
     #[test]
     fn new_plans_print_return_types_and_the_names_key_stays_findable() {
         for name in [
@@ -8243,26 +8550,117 @@ mod tests {
             MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
             MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
         ] {
-            let latest = latest_semantic_key(profile(name));
+            let returns = return_types_semantic_key(profile(name));
             let names = names_semantic_key(profile(name));
-            assert_eq!(latest.name, names.name);
-            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            assert_eq!(returns.name, names.name);
+            let semantic = semantic_profiles::profile(returns.semantic_profile).unwrap();
             assert!(semantic.has_return_types() && semantic.has_names());
+            assert!(!semantic.has_use_types());
             assert_eq!(
                 semantic_profiles::without_return_types(semantic).id,
                 names.semantic_profile
             );
-            assert_ne!(latest.callee_sources, names.callee_sources);
+            assert_ne!(returns.callee_sources, names.callee_sources);
+            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
+            if name == READABLE_SWEEP_PROFILE {
+                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(2), names_newest_key(profile(name)));
+            }
+            assert_eq!(keys[1], returns);
+            assert_eq!(keys[2], names);
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &returns).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &names).unwrap()
+            );
+        }
+    }
+
+    /// The use-types layer over return types; the
+    /// return-types key stays findable, with its own sweep id. The callee
+    /// sources keep the return-types digest although the layer asks the
+    /// callee source new questions (the Microsoft x64 run-time routines,
+    /// the Mach-O import pointer slots and constant data):
+    /// `use_types_semantic_key` says why no digest suffix marks them.
+    #[test]
+    fn the_use_types_key_prints_use_types_and_the_return_types_key_stays_findable() {
+        for name in [
+            PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE,
+            READABLE_SWEEP_PROFILE,
+            MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
+            MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
+        ] {
+            let latest = use_types_semantic_key(profile(name));
+            let returns = return_types_semantic_key(profile(name));
+            assert_eq!(latest.name, returns.name);
+            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            assert!(semantic.has_use_types() && semantic.has_return_types());
+            assert!(!semantic.has_mba_add());
+            assert_eq!(
+                semantic_profiles::without_use_types(semantic).id,
+                returns.semantic_profile
+            );
+            assert_eq!(latest.callee_sources, returns.callee_sources);
+            let mut keys: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
+            if name == READABLE_SWEEP_PROFILE {
+                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
+                assert_eq!(keys.remove(1), return_types_newest_key(profile(name)));
+            }
+            assert_eq!(keys[0], latest);
+            assert_eq!(keys[1], returns);
+            assert_ne!(
+                profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
+                profile_id_for(DiscoveryLimits::default(), &returns).unwrap()
+            );
+        }
+    }
+
+    /// New plans print the mixed Boolean-arithmetic layer over use types;
+    /// the use-types key stays findable, with its own sweep id, and every
+    /// older key follows it in the order it had. The layer asks the callee
+    /// source nothing, so the callee sources keep the use-types digest.
+    #[test]
+    fn new_plans_recover_additions_and_the_use_types_key_stays_findable() {
+        for name in [
+            PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE,
+            READABLE_SWEEP_PROFILE,
+            MACHO_AARCH64_CALLEE_WRITES_SWEEP_PROFILE,
+            MACHO_AARCH64_OBJC_MESSAGES_SWEEP_PROFILE,
+        ] {
+            let latest = latest_semantic_key(profile(name));
+            let uses = use_types_semantic_key(profile(name));
+            assert_eq!(latest.name, uses.name);
+            let semantic = semantic_profiles::profile(latest.semantic_profile).unwrap();
+            assert!(semantic.has_mba_add() && semantic.has_use_types());
+            assert_eq!(
+                semantic_profiles::without_mba_add(semantic).id,
+                uses.semantic_profile
+            );
+            assert_eq!(latest.semantic_profile, uses.semantic_profile | (1 << 38));
+            assert_eq!(latest.callee_sources, uses.callee_sources);
+            // Only the semantic profile differs.
+            let mut below = latest.clone();
+            below.semantic_profile = uses.semantic_profile;
+            assert_eq!(below, uses);
             let mut keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
             if name == READABLE_SWEEP_PROFILE {
                 assert_eq!(keys.remove(0), newest_key(profile(name)));
-                assert_eq!(keys.remove(1), names_newest_key(profile(name)));
+                assert_ne!(newest_key(profile(name)), latest);
+            } else {
+                assert_eq!(newest_key(profile(name)), latest);
             }
-            assert_eq!(keys[0], latest);
-            assert_eq!(keys[1], names);
+            assert_eq!(keys.remove(0), latest);
+            // Every earlier key, as it was listed before the layer.
+            let older: Vec<ProfileKey> = use_types_and_older_keys(profile(name)).collect();
+            assert_eq!(keys, older);
+            if name == READABLE_SWEEP_PROFILE {
+                assert_eq!(keys.remove(0), use_types_newest_key(profile(name)));
+            }
+            assert_eq!(keys[0], uses);
+            assert!(!keys.contains(&latest));
             assert_ne!(
                 profile_id_for(DiscoveryLimits::default(), &latest).unwrap(),
-                profile_id_for(DiscoveryLimits::default(), &names).unwrap()
+                profile_id_for(DiscoveryLimits::default(), &uses).unwrap()
             );
         }
     }
@@ -8285,15 +8683,32 @@ mod tests {
                 profile_id_for(limits, &latest)?
             );
             // Earlier plans stay findable after the marked key.
-            let keys: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
-            assert_eq!(keys[0], newest);
-            assert_eq!(keys[1], latest);
+            let all: Vec<ProfileKey> = detached_semantic_keys(profile(name)).collect();
+            assert_eq!(all[0], newest);
+            assert_eq!(all[1], latest);
+            // A v125 plan made before the mixed Boolean-arithmetic layer:
+            // the use-types key with the marker.
+            let keys = &all[2..];
+            let uses = use_types_newest_key(profile(name));
+            assert_eq!(uses.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
+            assert_eq!(keys[0], uses);
+            assert_eq!(keys[1], use_types_semantic_key(profile(name)));
+            assert_ne!(
+                profile_id_for(limits, &newest)?,
+                profile_id_for(limits, &uses)?
+            );
+            // A v125 plan made before the use-types layer: the
+            // return-types key with the marker.
+            let returns = return_types_newest_key(profile(name));
+            assert_eq!(returns.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
+            assert_eq!(keys[2], returns);
+            assert_eq!(keys[3], return_types_semantic_key(profile(name)));
             // A v125 plan made before the return-types layer: the names
             // key with the marker.
             let names = names_newest_key(profile(name));
             assert_eq!(names.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[2], names);
-            assert_eq!(keys[3], names_semantic_key(profile(name)));
+            assert_eq!(keys[4], names);
+            assert_eq!(keys[5], names_semantic_key(profile(name)));
             // A v125 plan made before the names layer: the cast-types
             // key with the marker.
             let cast_types = cast_types_newest_key(profile(name));
@@ -8301,20 +8716,20 @@ mod tests {
                 cast_types.discovery.as_deref(),
                 Some(STUB_PADDING_DISCOVERY)
             );
-            assert_eq!(keys[4], cast_types);
-            assert_eq!(keys[5], cast_types_semantic_key(profile(name)));
+            assert_eq!(keys[6], cast_types);
+            assert_eq!(keys[7], cast_types_semantic_key(profile(name)));
             // A v125 plan made before the cast-types layer: the array-types
             // key with the marker.
             let array = array_newest_key(profile(name));
             assert_eq!(array.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[6], array);
-            assert_eq!(keys[7], array_semantic_key(profile(name)));
+            assert_eq!(keys[8], array);
+            assert_eq!(keys[9], array_semantic_key(profile(name)));
             // A v125 plan made before the array-types layer: the
             // callee-types key with the marker.
             let callee = callee_newest_key(profile(name));
             assert_eq!(callee.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[8], callee);
-            assert_eq!(keys[9], callee_semantic_key(profile(name)));
+            assert_eq!(keys[10], callee);
+            assert_eq!(keys[11], callee_semantic_key(profile(name)));
             // A v125 plan made before the callee-types layer: the
             // propagated-types key with the marker; then one made before the
             // propagated-types layer: the
@@ -8328,50 +8743,50 @@ mod tests {
                 propagated.discovery.as_deref(),
                 Some(STUB_PADDING_DISCOVERY)
             );
-            assert_eq!(keys[10], propagated);
-            assert_eq!(keys[11], propagated_semantic_key(profile(name)));
+            assert_eq!(keys[12], propagated);
+            assert_eq!(keys[13], propagated_semantic_key(profile(name)));
             let structs = structs_newest_key(profile(name));
             assert_eq!(structs.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[12], structs);
-            assert_eq!(keys[13], structs_semantic_key(profile(name)));
+            assert_eq!(keys[14], structs);
+            assert_eq!(keys[15], structs_semantic_key(profile(name)));
             let casts = casts_newest_key(profile(name));
             assert_eq!(casts.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[14], casts);
-            assert_eq!(keys[15], casts_semantic_key(profile(name)));
+            assert_eq!(keys[16], casts);
+            assert_eq!(keys[17], casts_semantic_key(profile(name)));
             let named = named_newest_key(profile(name));
             assert_eq!(named.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[16], named);
-            assert_eq!(keys[17], named_semantic_key(profile(name)));
+            assert_eq!(keys[18], named);
+            assert_eq!(keys[19], named_semantic_key(profile(name)));
             let declarations = declarations_newest_key(profile(name));
             assert_eq!(
                 declarations.discovery.as_deref(),
                 Some(STUB_PADDING_DISCOVERY)
             );
-            assert_eq!(keys[18], declarations);
-            assert_eq!(keys[19], declarations_semantic_key(profile(name)));
+            assert_eq!(keys[20], declarations);
+            assert_eq!(keys[21], declarations_semantic_key(profile(name)));
             let structure = structure_newest_key(profile(name));
             assert_eq!(structure.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[20], structure);
-            assert_eq!(keys[21], structure_semantic_key(profile(name)));
+            assert_eq!(keys[22], structure);
+            assert_eq!(keys[23], structure_semantic_key(profile(name)));
             let inferred = inferred_newest_key(profile(name));
             assert_eq!(inferred.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[22], inferred);
-            assert_eq!(keys[23], inferred_semantic_key(profile(name)));
+            assert_eq!(keys[24], inferred);
+            assert_eq!(keys[25], inferred_semantic_key(profile(name)));
             let readable = readable_newest_key(profile(name));
             assert_eq!(readable.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[24], readable);
-            assert_eq!(keys[25], readable_semantic_key(profile(name)));
+            assert_eq!(keys[26], readable);
+            assert_eq!(keys[27], readable_semantic_key(profile(name)));
             let typed = typed_newest_key(profile(name));
             assert_eq!(typed.discovery.as_deref(), Some(STUB_PADDING_DISCOVERY));
-            assert_eq!(keys[26], typed);
-            assert_eq!(keys[27], typed_semantic_key(profile(name)));
+            assert_eq!(keys[28], typed);
+            assert_eq!(keys[29], typed_semantic_key(profile(name)));
             assert!(
                 [
                     &keys[1], &keys[3], &keys[5], &keys[7], &keys[9], &keys[11], &keys[13],
-                    &keys[15], &keys[17], &keys[19], &keys[21], &keys[23], &keys[25]
+                    &keys[15], &keys[17], &keys[19], &keys[21], &keys[23], &keys[25], &keys[27],
                 ]
                 .into_iter()
-                .chain(&keys[27..])
+                .chain(&keys[29..])
                 .all(|key| key.discovery.is_none())
             );
             // The key round-trips through a sealed plan's JSON.
@@ -8402,20 +8817,21 @@ mod tests {
         let fixture = Fixture::build(62);
         let limits = DiscoveryLimits::default();
         let default = fixture.prepare();
-        // New plans carry the v125 discovery marker over v98's latest key.
+        // New plans carry the v125 discovery marker over v126's latest key.
         assert_eq!(
-            default.sweep_id,
-            profile_id_for(limits, &newest_key(profile(READABLE_SWEEP_PROFILE)))?
-        );
-        assert_ne!(
             default.sweep_id,
             profile_id_for(
                 limits,
-                &latest_semantic_key(profile(READABLE_SWEEP_PROFILE))
+                &newest_key(profile(ELF_X64_FLOAT_VALUES_SWEEP_PROFILE))
             )?
         );
-        let previous = prior_semantic_key(profile(READABLE_SWEEP_PROFILE));
-        assert_ne!(default.sweep_id, profile_id_for(limits, &previous)?);
+        assert!(ELF_X64_FLOAT_VALUES_SWEEP_PROFILE.ends_with("+image-sweep-v126"));
+        assert_eq!(
+            newest_key(profile(ELF_X64_FLOAT_VALUES_SWEEP_PROFILE))
+                .discovery
+                .as_deref(),
+            Some(STUB_PADDING_DISCOVERY)
+        );
         assert!(READABLE_SWEEP_PROFILE.ends_with("+image-sweep-v98"));
         let runner = SweepRunner::open(&fixture.root, &fixture.binary_id, &default.sweep_id)?;
         assert!(runner.writable && runner.batched);
@@ -8436,16 +8852,15 @@ mod tests {
         expected.name = v98.name.clone();
         expected.semantic_profile = v98.semantic_profile;
         assert_eq!(v98, expected);
-        // The graphs are v70's; the pseudocode is the readable twin's.
-        let old = fixture.prepare_profile(SWEEP_PROFILE);
-        assert_eq!(
-            run_sweep_slice(&fixture.root, &fixture.binary_id, &old.sweep_id, 8)?.pending,
-            0
-        );
-        assert_eq!(
-            run_sweep_slice(&fixture.root, &fixture.binary_id, &default.sweep_id, 8)?.pending,
-            0
-        );
+        // The graphs are v98's; the pseudocode is row 83's. v98 keeps its
+        // key and its planned rows.
+        let old = fixture.prepare_profile(READABLE_SWEEP_PROFILE);
+        for id in [&old.sweep_id, &default.sweep_id] {
+            assert_eq!(
+                run_sweep_slice(&fixture.root, &fixture.binary_id, id, 8)?.pending,
+                0
+            );
+        }
         let rows = |id: &str| -> Result<Vec<SweepResult>> {
             Ok(
                 read_sweep_page(&fixture.root, &fixture.binary_id, id, 0, 8)?
@@ -8458,9 +8873,21 @@ mod tests {
         let (old_rows, new_rows) = (rows(&old.sweep_id)?, rows(&default.sweep_id)?);
         assert_eq!(old_rows.len(), new_rows.len());
         for (old, new) in old_rows.iter().zip(&new_rows) {
-            assert_eq!(old.status, new.status);
             assert_eq!(old.graph_artifact_id, new.graph_artifact_id);
             assert_ne!(old.decompilation_artifact_id, new.decompilation_artifact_id);
+            // Row 83 reports a floating-point value that reaches a return
+            // without being shown (here the entry value of a bare return) or
+            // a call argument it does not place; it never makes a row more
+            // complete than v98 did.
+            assert!(
+                new.status == old.status
+                    || (old.status == SweepResultStatus::Complete
+                        && new.status == SweepResultStatus::Partial),
+                "{:#x}: {:?} -> {:?}",
+                old.address,
+                old.status,
+                new.status
+            );
         }
         Ok(())
     }
@@ -8513,6 +8940,59 @@ mod tests {
         assert!(after.2.contains("sub_1007(?)"), "{}", after.2);
         assert_eq!(read(&archived.sweep_id)?, before);
         assert_eq!(fixture.prepare().sweep_id, current.sweep_id);
+        Ok(())
+    }
+
+    #[test]
+    fn a_float_return_survives_in_the_durable_sweep_of_an_elf_x86_64_image() -> Result<()> {
+        // cvtsi2sd xmm0, edi; ret: a System V AMD64 double return.
+        let fixture = Fixture::build_with_code(62, &[0xf2, 0x0f, 0x2a, 0xc7, 0xc3]);
+        let current = fixture.prepare();
+        let archived = fixture.prepare_profile(READABLE_SWEEP_PROFILE);
+        let read = |id: &str| -> Result<(SweepResultStatus, DecompilationStatus, String)> {
+            assert_eq!(
+                run_sweep_slice(&fixture.root, &fixture.binary_id, id, 8)?.pending,
+                0
+            );
+            let row = read_sweep_page(&fixture.root, &fixture.binary_id, id, 0, 8)?
+                .entries
+                .into_iter()
+                .find(|row| row.candidate.address == 0x1000)
+                .and_then(|row| row.result)
+                .context("missing sweep entry")?;
+            let decomp = row
+                .decompilation_artifact_id
+                .context("missing pseudocode")?;
+            let page = crate::decomp_store::read_decompilation_page(
+                &fixture.root,
+                &fixture.binary_id,
+                row.address,
+                &decomp,
+                0,
+                128,
+            )?;
+            let text = page
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            Ok((row.status, page.artifact.status, text))
+        };
+        let (old_status, old_decompilation, old_text) = read(&archived.sweep_id)?;
+        assert_eq!(old_status, SweepResultStatus::Complete);
+        assert_eq!(old_decompilation, DecompilationStatus::Complete);
+        assert!(old_text.contains("void "), "{old_text}");
+        assert!(!old_text.contains("/*double*/"), "{old_text}");
+        let (new_status, new_decompilation, new_text) = read(&current.sweep_id)?;
+        assert_eq!(new_status, SweepResultStatus::Complete);
+        assert_eq!(new_decompilation, DecompilationStatus::Complete);
+        assert!(new_text.contains("/*double*/"), "{new_text}");
+        // The stored artifact, read again, is the one the sweep wrote.
+        assert_eq!(
+            read(&current.sweep_id)?,
+            (new_status, new_decompilation, new_text)
+        );
         Ok(())
     }
 

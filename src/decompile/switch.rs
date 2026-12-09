@@ -28,6 +28,7 @@ use crate::ir::BinaryOp;
 use crate::jump_table::{JumpTableEvidence, SelectorProof};
 
 use super::hir::{BlockId, Function, Op, Pred, Terminator, ValueId};
+use super::id_hash::IdMap;
 
 /// Most selector values one recovered switch covers.
 pub const MAX_CASES: u64 = 1024;
@@ -52,7 +53,7 @@ pub struct Switch {
 }
 
 /// The switches of a function, by dispatch block.
-pub type Switches = HashMap<BlockId, Switch>;
+pub type Switches = IdMap<BlockId, Switch>;
 
 fn mask(bits: u16) -> u128 {
     if bits >= 128 {
@@ -184,7 +185,7 @@ struct Evaluate<'a> {
     /// The table bytes read so far, by address.
     read: BTreeMap<u64, u8>,
     nodes: usize,
-    memo: HashMap<ValueId, u128>,
+    memo: IdMap<ValueId, u128>,
 }
 
 impl Evaluate<'_> {
@@ -331,7 +332,7 @@ fn recover_one(
             table: &table,
             read: std::mem::take(&mut read),
             nodes: 0,
-            memo: HashMap::new(),
+            memo: Default::default(),
         };
         let address = evaluate.eval(*target)?;
         read = evaluate.read;
@@ -355,7 +356,7 @@ fn recover_one(
 
 /// The switches of a function from the jump tables of its graph.
 pub fn recover(function: &Function, jump_tables: &[(u64, JumpTableEvidence)]) -> Switches {
-    let mut switches = Switches::new();
+    let mut switches = Default::default();
     if jump_tables.is_empty() {
         return switches;
     }

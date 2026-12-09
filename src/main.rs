@@ -2,10 +2,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 use clap::builder::{PathBufValueParser, TypedValueParser};
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 use zword::capsule::bootstrap;
 use zword::{
     analysis, apfs, artifact, cil_pseudocode_store, cil_store, cil_sweep, decomp_store, decompile,
@@ -31,7 +31,7 @@ const VERSION: &str = concat!(
     name = "zword",
     version = VERSION,
     about = "Fast, low-resource reverse engineering for agents: inspect, find, decompile and cross-reference binaries",
-    after_help = "Start here (a path is imported on first use; no sweep needed):\n  zword inspect <file>\n  zword find-function <file> <name> [--contains]\n  zword decompile <file> <name-or-0xaddress> --text\n  zword callers <file> <name-or-0xaddress>\n  zword find-string <file> <text>\n\nResults are JSON on stdout. Inferred fields are labelled; partial, unsupported and failed states are explicit.\nThe store defaults to ./.zword. For agents, run zword-mcp (see docs/quickstart-agents.md)."
+    after_help = "Start here (a path is imported on first use; no sweep needed):\n  zword inspect <file>\n  zword find-function <file> <name> [--contains]\n  zword decompile <file> <name-or-0xaddress> --text\n  zword callers <file> <name-or-0xaddress>\n  zword find-string <file> <text>\n\nResults are JSON on stdout. Inferred fields are labelled; partial, unsupported and failed states are explicit.\nThe store defaults to ./.zword. For agents, run zword-mcp (see docs/quickstart-agents.md).\nWindows: --strict-path-trust (or ZWORD_STRICT_PATH_TRUST=1), given with any command, refuses a store or\noutput folder whose parent folders another account can change (docs/install.md)."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -382,6 +382,12 @@ struct OneCallTarget {
     /// or the input's directory).
     #[arg(long)]
     no_pdb: bool,
+    /// Decompile without loading debug info automatically: neither the
+    /// DWARF an ELF carries in its own sections nor a PE's matching PDB.
+    /// Debug info imported before (`zword types-load`) still applies;
+    /// `--no-types` hides it.
+    #[arg(long)]
+    no_debug_info: bool,
     /// The pseudocode budget of a decompile answer, for annotated lines.
     #[arg(skip)]
     annotated_bytes: Option<usize>,
@@ -396,6 +402,11 @@ impl OneCallTarget {
         input: Option<&str>,
     ) -> Option<serde_json::Value> {
         use zword::types::symbols;
+        if self.no_debug_info {
+            return Some(zword::types::embedded::disabled(
+                "--no-debug-info: no PDB was searched for or loaded",
+            ));
+        }
         if self.no_pdb {
             return Some(symbols::disabled());
         }
@@ -409,6 +420,17 @@ impl OneCallTarget {
             import_roots: Vec::new(),
         };
         symbols::auto_load(session, &search, &self.store)
+    }
+
+    /// The `debug_info` block of a decompile: load the DWARF an ELF carries
+    /// in its own sections, once. `None` for a binary without any.
+    fn auto_debug_info(&self, session: &onecall::Session<'_>) -> Option<serde_json::Value> {
+        if self.no_debug_info {
+            return Some(zword::types::embedded::disabled(
+                "--no-debug-info: the binary's own DWARF was not loaded",
+            ));
+        }
+        zword::types::embedded::auto_load(session)
     }
 
     /// Resolve the target, run one task, and print its JSON result with the
@@ -494,9 +516,12 @@ impl OneCallTarget {
             "command": std::env::args().collect::<Vec<_>>(),
             "note": "Run the same command again. Passing binary_id instead of a path skips the path check.",
         });
-        let pdb = match shape {
-            Some((onecall::Tool::Decompile, _)) => self.auto_pdb(&session, target.path.as_deref()),
-            _ => None,
+        let (pdb, debug_info) = match shape {
+            Some((onecall::Tool::Decompile, _)) => (
+                self.auto_pdb(&session, target.path.as_deref()),
+                self.auto_debug_info(&session),
+            ),
+            _ => (None, None),
         };
         let mut result = task(&session)?;
         if target.path.is_some() {
@@ -529,6 +554,10 @@ impl OneCallTarget {
             };
             if let Some(pdb) = pdb {
                 result["pdb"] = zword::types::symbols::shown(pdb, detail == onecall::Detail::Brief);
+            }
+            if let Some(block) = debug_info {
+                result["debug_info"] =
+                    zword::types::embedded::shown(block, detail == onecall::Detail::Brief);
             }
         }
         if print(&result) {
@@ -1705,8 +1734,9 @@ enum Command {
         target: OneCallTarget,
         #[command(flatten)]
         detail: DetailArgument,
-        #[command(flatten)]
-        function: FunctionArgument,
+        /// A name, or an address written with 0x. An address may be anywhere
+        /// inside the function. Omit with --entry or --export.
+        function: Option<String>,
         /// First pseudocode line to return.
         #[arg(long, default_value_t = 0)]
         offset: usize,
@@ -1719,6 +1749,13 @@ enum Command {
         /// Treat an address as a function start without building the index.
         #[arg(long)]
         assume_entry: bool,
+        /// Decompile the image's entry point instead of a named function.
+        #[arg(long, conflicts_with_all = ["function", "export"])]
+        entry: bool,
+        /// Decompile the PE export with this exact, case-sensitive name from a
+        /// linked PE image instead of a named function.
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["function", "entry"])]
+        export: Option<String>,
         /// Print only the pseudocode text instead of the JSON result.
         #[arg(long)]
         text: bool,
@@ -2259,7 +2296,7 @@ fn parse_full_command(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 fn parse_native_store_command(args: &[OsString], root: &Path) -> (Command, Option<PathBuf>) {
     let root = root.to_owned();
     parse_full_command(args, move || native_store_command(Cli::command(), &root))
@@ -2288,7 +2325,7 @@ fn selected_store(matches: &ArgMatches) -> Option<&PathBuf> {
         .or_else(|| matches.try_get_one::<PathBuf>("store").ok().flatten())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 fn native_store_command(cli: clap::Command, root: &Path) -> clap::Command {
     cli.mut_args(|arg| {
         if arg.get_id().as_str() == "store" {
@@ -2308,10 +2345,61 @@ fn parse_focused_args<T: Args>(args: impl Iterator<Item = std::ffi::OsString>) -
     T::from_arg_matches_mut(&mut matches).ok()
 }
 
+/// Take `--strict-path-trust` out of the arguments, wherever it stands
+/// before a `--`, and say whether it was there. It is a start-up switch of
+/// the Windows folder check, not an option of one command.
+fn take_strict_path_trust(args: &mut Vec<OsString>) -> bool {
+    let flag = zword::windows_path_trust::principal::STRICT_FLAG;
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let before = args.len();
+    let mut index = 0;
+    args.retain(|arg| {
+        index += 1;
+        index > end || index == 1 || arg != flag
+    });
+    args.len() != before
+}
+
 fn main() {
-    let args: Vec<_> = std::env::args_os().collect();
+    let mut args: Vec<_> = std::env::args_os().collect();
+    // Windows: a store whose parents other accounts can change is held
+    // open while this process runs.
+    zword::store::trust::hold_store_roots();
+    // Strict path trust (Windows): fixed here from the command line and
+    // the environment, before anything opens the store.
+    let strict = take_strict_path_trust(&mut args);
+    if let Err(error) = zword::windows_path_trust::install_strict_path_trust(strict) {
+        println!(
+            "{}",
+            serde_json::json!({ "status": "error", "message": format!("{error:#}") })
+        );
+        std::process::exit(1);
+    }
+    // The operator override of the Windows access-control check comes from
+    // the environment only; say so when it is in effect.
+    match zword::windows_path_trust::operator_trusted_sids() {
+        Ok(sids) => {
+            if let Some(note) = zword::windows_path_trust::principal::override_note(sids) {
+                eprintln!("zword: {note}");
+            }
+        }
+        Err(error) => {
+            println!(
+                "{}",
+                serde_json::json!({ "status": "error", "message": format!("{error:#}") })
+            );
+            std::process::exit(1);
+        }
+    }
     let (command, store) = parse_command(&args);
     let result = run_with_store(command, store.as_deref(), &args);
+    // An access list entry of an orphaned SID was ignored: say which.
+    for note in zword::windows_path_trust::take_ignored_notes() {
+        eprintln!("zword: {note}");
+    }
     // A cache entry that named a missing or damaged pack was dropped and
     // the answer rendered again: say so beside the answer.
     for repair in zword::decomp_store::take_cache_repairs() {
@@ -2376,7 +2464,10 @@ fn run_with_store(
     let Some(requested) = requested else {
         return run(command);
     };
-    #[cfg(target_os = "linux")]
+    // Windows: the folder at the store path must be the one recorded for
+    // it when other accounts can change its parents.
+    zword::store::trust::admit_store_location(requested)?;
+    #[cfg(zword_linux)]
     if let Some(bootstrap) = bootstrap::probe(requested)? {
         return run_bootstrap_store(command, bootstrap, _args);
     }
@@ -2395,7 +2486,7 @@ fn run_with_store(
     run(command)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 fn run_bootstrap_store(
     command: Command,
     bootstrap: bootstrap::Bootstrap,
@@ -2422,14 +2513,14 @@ fn run_bootstrap_store(
 /// The environment variable that lets a command write into a received
 /// bootstrap wrapper (Bootstrap::hydrate_received). The user's explicit
 /// choice: what the wrapper holds never makes it writable.
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 const HYDRATE_RECEIVED_ENV: &str = "ZWORD_HYDRATE_RECEIVED";
 
 /// A writable native store for a command that changes the store: a wrapper
 /// this installation made is hydrated; a received one only when the user
 /// set [HYDRATE_RECEIVED_ENV] to 1, otherwise the command is refused (its
 /// readers still work read-only).
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 fn hydrate_for_writing(bootstrap: bootstrap::Bootstrap) -> Result<bootstrap::NativeLease> {
     if bootstrap.session_mode()? == bootstrap::SessionMode::Mutable {
         return bootstrap.hydrate();
@@ -2441,7 +2532,7 @@ fn hydrate_for_writing(bootstrap: bootstrap::Bootstrap) -> Result<bootstrap::Nat
     bootstrap.hydrate_received()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 fn export_bootstrap_store(
     mut args: SweepExportArgs,
     mut bootstrap: bootstrap::Bootstrap,
@@ -3786,7 +3877,7 @@ fn run(command: Command) -> Result<()> {
                 max_instructions,
                 max_scan_bytes,
             };
-            #[cfg(target_os = "linux")]
+            #[cfg(zword_linux)]
             if !std::env::var_os("ZWORD_BENCH_AUTO_CAPSULE_STORE").is_some_and(|value| value == "1")
                 && let Some(receipt) =
                     try_automatic_bootstrap(&binary_id, &store, &output, limits, &options)?
@@ -4234,15 +4325,25 @@ fn run(command: Command) -> Result<()> {
             max_bytes,
             evidence,
             assume_entry,
+            entry,
+            export,
             text,
         } => {
-            let subject = onecall::parse_subject(&function.function)?;
+            let special = entry || export.is_some();
+            anyhow::ensure!(
+                special != function.is_some(),
+                "--entry or --export takes no function argument, and a function is required otherwise"
+            );
+            let subject = function
+                .as_deref()
+                .map(onecall::parse_subject)
+                .transpose()?;
             let options = onecall::DecompileOptions {
                 offset,
                 max_bytes,
                 with_evidence: evidence,
                 compact_evidence: false,
-                assume_entry,
+                assume_entry: assume_entry || special,
                 // A brief answer shows no function row or index summary,
                 // so a declared start needs no function index.
                 tables_first: detail.detail()? == onecall::Detail::Brief,
@@ -4250,7 +4351,14 @@ fn run(command: Command) -> Result<()> {
             target.annotated_bytes = Some(max_bytes);
             let annotated = !target.no_annotations;
             let task = |session: &onecall::Session<'_>| {
-                zword::annotations::present::by_name(session, &subject, annotated, |subject| {
+                if entry {
+                    return onecall::decompile_image_entry(session, options);
+                }
+                if let Some(export) = export.as_deref() {
+                    return onecall::decompile_pe_export(session, export, options);
+                }
+                let subject = subject.as_ref().expect("a function argument");
+                zword::annotations::present::by_name(session, subject, annotated, |subject| {
                     onecall::decompile(session, subject, options)
                 })
             };
@@ -4756,7 +4864,7 @@ fn validate_sweep_export_output(output: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(zword_linux)]
 fn try_automatic_bootstrap(
     source: &str,
     root: &Path,
@@ -4814,7 +4922,7 @@ fn benchmark_cold_capsule(
     let workers = options.workers.unwrap_or_else(sweep::default_sweep_workers);
     let two_worker = workers == 2
         && std::env::var_os("ZWORD_BENCH_TWO_WORKER_CAPSULE").is_some_and(|value| value == "1");
-    if !cfg!(target_os = "linux")
+    if !cfg!(zword_linux)
         || std::env::var_os("ZWORD_BENCH_AUTO_CAPSULE_STORE").as_deref()
             != Some(std::ffi::OsStr::new("1"))
         || onecall::is_binary_id(source)
@@ -5117,7 +5225,7 @@ fn analyze_saved(
     )?))
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, zword_linux))]
 mod bootstrap_dispatch_tests {
     use super::*;
 

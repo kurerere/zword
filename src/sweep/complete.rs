@@ -754,6 +754,7 @@ impl SweepRunner {
             sync_sweep_plan(&self.root, &self.directory)?;
             let _ = self.synced_plan_path.set(());
         }
+        self.recover_in_flight()?;
         let started = Instant::now();
         let results = self.directory.join("results");
         let count = self.addresses.len();
@@ -1059,9 +1060,7 @@ impl SweepRunner {
                             && text.as_ref().is_some_and(|text| text.is_buffered())
                             && private_pack_pair(row, packs)
                     })
-                && sweep_results::scan_statuses_for_store(&self.root, &results, count)?
-                    .iter()
-                    .all(Option::is_none)
+                && self.scan_statuses(&results)?.iter().all(Option::is_none)
             {
                 let archive = export
                     .as_mut()
@@ -1317,7 +1316,7 @@ impl SweepRunner {
         let latest = if bulk_published {
             completed
         } else {
-            sweep_results::scan_statuses_for_store(&self.root, &results, count)?
+            self.scan_statuses(&results)?
         };
         let all_visible = latest.iter().all(Option::is_some);
         if all_visible {
@@ -1524,10 +1523,10 @@ impl SweepRunner {
         rows: &[(usize, SweepResult)],
         linked: usize,
     ) -> Result<Vec<sweep_results::StagedBatch>> {
-        rows.chunks(MAX_SWEEP_SLICE_CANDIDATES)
-            .skip(linked)
-            .map(|batch| sweep_results::stage_compressed_batch(results, batch))
-            .collect()
+        sweep_results::stage_compressed_batches(
+            results,
+            rows.chunks(MAX_SWEEP_SLICE_CANDIDATES).skip(linked),
+        )
     }
 
     fn publish_prepared_wave(
@@ -1968,8 +1967,7 @@ impl SweepRunner {
                 // suffix or directory barrier needs another attempt.
                 continue;
             }
-            let visible =
-                sweep_results::scan_statuses_for_store(&self.root, results, self.addresses.len())?;
+            let visible = self.scan_statuses(results)?;
             if rows.iter().all(|(index, _)| visible[*index].is_some())
                 && sync_directory(results).is_ok()
             {
@@ -2761,17 +2759,73 @@ mod tests {
         Ok(())
     }
 
+    /// A gate an analysis waits behind until the test opens it. Dropping
+    /// the gate opens it, so a failed assertion leaves no thread waiting.
+    struct Gate(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Gate {
+        fn new() -> Self {
+            Self(Arc::new((Mutex::new(false), Condvar::new())))
+        }
+
+        /// The wait for the analysis: it returns once the gate is open.
+        fn waiter(&self) -> impl Fn() + Send + Sync + 'static {
+            let gate = Arc::clone(&self.0);
+            move || {
+                let (open, opened) = &*gate;
+                let mut open = lock(open);
+                while !*open {
+                    open = opened.wait(open).unwrap_or_else(|error| error.into_inner());
+                }
+            }
+        }
+
+        fn open(&self) {
+            let (open, opened) = &*self.0;
+            *lock(open) = true;
+            opened.notify_all();
+        }
+    }
+
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            self.open();
+        }
+    }
+
+    /// Analyzes a small store of its own to completion, with no deadline.
+    ///
+    /// The first analysis in a process builds the tables every later one
+    /// shares, which takes about half a second in a debug build, and its
+    /// time is the time of the candidate that happens to be first. A test
+    /// that sets a per-candidate deadline calls this before its run and
+    /// sets the deadline far above what a candidate of the fixture then
+    /// takes (tens of milliseconds), so that the only candidate that
+    /// reaches it is the one the test holds behind a gate.
+    fn warm_up() {
+        let store = Store::new(1);
+        let runner = store.runner(None);
+        let options = SweepRunOptions {
+            workers: Some(1),
+            ..SweepRunOptions::default()
+        };
+        let report = store.complete(&runner, &options);
+        assert_eq!(report.stop_reason, SweepStopReason::Finished);
+        assert_eq!(report.progress.failed, 0);
+    }
+
     #[test]
     fn pipelined_export_records_an_expired_deadline() -> Result<()> {
+        warm_up();
         let store = Store::new(270);
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let worker_gate = Arc::clone(&gate);
+        // Candidate 5 stays in its analysis until the run has returned: its
+        // deadline expires whatever the machine is doing, and no other
+        // candidate waits for anything.
+        let gate = Gate::new();
+        let wait = gate.waiter();
         let runner = store.runner(Some(Arc::new(move |index| {
             if index == 5 {
-                let (released, ready) = &*worker_gate;
-                let _ = ready
-                    .wait_timeout_while(lock(released), Duration::from_secs(8), |flag| !*flag)
-                    .unwrap();
+                wait();
             }
             None
         })));
@@ -2779,15 +2833,13 @@ mod tests {
         let result = runner.run_to_completion_with_export(
             &SweepRunOptions {
                 workers: Some(4),
-                candidate_deadline: Some(Duration::from_millis(700)),
+                candidate_deadline: Some(Duration::from_secs(3)),
                 ..SweepRunOptions::default()
             },
             &mut |_| {},
             &output,
         );
-        let (released, ready) = &*gate;
-        *lock(released) = true;
-        ready.notify_one();
+        gate.open();
         let (report, staged) = result?;
         assert_eq!(report.stop_reason, SweepStopReason::Finished);
         assert_eq!(report.deadline_expired, 1);
@@ -2801,6 +2853,55 @@ mod tests {
 
     fn leaf_address(functions: usize, leaf: usize) -> u64 {
         BASE + (functions * 5 + 1 + leaf * 8) as u64
+    }
+
+    #[test]
+    fn an_empty_pack_commit_does_not_skip_the_ancestor_sync() -> Result<()> {
+        use crate::store::SYNCED_DIRECTORIES;
+
+        let store = Store::new(1);
+        let runner = store.runner(None);
+
+        // A group with no packs commits nothing and must not claim the
+        // ancestors are durable.
+        let mut empty = BatchWriter::new(&store.root, &store.binary_id)?;
+        let previous = SYNCED_DIRECTORIES.with(|trace| trace.replace(Some(Vec::new())));
+        runner.make_packs_durable(&[], Some(&mut empty))?;
+        let synced = SYNCED_DIRECTORIES.with(|trace| trace.replace(previous).unwrap());
+        assert!(synced.is_empty(), "empty commit synced {synced:?}");
+
+        // The first container syncs the leaf and its four ancestors. Off
+        // Unix, `sync_store_path` records only the leaf.
+        let first_expected = if cfg!(unix) { 5 } else { 1 };
+        let mut first = BatchWriter::new(&store.root, &store.binary_id)?;
+        first.append(crate::batch_pack::EntryEncoder::derived(
+            0x1000,
+            Kind::Graph,
+            [7; 32],
+            b"first",
+        ))?;
+        let previous = SYNCED_DIRECTORIES.with(|trace| trace.replace(Some(Vec::new())));
+        runner.make_packs_durable(&[], Some(&mut first))?;
+        let synced = SYNCED_DIRECTORIES.with(|trace| trace.replace(previous).unwrap());
+        assert_eq!(
+            synced.len(),
+            first_expected,
+            "first commit synced {synced:?}"
+        );
+
+        // Later containers only need the directory that gained a name.
+        let mut second = BatchWriter::new(&store.root, &store.binary_id)?;
+        second.append(crate::batch_pack::EntryEncoder::derived(
+            0x2000,
+            Kind::Graph,
+            [8; 32],
+            b"second",
+        ))?;
+        let previous = SYNCED_DIRECTORIES.with(|trace| trace.replace(Some(Vec::new())));
+        runner.make_packs_durable(&[], Some(&mut second))?;
+        let synced = SYNCED_DIRECTORIES.with(|trace| trace.replace(previous).unwrap());
+        assert_eq!(synced.len(), 1, "later commit synced {synced:?}");
+        Ok(())
     }
 
     #[test]
@@ -3390,6 +3491,90 @@ mod tests {
         store.assert_claims_released(&runner);
     }
 
+    /// Issue #4: an analysis that ends the process (a stack overflow) left
+    /// its candidate pending, and every resumed sweep died on it again. The
+    /// candidate a dead process was analyzing is recorded as failed and not
+    /// analyzed: candidate 2 would panic if it were analyzed, and the rest
+    /// are published as a clean run publishes them.
+    #[test]
+    fn slice_records_the_candidate_a_dead_process_was_analyzing() {
+        let store = Store::new(5);
+        let claims = sweep_dir(&store.root, &store.binary_id, &store.sweep_id)
+            .unwrap()
+            .join("claims");
+        fs::create_dir_all(&claims).unwrap();
+        super::super::in_flight::leave_dead_journal(&claims, 2);
+        let runner = store.runner(fault_at(2, Fault::Panic));
+        let progress = runner.run(6, store.image()).unwrap();
+        assert_eq!((progress.pending, progress.failed), (0, 1));
+        let row = assert_only_failed(&store, 2, SweepFailureKind::Aborted);
+        let diagnostic = row.error.unwrap();
+        assert!(
+            diagnostic.starts_with("aborted: analysis aborted the process"),
+            "{diagnostic}"
+        );
+        store.assert_claims_released(&runner);
+        drop(runner);
+        // The journal stays until the row is published; the next runner
+        // finds the row and removes it. A finished run leaves none of its own.
+        assert_eq!(super::super::in_flight::journal_files(&claims).len(), 1);
+        let again = store.runner(None);
+        let progress = again
+            .run(6, || panic!("a finished sweep opens no image"))
+            .unwrap();
+        assert_eq!(progress.processed_this_call, Some(0));
+        drop(again);
+        assert!(super::super::in_flight::journal_files(&claims).is_empty());
+    }
+
+    #[test]
+    fn run_records_the_candidate_a_dead_process_was_analyzing() {
+        let store = Store::new(40);
+        let claims = sweep_dir(&store.root, &store.binary_id, &store.sweep_id)
+            .unwrap()
+            .join("claims");
+        fs::create_dir_all(&claims).unwrap();
+        super::super::in_flight::leave_dead_journal(&claims, 17);
+        let runner = store.runner(fault_at(17, Fault::Panic));
+        let options = SweepRunOptions {
+            workers: Some(4),
+            ..SweepRunOptions::default()
+        };
+        let report = store.complete(&runner, &options);
+        assert_eq!(report.stop_reason, SweepStopReason::Finished);
+        assert_eq!((report.published, report.panicked), (41, 0));
+        assert_eq!((report.progress.pending, report.progress.failed), (0, 1));
+        assert_only_failed(&store, 17, SweepFailureKind::Aborted);
+        store.assert_claims_released(&runner);
+        drop(runner);
+        // Only the dead process's journal is left, until the next runner.
+        assert_eq!(super::super::in_flight::journal_files(&claims).len(), 1);
+        let again = store.runner(None);
+        store.complete(&again, &options);
+        drop(again);
+        assert!(super::super::in_flight::journal_files(&claims).is_empty());
+    }
+
+    /// A clean run leaves no journal behind, and journals from a process
+    /// that died between candidates (nothing marked) are removed.
+    #[test]
+    fn a_clean_run_leaves_no_journal_and_removes_idle_ones() {
+        let store = Store::new(8);
+        let claims = sweep_dir(&store.root, &store.binary_id, &store.sweep_id)
+            .unwrap()
+            .join("claims");
+        fs::create_dir_all(&claims).unwrap();
+        let runner = store.runner(None);
+        let options = SweepRunOptions {
+            workers: Some(2),
+            ..SweepRunOptions::default()
+        };
+        store.complete(&runner, &options);
+        assert_eq!(store.rows(), store.reference_rows());
+        drop(runner);
+        assert!(super::super::in_flight::journal_files(&claims).is_empty());
+    }
+
     #[test]
     fn slice_retries_a_transient_error_without_recording_a_failure() {
         let store = Store::new(3);
@@ -3793,37 +3978,65 @@ mod tests {
 
     #[test]
     fn run_records_an_expired_deadline_and_replaces_the_worker() {
-        const STALL: Duration = Duration::from_millis(2500);
+        const DEADLINE: Duration = Duration::from_secs(3);
+        warm_up();
         let store = Store::new(12);
+        // Candidate 5 stays in its analysis until the test opens the gate,
+        // after the run has returned. So its deadline expires whatever the
+        // machine is doing, the run cannot have waited for it, and with one
+        // worker no later candidate starts before it has expired.
+        let gate = Gate::new();
+        let wait = gate.waiter();
         let returned = Arc::new(AtomicBool::new(false));
         let stalled = Arc::clone(&returned);
+        // The thread that analyzed each candidate.
+        let threads = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&threads);
         let runner = store.runner(Some(Arc::new(move |index| {
+            lock(&seen).push((index, thread::current().id()));
             if index == 5 {
-                thread::sleep(STALL);
+                wait();
                 stalled.store(true, Ordering::SeqCst);
             }
             None
         })));
         let options = SweepRunOptions {
             workers: Some(1),
-            candidate_deadline: Some(Duration::from_millis(500)),
+            candidate_deadline: Some(DEADLINE),
             ..SweepRunOptions::default()
         };
         let report = store.complete(&runner, &options);
-        // The run did not wait for the stalled analysis to return.
+        // The run did not wait for the stalled analysis to return: it is
+        // still behind the gate.
         assert!(!returned.load(Ordering::SeqCst));
-        assert!(report.elapsed_ms < STALL.as_millis() as u64);
+        assert!(report.elapsed_ms >= DEADLINE.as_millis() as u64);
         assert_eq!(report.stop_reason, SweepStopReason::Finished);
         assert_eq!((report.deadline_expired, report.abandoned_workers), (1, 1));
         assert_eq!((report.progress.pending, report.progress.failed), (0, 1));
         let row = assert_only_failed(&store, 5, SweepFailureKind::Deadline);
         let diagnostic = row.error.unwrap();
         assert!(
-            diagnostic.starts_with("deadline: analysis exceeded the 500 ms"),
+            diagnostic.starts_with("deadline: analysis exceeded the 3000 ms"),
             "{diagnostic}"
+        );
+        // The only worker took candidates 0 to 5 and was abandoned in the
+        // last one; one replacement took every candidate after it.
+        let threads = lock(&threads).clone();
+        assert_eq!(
+            threads.iter().map(|&(index, _)| index).collect::<Vec<_>>(),
+            (0..store.candidates).collect::<Vec<_>>()
+        );
+        let (first, replacement) = (threads[0].1, threads[6].1);
+        assert_ne!(first, replacement);
+        assert!(threads[..=5].iter().all(|&(_, thread)| thread == first));
+        assert!(
+            threads[6..]
+                .iter()
+                .all(|&(_, thread)| thread == replacement)
         );
         store.assert_claims_released(&runner);
         // Let the abandoned analysis leave before the store is removed.
+        gate.open();
         while !returned.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(20));
         }

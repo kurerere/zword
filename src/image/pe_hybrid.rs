@@ -227,6 +227,7 @@ impl PeHybrid {
     }
 
     /// Whether every declared code map row was read and checked.
+    #[cfg(test)]
     pub(crate) fn code_map_is_complete(&self) -> bool {
         self.declared_code_ranges == self.code_ranges.len() as u64
             && !self
